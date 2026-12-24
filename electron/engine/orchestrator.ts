@@ -1,17 +1,25 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
+  AssetBucket,
   CaseData,
   compileRuleFromUserConfirmation,
   createEmptyCase,
   EnhancedWorkflowPlan,
   evaluateWorkflowWithRules,
+  GoodsSubType,
   inferBudgetTier,
+  ItemKind,
   LearnedBusinessRule,
+  parseCsvText,
+  parseXlsxBuffer,
   PendingInteraction,
+  ProcurementItem,
   RuleConfirmationInput,
   STAGE_LABELS,
   WorkflowStageId,
 } from '../../packages/core';
-import { IntakeParseInput, IntakeParseResult, QwenClient } from '../llm/qwenClient';
+import { IntakeParseInput, IntakeParseResult, PolishRequestResult, QwenClient } from '../llm/qwenClient';
 import { ArchiveManager } from '../store/archiveManager';
 import { LocalDb } from '../store/localDb';
 import { PageAgent } from './pageAgent';
@@ -34,9 +42,72 @@ export interface OrchestratorEvent {
   message?: string;
 }
 
+function buildStageErrorInteraction(
+  caseId: string,
+  stage: WorkflowStageId,
+  message: string,
+  ssoLoginUrl: string,
+  screenshotPath?: string
+): PendingInteraction {
+  const stageLabel = STAGE_LABELS[stage];
+  const isLoginIssue = /登录|认证|密码|工号|账号|校验码|门户|图标|WebVPN/i.test(message);
+  const isLlmIssue = /大模型|API\s*Key|401|通义千问/i.test(message);
+  const isBrowserMissing = /Chrome|Edge|浏览器/i.test(message);
+
+  let recommendedAction: 'open_settings_sso' | 'open_settings_llm' | 'open_browser' | 'retry' = 'open_browser';
+  let solutions: string[];
+
+  if (isLlmIssue) {
+    recommendedAction = 'open_settings_llm';
+    solutions = [
+      '前往「一次配置 → 2. 智能理解大模型」，核对阿里云百炼 API Key（须为 sk- 开头且在华北2北京地域创建）',
+      '点击「保存全部配置」后点「测试通义千问连接」确认返回成功',
+      '回到本事项点击「重新尝试当前环节」继续自动办理',
+    ];
+  } else if (isBrowserMissing) {
+    recommendedAction = 'open_settings_sso';
+    solutions = [
+      '确认电脑已安装 Google Chrome 或 Microsoft Edge 浏览器',
+      '或前往「一次配置」检查浏览器路径配置后重试',
+    ];
+  } else if (isLoginIssue) {
+    recommendedAction = 'open_settings_sso';
+    solutions = [
+      '先点击下方「前往一次配置」确认统一认证网址（https://sso.fvti.cn/login）、学号/工号与密码无误',
+      '或直接点击「打开浏览器现场」，在弹出的 Chrome 窗口中输入图形校验码或使用「企业微信扫码」登录进入信息门户',
+      '进入信息门户（或核对门户系统图标名称）后，点击「重新尝试当前环节」即可自动续跑',
+    ];
+  } else {
+    recommendedAction = 'open_browser';
+    solutions = [
+      '点击下方「打开浏览器现场」查看目标校内系统当前停留在哪一步、是否有表单校验提示或弹窗',
+      '如需人工微调，可直接在浏览器页面补填或点选后，回到本软件点击「重新尝试当前环节」继续推进',
+    ];
+  }
+
+  return {
+    id: `err_${stage}_${Date.now()}`,
+    caseId,
+    kind: 'stage_error',
+    stage,
+    title: `${stageLabel} 受阻，按以下指引可快速解决`,
+    description: message,
+    stageErrorInfo: {
+      stageLabel,
+      reason: message,
+      solutions,
+      recommendedAction,
+      targetUrl: isLoginIssue ? ssoLoginUrl : undefined,
+      screenshotPath,
+    },
+    createdAt: new Date().toISOString(),
+  };
+}
+
 /**
  * 全流程状态机协调器（WorkflowOrchestrator）：
- * 串联「需求智能解析 → 规则缺口/1万以上新规则自学习 → 五环节自动执行与断点续跑 → 分级静默提交 → 审批定时巡检」。
+ * 串联「工作簿/图片预解析 → AI需求润色与拆解 → 规则缺口/1万以上新规则自学习 → 明细类型与资产分类实时调整 →
+ * 五环节自动执行与断点续跑 → 分级静默提交 → 受阻诊断指引 → 审批定时巡检」。
  */
 export class WorkflowOrchestrator {
   private pollTimer: NodeJS.Timeout | null = null;
@@ -77,36 +148,110 @@ export class WorkflowOrchestrator {
   }
 
   /**
-   * 入口：新人一句话 + 采购明细/图片 + 资金渠道 → 生成结构化事项与路线图，
-   * 若命中 >=1万 等未覆盖规则缺口，自动弹出《新业务规则确认/学习卡》。
+   * 从上传的附件中预先提取工作簿采购明细（确保多物品 100% 分项保留，不被大模型合并或丢失）
    */
-  async createCaseFromIntake(input: Omit<IntakeParseInput, 'memoryProfile' | 'learnedRules'> & {
-    fundingCardId?: string;
+  private async extractSpreadsheetItemsFromPaths(filePaths: string[]): Promise<{
+    items: ProcurementItem[];
+    summaryText: string;
+  }> {
+    const collected: ProcurementItem[] = [];
+    const summaries: string[] = [];
+
+    for (const fp of filePaths) {
+      if (!fp || !fs.existsSync(fp)) continue;
+      const ext = path.extname(fp).toLowerCase();
+      if (ext !== '.xlsx' && ext !== '.csv') continue;
+      try {
+        const raw = fs.readFileSync(fp);
+        const res =
+          ext === '.xlsx'
+            ? await parseXlsxBuffer(Uint8Array.from(raw).buffer)
+            : parseCsvText(raw.toString('utf8'));
+        if (res.isProcurementList && res.items.length > 0) {
+          collected.push(...res.items);
+          summaries.push(res.summaryText);
+        }
+      } catch {
+        // ignore unreadable workbook and fall back to LLM / text parsing
+      }
+    }
+
+    return { items: collected, summaryText: summaries.join('\n') };
+  }
+
+  /**
+   * 入口辅助：使用大模型提炼润色项目名称、OA 请示标题与正文
+   */
+  async polishIntakeDraft(input: {
+    userRequest: string;
+    itemsRawText?: string;
+    fundingChannelText?: string;
     attachmentPaths?: string[];
-  }): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan; intake: IntakeParseResult }> {
+  }): Promise<PolishRequestResult> {
+    const sheet = await this.extractSpreadsheetItemsFromPaths(input.attachmentPaths || []);
+    const combinedSummary = [sheet.summaryText, input.itemsRawText?.trim()].filter(Boolean).join('\n');
+    return this.qwen.polishRequestAndDraft({
+      userRequest: input.userRequest,
+      itemsSummary: combinedSummary || undefined,
+      fundingChannelText: input.fundingChannelText,
+      memoryProfile: this.db.getMemoryProfile(),
+    });
+  }
+
+  /**
+   * 入口：新人一句话 + 采购明细/工作簿/图片 + 资金渠道 → 生成结构化事项与路线图，
+   * 自动分项读取工作簿物品、按事项名称规范改名归档附件，若命中 >=1万 等未覆盖规则缺口自动弹出《新业务规则确认卡》。
+   */
+  async createCaseFromIntake(
+    input: Omit<IntakeParseInput, 'memoryProfile' | 'learnedRules' | 'preParsedItems' | 'preParsedSummary'> & {
+      fundingCardId?: string;
+      attachmentPaths?: string[];
+      polishedProjectName?: string;
+      polishedShortName?: string;
+      polishedOaTitle?: string;
+      polishedOaBody?: string;
+      polishedApplyReason?: string;
+    }
+  ): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan; intake: IntakeParseResult }> {
     const memory = this.db.getMemoryProfile();
     const learnedRules = this.db.listLearnedRules();
+
+    // 1. 先解析上传的 .xlsx / .csv 工作簿，拿到精确的逐行物品列表
+    const preParsed = await this.extractSpreadsheetItemsFromPaths(input.attachmentPaths || []);
+
     const intake = await this.qwen.parseIntakeRequest({
       ...input,
+      preParsedItems: preParsed.items.length > 0 ? preParsed.items : undefined,
+      preParsedSummary: preParsed.summaryText || undefined,
       memoryProfile: memory,
       learnedRules,
     });
 
+    const projectName = input.polishedProjectName?.trim() || intake.projectName;
+    const shortName =
+      input.polishedShortName?.trim() ||
+      (input.polishedProjectName?.trim() ? input.polishedProjectName.trim().slice(0, 14) : '') ||
+      intake.shortName ||
+      projectName.slice(0, 14);
+    const oaTitle = input.polishedOaTitle?.trim() || intake.oaTitle;
+    const oaBody = input.polishedOaBody?.trim() || intake.oaBody;
+    const applyReason = input.polishedApplyReason?.trim() || intake.applyReason;
+
     const total = intake.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
     const created = createEmptyCase({
       rawUserRequest: input.userRequest,
-      projectName: intake.projectName,
-      shortName: intake.shortName,
+      projectName,
+      shortName,
       isOwnDeptFunding: intake.isOwnDeptFunding,
       fundingSource: intake.fundingSource,
       fundingCardId: input.fundingCardId,
-      applyReason: intake.applyReason,
+      applyReason,
       projectUsage: intake.projectUsage,
       applicantName: memory.applicantName,
       applicantPhone: memory.applicantPhone,
       applicantDept: memory.applicantDept,
-      oaTitle: intake.oaTitle,
-      oaBody: intake.oaBody,
+      oaTitle,
+      oaBody,
       supplierName: intake.supplierName,
       supplierContact: intake.supplierContact,
       supplierPhone: intake.supplierPhone,
@@ -118,7 +263,6 @@ export class WorkflowOrchestrator {
     const plan = evaluateWorkflowWithRules(created, learnedRules);
     this.syncStageSkeleton(created, plan);
 
-    // 优先检测 1 万以上等未记录的校内规则缺口，推送给用户确认并沉淀入规则库
     if (plan.ruleGaps.length > 0) {
       const gap = plan.ruleGaps[0];
       if (intake.aiRuleAdvice) {
@@ -151,9 +295,21 @@ export class WorkflowOrchestrator {
     const saved = this.db.upsertCase(created);
     this.archive.ensureCaseArchiveDir(saved);
 
-    // 自动导入用户在新建页拖入的报价单/发票/纪要等前置文件
-    for (const filePath of input.attachmentPaths || []) {
-      await this.archive.importExternalFile(saved, filePath).catch(() => {});
+    // 2. 自动识别并按事项名称规范改名归档全部前置文件（工作簿、报价截图、发票、纪要等）
+    const allFiles = [...(input.attachmentPaths || []), ...(input.imagePaths || [])];
+    for (const filePath of allFiles) {
+      try {
+        const imp = await this.archive.importExternalFile(saved, filePath);
+        this.db.appendLog({
+          caseId: saved.id,
+          stage: 'intake',
+          level: 'info',
+          track: 'rule',
+          message: `附件已自动识别为「${imp.detectedCategoryLabel}」，并按事项名规范归档为：${imp.attachment.fileName}`,
+        });
+      } catch {
+        // ignore missing temp file
+      }
     }
 
     this.db.appendLog({
@@ -161,12 +317,64 @@ export class WorkflowOrchestrator {
       stage: 'intake',
       level: 'success',
       track: intake.usedLlm ? 'ai' : 'rule',
-      message: `${intake.aiSummary}；自动判定路线：${plan.branchLabel}（预算档位：${plan.procurementEntryLabel}）`,
+      message: `${intake.aiSummary}${preParsed.items.length > 0 ? `（工作簿精确拆解 ${preParsed.items.length} 项）` : ''}；自动判定路线：${plan.branchLabel}`,
     });
 
     const finalCase = this.db.getCase(saved.id) || saved;
     this.emit({ type: 'case_updated', caseId: finalCase.id });
     return { caseData: finalCase, plan, intake };
+  }
+
+  /**
+   * 允许经办人在事项看板中实时修改任意明细的「项目类型（设备/家具/图书/软件/常规货物/服务）」
+   * 或手动覆写「资产分类（固定资产/低值耐用品/易耗品/不入资产/按金额自动）」，并立即重算办理路线！
+   */
+  updateCaseItem(
+    caseId: string,
+    itemId: string,
+    patch: {
+      itemKind?: ItemKind;
+      goodsSubType?: GoodsSubType;
+      assetBucketOverride?: AssetBucket | 'auto';
+      unitPrice?: number;
+      quantity?: number;
+      unit?: string;
+    }
+  ): { caseData: CaseData; plan: EnhancedWorkflowPlan } {
+    const current = this.db.getCase(caseId);
+    if (!current) throw new Error(`未找到事项：${caseId}`);
+
+    current.items = current.items.map((it) => {
+      if (it.id !== itemId) return it;
+      const next: ProcurementItem = { ...it };
+      if (patch.itemKind !== undefined) next.itemKind = patch.itemKind;
+      if (patch.goodsSubType !== undefined) next.goodsSubType = patch.goodsSubType;
+      if (patch.unitPrice !== undefined && Number.isFinite(patch.unitPrice)) next.unitPrice = patch.unitPrice;
+      if (patch.quantity !== undefined && Number.isFinite(patch.quantity)) next.quantity = patch.quantity;
+      if (patch.unit !== undefined) next.unit = patch.unit;
+      if (patch.assetBucketOverride === 'auto') {
+        delete next.assetBucketOverride;
+      } else if (patch.assetBucketOverride !== undefined) {
+        next.assetBucketOverride = patch.assetBucketOverride;
+      }
+      return next;
+    });
+
+    const total = current.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+    current.budgetTier = inferBudgetTier(total);
+    const plan = this.getCasePlan(current);
+    this.syncStageSkeleton(current, plan);
+
+    const saved = this.db.upsertCase(current);
+    this.db.appendLog({
+      caseId,
+      stage: 'intake',
+      level: 'info',
+      track: 'user',
+      message: `已调整采购明细分类，重新判定全流程路线：${plan.branchLabel}（财务入口：${plan.financeEntry}）`,
+    });
+    this.emit({ type: 'case_updated', caseId });
+    return { caseData: saved, plan };
   }
 
   private syncStageSkeleton(caseData: CaseData, plan: EnhancedWorkflowPlan): void {
@@ -180,9 +388,6 @@ export class WorkflowOrchestrator {
     }
   }
 
-  /**
-   * 用户确认「1万以上新业务规则草案」：立即编译沉淀至校内业务规则库，重算当前事项路线图！
-   */
   resolveRuleProposal(
     caseId: string,
     confirmation: RuleConfirmationInput
@@ -211,14 +416,10 @@ export class WorkflowOrchestrator {
       });
     }
 
-    // 如果未写入全局规则库，也将临时规则应用到本次评估中
     const effectiveRules = confirmation.saveToRuleBook
       ? this.db.listLearnedRules()
       : [...this.db.listLearnedRules(), compiled];
 
-    if (confirmation.requireOa === true && current.isOwnDeptFunding) {
-      // 保留 isOwnDeptFunding 真实属性，由 rule.effects.requireOa 驱动 OA
-    }
     const plan = evaluateWorkflowWithRules(current, effectiveRules);
     current.pendingInteraction = null;
     this.syncStageSkeleton(current, plan);
@@ -227,9 +428,6 @@ export class WorkflowOrchestrator {
     return { caseData: updated, plan, savedRule };
   }
 
-  /**
-   * 用户回答机器人的「缺项反问卡片」，自动更新事项并同步沉淀到个人常用记忆库
-   */
   resolveMissingFields(caseId: string, answers: Record<string, string>): CaseData {
     const current = this.db.getCase(caseId);
     if (!current) throw new Error(`未找到事项：${caseId}`);
@@ -263,7 +461,6 @@ export class WorkflowOrchestrator {
       }
     }
 
-    // 同步沉淀常用信息到个人记忆库
     this.db.enrichMemoryFromCollected({
       applicantName: answers.applicantName,
       applicantPhone: answers.applicantPhone,
@@ -291,10 +488,10 @@ export class WorkflowOrchestrator {
     return saved;
   }
 
-  /**
-   * 推进事项执行下一个待办环节（支持从断点自动续跑）
-   */
-  async advanceCase(caseId: string, options?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }): Promise<{
+  async advanceCase(
+    caseId: string,
+    options?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }
+  ): Promise<{
     caseData: CaseData;
     result: PlaybookStageResult;
   }> {
@@ -314,9 +511,7 @@ export class WorkflowOrchestrator {
     const nextStage =
       options?.targetStage ||
       plan.orderedStages.find(
-        (s) =>
-          current.stageStatus[s] !== 'done' &&
-          current.stageStatus[s] !== 'skipped'
+        (s) => current.stageStatus[s] !== 'done' && current.stageStatus[s] !== 'skipped'
       );
 
     if (!nextStage) {
@@ -358,11 +553,18 @@ export class WorkflowOrchestrator {
 
       const forceSubmit = Boolean(options?.forceSubmitCurrentStage);
       let res: PlaybookStageResult;
-      if (nextStage === 'oa') res = await runOaPlaybook(ctx, forceSubmit);
-      else if (nextStage === 'procurement') res = await runProcurementPlaybook(ctx, forceSubmit);
-      else if (nextStage === 'asset') res = await runAssetPlaybook(ctx, forceSubmit);
-      else if (nextStage === 'acceptance') res = await runAcceptancePlaybook(ctx, forceSubmit);
-      else res = await runFinancePlaybook(ctx, forceSubmit);
+      try {
+        if (nextStage === 'oa') res = await runOaPlaybook(ctx, forceSubmit);
+        else if (nextStage === 'procurement') res = await runProcurementPlaybook(ctx, forceSubmit);
+        else if (nextStage === 'asset') res = await runAssetPlaybook(ctx, forceSubmit);
+        else if (nextStage === 'acceptance') res = await runAcceptancePlaybook(ctx, forceSubmit);
+        else res = await runFinancePlaybook(ctx, forceSubmit);
+      } catch (err) {
+        res = {
+          outcome: 'error',
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
 
       const latest = this.db.getCase(caseId) || current;
       if (res.updatedCase) {
@@ -391,12 +593,19 @@ export class WorkflowOrchestrator {
           caseId,
           kind: 'captcha_or_takeover',
           stage: nextStage,
-          title: '请在弹出的浏览器窗口完成登录/验证',
+          title: '请在弹出的浏览器窗口输入校验码或企业微信扫码登录',
           description: res.message,
           createdAt: new Date().toISOString(),
         };
       } else {
         latest.stageStatus[nextStage] = 'error';
+        latest.pendingInteraction = buildStageErrorInteraction(
+          caseId,
+          nextStage,
+          res.message,
+          settings.ssoLoginUrl,
+          res.screenshotPath
+        );
         this.db.appendLog({
           caseId,
           stage: nextStage,
@@ -415,9 +624,6 @@ export class WorkflowOrchestrator {
     }
   }
 
-  /**
-   * 后台定时巡检所有处于「等待领导审批」的事项，一旦批完自动导出 PDF 归档并置为完成
-   */
   async pollAllWaitingApprovals(): Promise<{ checked: number; advanced: string[] }> {
     const cases = this.db.listCases();
     let checked = 0;

@@ -159,7 +159,7 @@ export class SessionManager {
   }
 
   /**
-   * 检测任意业务页是否已触发 WebVPN / 统一身份认证超时离线
+   * 检测任意业务页是否已触发 WebVPN / 统一身份认证超时离线（穿透主文档与全部 iframe）
    */
   async isPageSessionExpired(page: Page): Promise<boolean> {
     if (page.isClosed()) return true;
@@ -177,24 +177,35 @@ export class SessionManager {
       if (url.includes('/login') || (url.includes(loginHost) && /login|auth|cas/i.test(url))) {
         return true;
       }
-      const hasExpiredSignal = await page.evaluate(() => {
-        const text = (document.body?.innerText || '').slice(0, 1200);
-        const hasPasswordBox = Boolean(
-          document.querySelector('input[type="password"]:not([disabled])')
-        );
-        if (hasPasswordBox && /登录|统一身份认证|账号|工号|WebVPN/i.test(text)) {
-          return true;
-        }
-        return /会话已过期|登录已超时|请重新登录|认证失效|Session\s*Expired|超时退出/i.test(text);
-      });
-      return hasExpiredSignal;
+
+      for (const frame of page.frames().filter((f) => !f.isDetached())) {
+        const expired = await frame
+          .evaluate(() => {
+            const text = (document.body?.innerText || '').slice(0, 1500);
+            const hasPasswordBox = Boolean(
+              document.querySelector(
+                'input[type="password"]:not([disabled]), input[placeholder*="密码"]:not([disabled])'
+              )
+            );
+            if (hasPasswordBox && /登录|统一身份认证|学号|工号|账号|WebVPN/i.test(text)) {
+              return true;
+            }
+            return /会话已过期|登录已超时|请重新登录|认证失效|Session\s*Expired|超时退出/i.test(text);
+          })
+          .catch(() => false);
+        if (expired) return true;
+      }
+      return false;
     } catch {
       return true;
     }
   }
 
   /**
-   * 登录 https://sso.fvti.cn/login 并进入校内信息门户
+   * 登录 https://sso.fvti.cn/login 并进入校内信息门户：
+   * - 支持 Vue/React SPA 异步渲染、嵌套 iframe 与开放 Shadow DOM；
+   * - 精准匹配「请输入学号/工号」「请输入密码」以及图形「校验码」；
+   * - 若页面包含图形校验码或企业微信扫码，自动填完账号密码后将浏览器置顶并聚焦校验码框，交由经办人手动输入校验码。
    */
   async ensurePortalLoggedIn(forceRelogin = false): Promise<SessionEnsureResult> {
     const context = await this.ensureBrowser();
@@ -215,101 +226,214 @@ export class SessionManager {
 
     this.emit(`正在访问统一认证入口：${settings.ssoLoginUrl}`);
     await this.portalPage.goto(settings.ssoLoginUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await this.portalPage.waitForTimeout(600);
+    await this.portalPage.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
 
-    // 如果浏览器已有有效 Cookie 且自动跳转到了门户，直接返回
-    if (!(await this.isPageSessionExpired(this.portalPage))) {
-      this.lastActivityAt = Date.now();
-      return { ok: true, message: '已复用有效登录会话并进入信息门户', page: this.portalPage };
+    // 等待 SPA/iframe 渲染完成（最长 12 秒），边等边判断是否已自动跳入信息门户或出现登录框
+    let loginFrame: import('playwright-core').Frame | null = null;
+    let detectedMeta: {
+      foundUser: boolean;
+      foundPass: boolean;
+      hasCaptcha: boolean;
+      userInShadow?: boolean;
+      passInShadow?: boolean;
+    } = { foundUser: false, foundPass: false, hasCaptcha: false };
+
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      if (!(await this.isPageSessionExpired(this.portalPage))) {
+        this.lastActivityAt = Date.now();
+        return { ok: true, message: '已复用有效登录会话并进入信息门户', page: this.portalPage };
+      }
+
+      for (const frame of this.portalPage.frames().filter((f) => !f.isDetached())) {
+        const probe = await frame
+          .evaluate(() => {
+            const collectInputs = (root: Document | ShadowRoot): HTMLInputElement[] => {
+              const out: HTMLInputElement[] = [];
+              const walker = (node: Document | ShadowRoot | Element) => {
+                const els = node.querySelectorAll('*');
+                for (const el of Array.from(els)) {
+                  if (el.tagName === 'INPUT') out.push(el as HTMLInputElement);
+                  if ((el as HTMLElement).shadowRoot) walker((el as HTMLElement).shadowRoot!);
+                }
+              };
+              walker(root);
+              return out;
+            };
+
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return r.width > 10 && r.height > 10 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
+
+            const allInputs = collectInputs(document).filter(
+              (el) =>
+                isVis(el) &&
+                !el.disabled &&
+                !el.readOnly &&
+                !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file'].includes((el.type || 'text').toLowerCase())
+            );
+
+            const hintOf = (el: HTMLInputElement) =>
+              `${el.placeholder || ''} ${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('autocomplete') || ''}`;
+
+            const isCaptchaInput = (el: HTMLInputElement) =>
+              /校验码|验证码|图形码|动态码|captcha|vcode|verify|authcode|imgcode/i.test(hintOf(el));
+
+            const passEl =
+              allInputs.find((el) => (el.type || '').toLowerCase() === 'password') ||
+              allInputs.find((el) => /密码|password|passwd|pwd/i.test(hintOf(el)) && !isCaptchaInput(el));
+
+            const nonPass = allInputs.filter((el) => el !== passEl && !isCaptchaInput(el));
+            const userEl =
+              nonPass.find((el) => /学号|工号|账号|用户名|手机号|邮箱|user|account|loginname|uid/i.test(hintOf(el))) ||
+              nonPass[0];
+
+            const captchaEl = allInputs.find((el) => el !== userEl && el !== passEl && isCaptchaInput(el));
+
+            // 给已定位控件打上临时属性便于 Playwright 原生 fill 触发 Vue/React 响应
+            if (userEl) userEl.setAttribute('data-oa-sso-field', 'username');
+            if (passEl) passEl.setAttribute('data-oa-sso-field', 'password');
+            if (captchaEl) captchaEl.setAttribute('data-oa-sso-field', 'captcha');
+
+            const hasShadow = (el?: HTMLElement) => Boolean(el && el.getRootNode() instanceof ShadowRoot);
+            return {
+              foundUser: Boolean(userEl),
+              foundPass: Boolean(passEl),
+              hasCaptcha: Boolean(captchaEl),
+              userInShadow: hasShadow(userEl),
+              passInShadow: hasShadow(passEl),
+            };
+          })
+          .catch(() => null);
+
+        if (probe && probe.foundUser && probe.foundPass) {
+          loginFrame = frame;
+          detectedMeta = probe;
+          break;
+        }
+      }
+
+      if (loginFrame) break;
+      await this.portalPage.waitForTimeout(400);
     }
 
     if (!username || !password) {
-      return {
-        ok: false,
-        message: '尚未在「一次配置」中保存校内统一认证账号与密码（或在可视窗口手动登录后继续）。',
-        page: this.portalPage,
-      };
-    }
-
-    // 填充用户名与密码（密码仅在本地内存填充，绝不写入日志）
-    const filledCreds = await this.portalPage.evaluate(
-      ({ u, p }) => {
-        const isVis = (el: HTMLElement) => {
-          const r = el.getBoundingClientRect();
-          const st = getComputedStyle(el);
-          return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-        };
-        const passEl = Array.from(
-          document.querySelectorAll<HTMLInputElement>('input[type="password"]')
-        ).find((el) => isVis(el) && !el.disabled);
-        const userCandidates = Array.from(
-          document.querySelectorAll<HTMLInputElement>(
-            'input[type="text"], input:not([type]), input[type="tel"], input[name*="user"], input[id*="user"]'
-          )
-        ).filter((el) => isVis(el) && !el.disabled && !/captcha|code|verify|验证/i.test(el.name + el.id + el.placeholder));
-        const userEl = userCandidates[0];
-        if (!userEl || !passEl) return { ok: false, hasCaptcha: false };
-
-        const setVal = (el: HTMLInputElement, val: string) => {
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-          if (setter) setter.call(el, val);
-          else el.value = val;
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        };
-        setVal(userEl, u);
-        setVal(passEl, p);
-
-        const captchaEl = Array.from(
-          document.querySelectorAll<HTMLInputElement>('input[type="text"], input:not([type])')
-        ).find(
-          (el) =>
-            isVis(el) &&
-            el !== userEl &&
-            /captcha|code|verify|验证/i.test(`${el.name} ${el.id} ${el.placeholder}`)
-        );
-        return { ok: true, hasCaptcha: Boolean(captchaEl) };
-      },
-      { u: username, p: password }
-    );
-
-    if (!filledCreds.ok) {
-      return {
-        ok: false,
-        message: '在登录页未定位到账号/密码输入框，请点击「查看浏览器现场」检查登录页结构。',
-        page: this.portalPage,
-      };
-    }
-
-    if (filledCreds.hasCaptcha) {
       await this.portalPage.bringToFront().catch(() => {});
       return {
         ok: false,
         needsCaptcha: true,
-        message: '检测到登录页存在图形/短信验证码，请在弹出的浏览器窗口完成验证并登录，完成后点击「已登录，继续运行」。',
+        message: '尚未在「一次配置」中保存校内统一认证学号/工号与密码。您可先去配置，或在当前弹出的浏览器窗口手动/企业微信扫码登录后点击「已登录，继续运行」。',
         page: this.portalPage,
       };
     }
 
-    // 点击登录按钮
-    const clicked = await this.portalPage.evaluate(() => {
-      const btns = Array.from(
-        document.querySelectorAll<HTMLElement>(
-          'button[type="submit"], input[type="submit"], button, a.login-btn, .submit-btn'
-        )
+    if (!loginFrame) {
+      await this.portalPage.bringToFront().catch(() => {});
+      return {
+        ok: false,
+        needsCaptcha: true,
+        message:
+          '未在统一认证页自动定位到账号/密码输入框（可能正在跳转到 WebVPN 或使用了非标准登录框）。已为您打开浏览器窗口，请直接手动登录或使用企业微信扫码，进入信息门户后点击「已登录，继续运行」。',
+        page: this.portalPage,
+      };
+    }
+
+    // 使用 Playwright 原生 fill 填入账号与密码（支持 Vue/ElementUI/React 双向绑定，绝不打印密码）
+    try {
+      if (!detectedMeta.userInShadow && !detectedMeta.passInShadow) {
+        const userLoc = loginFrame.locator('[data-oa-sso-field="username"]').first();
+        const passLoc = loginFrame.locator('[data-oa-sso-field="password"]').first();
+        await userLoc.click({ timeout: 3000 }).catch(() => {});
+        await userLoc.fill(username, { timeout: 5000 });
+        await passLoc.click({ timeout: 3000 }).catch(() => {});
+        await passLoc.fill(password, { timeout: 5000 });
+      } else {
+        await loginFrame.evaluate(
+          ({ u, p }) => {
+            const findMarked = (root: Document | ShadowRoot, val: string): HTMLInputElement | null => {
+              const hit = root.querySelector<HTMLInputElement>(`[data-oa-sso-field="${val}"]`);
+              if (hit) return hit;
+              for (const el of Array.from(root.querySelectorAll('*'))) {
+                if ((el as HTMLElement).shadowRoot) {
+                  const nested = findMarked((el as HTMLElement).shadowRoot!, val);
+                  if (nested) return nested;
+                }
+              }
+              return null;
+            };
+            const setVal = (el: HTMLInputElement | null, val: string) => {
+              if (!el) return;
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+              el.focus();
+              if (setter) setter.call(el, val);
+              else el.value = val;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            };
+            setVal(findMarked(document, 'username'), u);
+            setVal(findMarked(document, 'password'), p);
+          },
+          { u: username, p: password }
+        );
+      }
+    } catch {
+      // 回退到 DOM setter 赋值
+      await loginFrame.evaluate(
+        ({ u, p }) => {
+          const setVal = (sel: string, val: string) => {
+            const el = document.querySelector<HTMLInputElement>(sel);
+            if (!el) return;
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+            el.focus();
+            if (setter) setter.call(el, val);
+            else el.value = val;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          setVal('[data-oa-sso-field="username"]', u);
+          setVal('[data-oa-sso-field="password"]', p);
+        },
+        { u: username, p: password }
       );
-      const target = btns.find((el) => /登\s*录|Login|Sign\s*in/i.test(el.innerText || (el as HTMLInputElement).value || ''));
-      if (target) {
-        target.click();
-        return true;
-      }
-      const form = document.querySelector('form');
-      if (form) {
-        form.submit();
-        return true;
-      }
-      return false;
-    });
+    }
+
+    if (detectedMeta.hasCaptcha) {
+      await loginFrame.locator('[data-oa-sso-field="captcha"]').first().focus().catch(() => {});
+      await this.portalPage.bringToFront().catch(() => {});
+      return {
+        ok: false,
+        needsCaptcha: true,
+        message:
+          '已为您自动填入工号与密码！检测到登录页带有「图形校验码」（也可使用下方企业微信扫码），请在弹出的浏览器窗口输入校验码并点击「登录」，成功进入信息门户后回到本软件点击「已登录，继续运行」。',
+        page: this.portalPage,
+      };
+    }
+
+    // 无校验码时自动点击登录按钮
+    const clicked = await loginFrame
+      .evaluate(() => {
+        const btns = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            'button[type="submit"], input[type="submit"], button, a.login-btn, .submit-btn, .el-button'
+          )
+        );
+        const target = btns.find((el) =>
+          /登\s*录|Login|Sign\s*in/i.test(el.innerText || (el as HTMLInputElement).value || '')
+        );
+        if (target) {
+          target.click();
+          return true;
+        }
+        const form = document.querySelector('form');
+        if (form) {
+          form.submit();
+          return true;
+        }
+        return false;
+      })
+      .catch(() => false);
 
     if (!clicked) {
       await this.portalPage.keyboard.press('Enter').catch(() => {});
@@ -319,10 +443,12 @@ export class SessionManager {
     await this.portalPage.waitForTimeout(1000);
 
     if (await this.isPageSessionExpired(this.portalPage)) {
+      await this.portalPage.bringToFront().catch(() => {});
       return {
         ok: false,
         needsCaptcha: true,
-        message: '自动提交登录后仍停留在认证页（可能密码有误或需要二次验证），请在浏览器窗口核对后继续。',
+        message:
+          '已自动提交登录，但页面仍停留在统一认证页（可能是账号密码有误、或触发了图形校验码/二次验证）。请在弹出的浏览器窗口完成登录后，点击「已登录，继续运行」。',
         page: this.portalPage,
       };
     }

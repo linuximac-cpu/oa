@@ -1,9 +1,12 @@
 import {
   AppSettings,
+  AssetBucket,
   AttachmentMeta,
   CaseData,
   EnhancedWorkflowPlan,
   ExecutionLogEntry,
+  GoodsSubType,
+  ItemKind,
   LearnedBusinessRule,
   LearnedFieldMapping,
   RuleConfirmationInput,
@@ -38,7 +41,17 @@ export interface BootstrapResponse {
   };
 }
 
+export interface PolishDraftResponse {
+  usedLlm: boolean;
+  projectName: string;
+  shortName: string;
+  oaTitle: string;
+  oaBody: string;
+  applyReason: string;
+}
+
 export interface OaDesktopBridge {
+  getPathForFile(file: File): string;
   getBootstrap(): Promise<BootstrapResponse>;
   saveSettings(payload: {
     settingsPatch?: Partial<AppSettings>;
@@ -47,6 +60,12 @@ export interface OaDesktopBridge {
   }): Promise<AppSettings>;
   saveMemoryProfile(patch: Partial<UserMemoryProfile>): Promise<UserMemoryProfile>;
   testLlmConnection(): Promise<{ ok: boolean; model: string; message: string }>;
+  polishIntakeDraft(payload: {
+    userRequest: string;
+    itemsRawText?: string;
+    fundingChannelText?: string;
+    attachmentPaths?: string[];
+  }): Promise<PolishDraftResponse>;
   testPortalLoginAndScan(): Promise<{
     ok: boolean;
     needsCaptcha?: boolean;
@@ -54,6 +73,7 @@ export interface OaDesktopBridge {
     icons: { text: string; href?: string; matchedSystem?: string }[];
   }>;
   bringBrowserToFront(system?: string): Promise<boolean>;
+  openSystemUrlInBrowser(url?: string): Promise<{ ok: boolean; message: string }>;
 
   createCaseFromIntake(input: {
     userRequest: string;
@@ -64,9 +84,26 @@ export interface OaDesktopBridge {
     fundingCardId?: string;
     imagePaths?: string[];
     attachmentPaths?: string[];
+    polishedProjectName?: string;
+    polishedShortName?: string;
+    polishedOaTitle?: string;
+    polishedOaBody?: string;
+    polishedApplyReason?: string;
   }): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan; intake: { aiSummary: string; usedLlm: boolean } }>;
   getCaseDetail(caseId: string): Promise<CaseDetailResponse | null>;
   deleteCase(caseId: string): Promise<{ ok: boolean }>;
+  updateCaseItem(
+    caseId: string,
+    itemId: string,
+    patch: {
+      itemKind?: ItemKind;
+      goodsSubType?: GoodsSubType;
+      assetBucketOverride?: AssetBucket | 'auto';
+      unitPrice?: number;
+      quantity?: number;
+      unit?: string;
+    }
+  ): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan }>;
   resolveRuleProposal(
     caseId: string,
     confirmation: RuleConfirmationInput
@@ -81,7 +118,7 @@ export interface OaDesktopBridge {
     caseId: string,
     filePaths: string[],
     explicitKind?: string
-  ): Promise<{ attachment: AttachmentMeta; warnings: string[] }[]>;
+  ): Promise<{ attachment: AttachmentMeta; detectedCategoryLabel: string; warnings: string[] }[]>;
   generateFastAcceptance(caseId: string): Promise<AttachmentMeta>;
 
   listRules(): Promise<{ learnedRules: LearnedBusinessRule[]; learnedMappings: LearnedFieldMapping[] }>;
@@ -91,6 +128,7 @@ export interface OaDesktopBridge {
   exportRuleBook(): Promise<{ canceled: boolean; filePath?: string }>;
   importRuleBook(): Promise<{ canceled: boolean; addedRules?: number; addedMappings?: number }>;
 
+  savePastedImage(base64Data: string, ext?: string): Promise<string>;
   pickFiles(options?: {
     title?: string;
     filters?: { name: string; extensions: string[] }[];

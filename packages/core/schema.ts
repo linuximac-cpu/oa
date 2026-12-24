@@ -220,10 +220,23 @@ export interface RuleGap {
   questions: MissingFieldQuestion[];
 }
 
+export const ASSET_BUCKET_LABELS: Record<AssetBucket, string> = {
+  fixed: '固定资产',
+  low_value: '低值耐用品',
+  consumable: '易耗品',
+  none: '不入资产（服务类）',
+};
+
 export interface PendingInteraction {
   id: string;
   caseId: string;
-  kind: 'missing_field' | 'rule_proposal' | 'submit_confirm' | 'offline_files' | 'captcha_or_takeover';
+  kind:
+    | 'missing_field'
+    | 'rule_proposal'
+    | 'submit_confirm'
+    | 'offline_files'
+    | 'captcha_or_takeover'
+    | 'stage_error';
   stage: WorkflowStageId | 'intake';
   title: string;
   description: string;
@@ -243,6 +256,14 @@ export interface PendingInteraction {
     needInvoice: boolean;
     needPhysicalPhoto: boolean;
     extraAttachmentNames?: string[];
+  };
+  stageErrorInfo?: {
+    stageLabel: string;
+    reason: string;
+    solutions: string[];
+    recommendedAction: 'open_settings_sso' | 'open_settings_llm' | 'open_browser' | 'retry';
+    targetUrl?: string;
+    screenshotPath?: string;
   };
   createdAt: string;
 }
@@ -526,7 +547,12 @@ export function createDefaultMemoryProfile(): UserMemoryProfile {
 
 export function createEmptyCase(partial?: Partial<CaseData>): CaseData {
   const now = new Date().toISOString();
-  const today = now.slice(0, 10);
+  const today = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
   return {
     id: `case_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     createdAt: now,

@@ -1,7 +1,17 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { AppSettings, AttachmentKind, RuleConfirmationInput, WorkflowStageId } from '../packages/core';
+import {
+  AppSettings,
+  AssetBucket,
+  AttachmentKind,
+  formatBeijingDate,
+  GoodsSubType,
+  ItemKind,
+  RuleConfirmationInput,
+  WorkflowStageId,
+} from '../packages/core';
 import { WorkflowOrchestrator } from './engine/orchestrator';
 import { PageAgent } from './engine/pageAgent';
 import { PortalSystemId, SessionManager } from './engine/sessionManager';
@@ -114,6 +124,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('memory:save', (_e, patch) => db.updateMemoryProfile(patch));
   ipcMain.handle('llm:test', () => qwen.testConnection());
+  ipcMain.handle('llm:polish-request', (_e, payload) => orchestrator.polishIntakeDraft(payload));
 
   ipcMain.handle('session:test-and-scan', async () => {
     const loginRes = await session.ensurePortalLoggedIn();
@@ -127,6 +138,22 @@ function registerIpcHandlers(): void {
   ipcMain.handle('session:focus-browser', (_e, system?: PortalSystemId) =>
     session.bringBrowserToFront(system)
   );
+
+  ipcMain.handle('session:open-url', async (_e, url?: string) => {
+    const targetUrl = url || db.getSettings().ssoLoginUrl;
+    const focused = await session.bringBrowserToFront();
+    if (focused) return { ok: true, message: '已切换至当前自动化浏览器窗口' };
+    try {
+      const ctx = await session.ensureBrowser();
+      const page = await ctx.newPage();
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+      await page.bringToFront().catch(() => {});
+      return { ok: true, message: `已打开 ${targetUrl}` };
+    } catch {
+      await shell.openExternal(targetUrl);
+      return { ok: true, message: `已通过系统默认浏览器打开 ${targetUrl}` };
+    }
+  });
 
   ipcMain.handle('case:create-intake', (_e, input) => orchestrator.createCaseFromIntake(input));
 
@@ -145,6 +172,23 @@ function registerIpcHandlers(): void {
     db.deleteCase(caseId);
     return { ok: true };
   });
+
+  ipcMain.handle(
+    'case:update-item',
+    (
+      _e,
+      caseId: string,
+      itemId: string,
+      patch: {
+        itemKind?: ItemKind;
+        goodsSubType?: GoodsSubType;
+        assetBucketOverride?: AssetBucket | 'auto';
+        unitPrice?: number;
+        quantity?: number;
+        unit?: string;
+      }
+    ) => orchestrator.updateCaseItem(caseId, itemId, patch)
+  );
 
   ipcMain.handle('case:resolve-rule', (_e, caseId: string, confirmation: RuleConfirmationInput) =>
     orchestrator.resolveRuleProposal(caseId, confirmation)
@@ -170,9 +214,15 @@ function registerIpcHandlers(): void {
       const results = [];
       for (const fp of filePaths) {
         const res = await archive.importExternalFile(caseData, fp, explicitKind);
+        db.appendLog({
+          caseId,
+          stage: 'intake',
+          level: 'info',
+          track: 'rule',
+          message: `导入附件自动识别为「${res.detectedCategoryLabel}」，规范改名归档：${res.attachment.fileName}`,
+        });
         results.push(res);
       }
-      // 如果正在等待线下材料，导入后清除阻塞以便立即点击续跑
       const latest = db.getCase(caseId);
       if (latest?.pendingInteraction?.kind === 'offline_files') {
         latest.pendingInteraction = null;
@@ -222,7 +272,7 @@ function registerIpcHandlers(): void {
     const bundle = db.exportRuleBook();
     const res = await dialog.showSaveDialog({
       title: '导出校内业务规则包（可分享给同部门新人导入）',
-      defaultPath: `校内业务规则包_${new Date().toISOString().slice(0, 10)}.json`,
+      defaultPath: `校内业务规则包_${formatBeijingDate()}.json`,
       filters: [{ name: 'JSON 规则包', extensions: ['json'] }],
     });
     if (res.canceled || !res.filePath) return { canceled: true };
@@ -240,6 +290,16 @@ function registerIpcHandlers(): void {
     const raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8')) as RuleBookExportBundle;
     const imported = db.importRuleBook(raw);
     return { canceled: false, ...imported };
+  });
+
+  ipcMain.handle('dialog:save-pasted-image', (_e, base64Data: string, ext = 'png') => {
+    const dir = path.join(os.tmpdir(), 'fvti-oa-pasted');
+    fs.mkdirSync(dir, { recursive: true });
+    const cleanExt = ext.replace(/[^a-zA-Z0-9]/g, '') || 'png';
+    const filePath = path.join(dir, `pasted_quote_${Date.now()}.${cleanExt}`);
+    const cleanB64 = base64Data.replace(/^data:[^;]+;base64,/, '');
+    fs.writeFileSync(filePath, Buffer.from(cleanB64, 'base64'));
+    return filePath;
   });
 
   ipcMain.handle(

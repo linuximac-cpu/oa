@@ -323,4 +323,76 @@ describe('3. 本地加密密钥库与阿里云通义千问中枢', () => {
     expect(parsed.usedLlm).toBe(true);
     expect(parsed.items[0].unit).toBe('台');
   });
+
+  it('北京时间格式化（UTC+8）、两项物品工作簿分项解析、自动改名归档与分类实时修改', async () => {
+    const {
+      formatBeijingDate,
+      formatBeijingTime,
+      parseXlsxBuffer,
+      ASSET_BUCKET_LABELS,
+    } = await import('../packages/core');
+    const { ArchiveManager } = await import('../electron/store/archiveManager');
+
+    // 1. 北京时间 UTC+8 校验（UTC 07:20:12 -> 北京 15:20:12；UTC 17:00 -> 次日北京 01:00）
+    expect(formatBeijingTime('2026-12-24T07:20:12.000Z')).toBe('15:20:12');
+    expect(formatBeijingDate('2026-12-24T17:00:00.000Z')).toBe('2026-12-25');
+
+    // 2. 构造真实 2 物品工作簿（完全复现用户截图「工作簿.xlsx」：品名/型号/规格/数量/单位/单价/金额）
+    const zip = new JSZip();
+    const strings = [
+      '品名', '型号', '规格', '数量', '单位', '单价', '金额',
+      '实训项目\n风险评估\n汇总表', '亚克力', '60*40', '面',
+      '手机袋', '牛津布', '30格', '个',
+    ];
+    zip.file(
+      'xl/sharedStrings.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${strings
+        .map((s) => `<si><t>${s}</t></si>`)
+        .join('')}</sst>`
+    );
+    zip.file(
+      'xl/worksheets/sheet1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c><c r="E1" t="s"><v>4</v></c><c r="F1" t="s"><v>5</v></c><c r="G1" t="s"><v>6</v></c></row>
+        <row r="2"><c r="A2" t="s"><v>7</v></c><c r="B2" t="s"><v>8</v></c><c r="C2" t="s"><v>9</v></c><c r="D2"><v>46</v></c><c r="E2" t="s"><v>10</v></c><c r="F2"><v>100</v></c><c r="G2"><v>4600</v></c></row>
+        <row r="3"><c r="A3" t="s"><v>11</v></c><c r="B3" t="s"><v>12</v></c><c r="C3" t="s"><v>13</v></c><c r="D3"><v>40</v></c><c r="E3" t="s"><v>14</v></c><c r="F3"><v>50</v></c><c r="G3"><v>2000</v></c></row>
+      </sheetData></worksheet>`
+    );
+    const xlsxBuf = await zip.generateAsync({ type: 'nodebuffer' });
+
+    const parsed = await parseXlsxBuffer(Uint8Array.from(xlsxBuf).buffer);
+    expect(parsed.isProcurementList).toBe(true);
+    expect(parsed.items.length).toBe(2);
+    expect(parsed.items[0].name).toBe('实训项目风险评估汇总表');
+    expect(parsed.items[0].quantity).toBe(46);
+    expect(parsed.items[0].unit).toBe('面');
+    expect(parsed.items[0].unitPrice).toBe(100);
+    expect(classifyProcurementItem(parsed.items[0]).bucket).toBe('consumable');
+    expect(ASSET_BUCKET_LABELS[classifyProcurementItem(parsed.items[0]).bucket]).toBe('易耗品');
+
+    expect(parsed.items[1].name).toBe('手机袋');
+    expect(parsed.items[1].quantity).toBe(40);
+    expect(parsed.items[1].unit).toBe('个');
+    expect(parsed.items[1].unitPrice).toBe(50);
+    expect(classifyProcurementItem(parsed.items[1]).bucket).toBe('consumable');
+
+    // 3. 验证上传「工作簿.xlsx」自动识别为采购明细并按事项名称规范改名归档
+    const dir = makeTmpDir();
+    const db = new LocalDb(dir, path.join(dir, '归档'));
+    const archive = new ArchiveManager(db, { templatesDir: path.resolve('packages/core/templates') });
+    const srcWorkbook = path.join(dir, '工作簿.xlsx');
+    fs.writeFileSync(srcWorkbook, xlsxBuf);
+
+    const caseData = db.upsertCase(
+      createEmptyCase({
+        projectName: '实训室风险评估公示与手机袋采购',
+        shortName: '实训风险评估及手机袋',
+      })
+    );
+    const imp = await archive.importExternalFile(caseData, srcWorkbook);
+    expect(imp.attachment.kind).toBe('procurement_excel');
+    expect(imp.attachment.fileName).toBe('实训风险评估及手机袋采购明细表.xlsx');
+    expect(imp.attachment.fileName).not.toBe('工作簿.xlsx');
+    expect(imp.parsedItems?.length).toBe(2);
+  });
 });

@@ -450,4 +450,54 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
     expect(financeUnknownFieldValue).toBe('YS-2026-204'); // AI 自动填报未知必填项！
     expect(financeStep4Count).toBeGreaterThanOrEqual(3); // OA单 + 采购申请表 + 入库单 + 办结通知书（不含发票）
   }, 60000);
+
+  it('精准识别异步渲染的「统一身份认证」页面（请输入学号/工号 + 请输入密码 + 校验码不区分大小写），填完账密并引导人工输校验码', async () => {
+    let capturedUser = '';
+    let capturedPass = '';
+    const spaServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>统一身份认证</title></head><body>
+        <div id="app">加载中...</div>
+        <script>
+          setTimeout(() => {
+            document.getElementById('app').innerHTML = \`
+              <h1>统一身份认证</h1>
+              <input id="u" type="text" placeholder="请输入学号/工号" />
+              <input id="p" type="password" placeholder="请输入密码" />
+              <input id="c" type="text" placeholder="校验码不区分大小写" />
+              <button type="button">登 录</button>
+              <div>企业微信扫码</div>
+            \`;
+          }, 700);
+        </script>
+      </body></html>`);
+    });
+
+    await new Promise<void>((resolve) => spaServer.listen(0, '127.0.0.1', () => resolve()));
+    const spaAddr = spaServer.address();
+    const spaUrl = spaAddr && typeof spaAddr === 'object' ? `http://127.0.0.1:${spaAddr.port}/login` : '';
+
+    const spaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-sso-spa-'));
+    const spaDb = new LocalDb(spaDir);
+    const spaSecrets = new SecretStore(spaDir);
+    spaDb.updateSettings({ ssoLoginUrl: spaUrl, ssoUsername: '2026099', headlessMode: true });
+    spaSecrets.setSecret('ssoPassword', 'MyRealPass#88');
+
+    const spaSession = new SessionManager(spaDb, spaSecrets);
+    try {
+      const res = await spaSession.ensurePortalLoggedIn();
+      expect(res.ok).toBe(false);
+      expect(res.needsCaptcha).toBe(true);
+      expect(res.message).toContain('图形校验码');
+      expect(res.page).toBeDefined();
+      capturedUser = await res.page!.locator('#u').inputValue();
+      capturedPass = await res.page!.locator('#p').inputValue();
+      expect(capturedUser).toBe('2026099');
+      expect(capturedPass).toBe('MyRealPass#88');
+    } finally {
+      await spaSession.close();
+      await new Promise<void>((resolve) => spaServer.close(() => resolve()));
+      fs.rmSync(spaDir, { recursive: true, force: true });
+    }
+  }, 30000);
 });

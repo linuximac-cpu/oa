@@ -6,6 +6,7 @@ import {
   calcWarrantyDate,
   CaseData,
   EnhancedWorkflowPlan,
+  formatBeijingDate,
   getEffectiveTotalAmount,
   LearnedBusinessRule,
   MissingFieldQuestion,
@@ -433,7 +434,7 @@ export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNo
     message: `采购申请已提交${trackingNo ? `，追踪号 ${trackingNo}` : ''}，后台将定时巡检审批并静默导出《采购申请表.pdf》。`,
     updatedCase: {
       procurementTrackingNo: trackingNo,
-      procurementSubmitDate: new Date().toISOString().slice(0, 10),
+      procurementSubmitDate: formatBeijingDate(),
       applicantName,
       applicantPhone,
       applicantDept: sysDept || ctx.caseData.applicantDept,
@@ -700,7 +701,7 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
   await ctx.agent.clickByTexts(page, ['采购验收入库', '验收入库', '发起验收', '快速验收']).catch(() => false);
   await page.waitForTimeout(300);
 
-  const accDate = ctx.caseData.acceptanceDate || new Date().toISOString().slice(0, 10);
+  const accDate = ctx.caseData.acceptanceDate || formatBeijingDate();
   const rDate = await ctx.agent.fillByLabels(page, ['验收时间', '验收日期'], accDate);
   fillLogs.push({ label: '*验收时间', value: accDate, status: rDate.ok ? 'filled' : 'skipped', confidence: 'high', track: 'script', reason: rDate.reason });
 

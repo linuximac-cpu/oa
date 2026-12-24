@@ -2,10 +2,13 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
   Eye,
   FileText,
   HelpCircle,
   Printer,
+  RefreshCw,
+  Settings,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -19,9 +22,22 @@ interface InteractionPanelProps {
   onResolveFields: (answers: Record<string, string>) => Promise<void>;
   onConfirmSubmit: () => Promise<void>;
   onUploadFiles: (explicitKind?: string) => Promise<void>;
+  onDropFiles: (filePaths: string[], explicitKind?: string) => Promise<void>;
   onOpenPath: (p: string) => Promise<void>;
   onFocusBrowser: () => Promise<void>;
-  onResumeAfterCaptcha: () => Promise<void>;
+  onOpenSystemUrl: (url?: string) => Promise<void>;
+  onGoToSettings: () => void;
+  onRetryStage: () => Promise<void>;
+}
+
+function extractDroppedPaths(files: FileList): string[] {
+  const paths: string[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const p = window.oaApi?.getPathForFile(f) || (f as unknown as { path?: string }).path || '';
+    if (p) paths.push(p);
+  }
+  return paths;
 }
 
 export const InteractionPanel: React.FC<InteractionPanelProps> = ({
@@ -31,11 +47,13 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   onResolveFields,
   onConfirmSubmit,
   onUploadFiles,
+  onDropFiles,
   onOpenPath,
   onFocusBrowser,
-  onResumeAfterCaptcha,
+  onOpenSystemUrl,
+  onGoToSettings,
+  onRetryStage,
 }) => {
-  // 规则学习表单状态
   const [ruleName, setRuleName] = useState('');
   const [requireOa, setRequireOa] = useState<'yes' | 'default'>('default');
   const [requireContract, setRequireContract] = useState(false);
@@ -43,9 +61,8 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   const [extraAttText, setExtraAttText] = useState('');
   const [userNotes, setUserNotes] = useState('');
   const [saveToRuleBook, setSaveToRuleBook] = useState(true);
-
-  // 缺项反问表单状态
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [dragOver, setDragOver] = useState(false);
 
   useEffect(() => {
     if (interaction.kind === 'rule_proposal' && interaction.ruleGap) {
@@ -67,10 +84,68 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
     }
   }, [interaction.id]);
 
+  // 1. 受阻原因诊断与一键直达解决卡片
+  if (interaction.kind === 'stage_error' && interaction.stageErrorInfo) {
+    const err = interaction.stageErrorInfo;
+    return (
+      <div className="interaction-banner error" id="interaction-anchor">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
+          <AlertTriangle size={19} color="#dc2626" />
+          <strong style={{ fontSize: 15, color: '#991b1b' }}>{interaction.title}</strong>
+          <span className="badge badge-danger">{err.stageLabel}</span>
+        </div>
+        <div
+          style={{
+            background: '#fff',
+            border: '1px solid #fecaca',
+            borderRadius: 8,
+            padding: '10px 12px',
+            marginBottom: 12,
+            color: '#7f1d1d',
+            fontSize: 13,
+          }}
+        >
+          <strong>受阻原因：</strong>
+          {err.reason}
+        </div>
+        <div style={{ marginBottom: 14, fontSize: 13, color: '#7f1d1d' }}>
+          <strong>建议解决步骤：</strong>
+          <ol style={{ margin: '6px 0 0', paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {err.solutions.map((s, idx) => (
+              <li key={idx}>{s}</li>
+            ))}
+          </ol>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+          {(err.recommendedAction === 'open_settings_sso' || err.recommendedAction === 'open_settings_llm') && (
+            <button className="btn btn-primary" onClick={onGoToSettings}>
+              <Settings size={15} /> 前往「一次配置」修改设置
+            </button>
+          )}
+          <button
+            className={err.recommendedAction === 'open_browser' ? 'btn btn-primary' : 'btn'}
+            onClick={() => void onOpenSystemUrl(err.targetUrl)}
+          >
+            <ExternalLink size={15} /> 打开目标系统网页 / 查看浏览器现场
+          </button>
+          {err.screenshotPath && (
+            <button className="btn" onClick={() => void onOpenPath(err.screenshotPath!)}>
+              <FileText size={15} /> 查看受阻截图
+            </button>
+          )}
+          <button className="btn btn-success" disabled={busy} onClick={() => void onRetryStage()}>
+            <RefreshCw size={15} /> 已处理，重新尝试当前环节
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 2. 1万元以上新业务规则确认与自学习卡片
   if (interaction.kind === 'rule_proposal' && interaction.ruleGap) {
     const gap = interaction.ruleGap;
     return (
-      <div className="interaction-banner rule">
+      <div className="interaction-banner rule" id="interaction-anchor">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
           <Sparkles size={18} color="#7c3aed" />
           <strong style={{ fontSize: 15, color: '#4c1d95' }}>{interaction.title}</strong>
@@ -168,9 +243,10 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
     );
   }
 
+  // 3. 缺项反问卡
   if (interaction.kind === 'missing_field' && interaction.questions) {
     return (
-      <div className="interaction-banner">
+      <div className="interaction-banner" id="interaction-anchor">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
           <HelpCircle size={18} color="#d97706" />
           <strong style={{ fontSize: 15, color: '#92400e' }}>{interaction.title}</strong>
@@ -207,11 +283,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
           ))}
         </div>
         <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
-          <button
-            className="btn btn-primary"
-            disabled={busy}
-            onClick={() => void onResolveFields(answers)}
-          >
+          <button className="btn btn-primary" disabled={busy} onClick={() => void onResolveFields(answers)}>
             <CheckCircle2 size={16} /> 确认并继续自动办理
           </button>
         </div>
@@ -219,10 +291,11 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
     );
   }
 
+  // 4. L2/L3 提交前核对闸门卡
   if (interaction.kind === 'submit_confirm' && interaction.submitSummary) {
     const sum = interaction.submitSummary;
     return (
-      <div className="interaction-banner confirm">
+      <div className="interaction-banner confirm" id="interaction-anchor">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
           <ShieldCheck size={19} color="#2563eb" />
           <strong style={{ fontSize: 15, color: '#1e3a8a' }}>{interaction.title}</strong>
@@ -284,15 +357,32 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
     );
   }
 
+  // 5. 线下材料补充卡（支持直接拖放文件进入！）
   if (interaction.kind === 'offline_files' && interaction.offlineFilesRequest) {
     const req = interaction.offlineFilesRequest;
     return (
-      <div className="interaction-banner">
+      <div
+        id="interaction-anchor"
+        className={`interaction-banner drop-zone ${dragOver ? 'drag-over' : ''}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          const paths = extractDroppedPaths(e.dataTransfer.files);
+          if (paths.length > 0) void onDropFiles(paths);
+        }}
+      >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
           <Upload size={18} color="#d97706" />
           <strong style={{ fontSize: 15, color: '#92400e' }}>{interaction.title}</strong>
         </div>
-        <p style={{ margin: '0 0 12px', fontSize: 13, color: '#78350f' }}>{interaction.description}</p>
+        <p style={{ margin: '0 0 12px', fontSize: 13, color: '#78350f' }}>
+          {interaction.description}（<strong>支持直接把文件/图片拖进此框</strong>，自动识别并按事项名称改名归档）
+        </p>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
           {req.fastAcceptanceDraftPath && (
             <button className="btn" onClick={() => void onOpenPath(req.fastAcceptanceDraftPath!)}>
@@ -331,19 +421,23 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
     );
   }
 
+  // 6. 图形校验码 / 企业微信扫码人工接管卡
   return (
-    <div className="interaction-banner">
+    <div className="interaction-banner" id="interaction-anchor">
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
         <AlertTriangle size={18} color="#d97706" />
         <strong style={{ fontSize: 15, color: '#92400e' }}>{interaction.title}</strong>
       </div>
       <p style={{ margin: '0 0 12px', fontSize: 13, color: '#78350f' }}>{interaction.description}</p>
-      <div style={{ display: 'flex', gap: 10 }}>
-        <button className="btn" onClick={() => void onFocusBrowser()}>
-          <Eye size={15} /> 切到浏览器窗口
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+        <button className="btn" onClick={() => void onOpenSystemUrl()}>
+          <Eye size={15} /> 切到浏览器窗口输入校验码 / 扫码
         </button>
-        <button className="btn btn-primary" disabled={busy} onClick={() => void onResumeAfterCaptcha()}>
-          <CheckCircle2 size={15} /> 已完成验证，继续运行
+        <button className="btn" onClick={onGoToSettings}>
+          <Settings size={15} /> 去「一次配置」核对账号密码
+        </button>
+        <button className="btn btn-primary" disabled={busy} onClick={() => void onRetryStage()}>
+          <CheckCircle2 size={15} /> 已登录信息门户，继续运行
         </button>
       </div>
     </div>

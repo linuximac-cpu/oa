@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { BookOpen, Bot, Inbox, PlusCircle, Settings } from 'lucide-react';
 import {
   AppSettings,
+  AssetBucket,
   createDefaultMemoryProfile,
   createDefaultSettings,
+  GoodsSubType,
+  ItemKind,
   LearnedBusinessRule,
   LearnedFieldMapping,
   RuleConfirmationInput,
@@ -38,29 +41,32 @@ export default function App() {
     }, 4500);
   }, []);
 
-  const refreshAll = useCallback(async (focusCaseId?: string | null) => {
-    const api = window.oaApi;
-    if (!api) return;
-    const boot = await api.getBootstrap();
-    setSettings(boot.settings);
-    setMemoryProfile(boot.memoryProfile);
-    setCases(boot.cases);
-    setLearnedRules(boot.learnedRules);
-    setLearnedMappings(boot.learnedMappings);
-    setPortalOnline(boot.sessionSummary.portalOnline);
+  const refreshAll = useCallback(
+    async (focusCaseId?: string | null) => {
+      const api = window.oaApi;
+      if (!api) return;
+      const boot = await api.getBootstrap();
+      setSettings(boot.settings);
+      setMemoryProfile(boot.memoryProfile);
+      setCases(boot.cases);
+      setLearnedRules(boot.learnedRules);
+      setLearnedMappings(boot.learnedMappings);
+      setPortalOnline(boot.sessionSummary.portalOnline);
 
-    const nextId =
-      focusCaseId !== undefined
-        ? focusCaseId
-        : selectedCaseId || boot.cases[0]?.caseData.id || null;
-    setSelectedCaseId(nextId);
-    if (nextId) {
-      const d = await api.getCaseDetail(nextId);
-      setSelectedDetail(d);
-    } else {
-      setSelectedDetail(null);
-    }
-  }, [selectedCaseId]);
+      const nextId =
+        focusCaseId !== undefined
+          ? focusCaseId
+          : selectedCaseId || boot.cases[0]?.caseData.id || null;
+      setSelectedCaseId(nextId);
+      if (nextId) {
+        const d = await api.getCaseDetail(nextId);
+        setSelectedDetail(d);
+      } else {
+        setSelectedDetail(null);
+      }
+    },
+    [selectedCaseId]
+  );
 
   useEffect(() => {
     void refreshAll();
@@ -84,6 +90,19 @@ export default function App() {
     setSelectedDetail(d);
   };
 
+  const handleImportCasePaths = async (caseId: string, filePaths: string[], explicitKind?: string) => {
+    if (!window.oaApi || filePaths.length === 0) return;
+    setBusy(true);
+    try {
+      const res = await window.oaApi.importCaseFiles(caseId, filePaths, explicitKind);
+      await refreshAll(caseId);
+      const names = res.map((r) => `${r.attachment.fileName}（${r.detectedCategoryLabel}）`).join('、');
+      showToast(`已自动识别并规范改名归档：${names}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const attentionCount = cases.filter((c) => Boolean(c.caseData.pendingInteraction)).length;
 
   return (
@@ -99,39 +118,27 @@ export default function App() {
           </div>
         </div>
 
-        <button
-          className={`nav-btn ${activeTab === 'new' ? 'active' : ''}`}
-          onClick={() => setActiveTab('new')}
-        >
+        <button className={`nav-btn ${activeTab === 'new' ? 'active' : ''}`} onClick={() => setActiveTab('new')}>
           <PlusCircle size={17} /> 发起新事项
         </button>
 
-        <button
-          className={`nav-btn ${activeTab === 'cases' ? 'active' : ''}`}
-          onClick={() => setActiveTab('cases')}
-        >
+        <button className={`nav-btn ${activeTab === 'cases' ? 'active' : ''}`} onClick={() => setActiveTab('cases')}>
           <Inbox size={17} /> 我的事项
           {attentionCount > 0 ? (
             <span className="nav-badge" style={{ background: '#f59e0b' }}>
-              {attentionCount} 待确认
+              {attentionCount} 待处理
             </span>
           ) : (
             cases.length > 0 && <span className="nav-badge">{cases.length}</span>
           )}
         </button>
 
-        <button
-          className={`nav-btn ${activeTab === 'rules' ? 'active' : ''}`}
-          onClick={() => setActiveTab('rules')}
-        >
+        <button className={`nav-btn ${activeTab === 'rules' ? 'active' : ''}`} onClick={() => setActiveTab('rules')}>
           <BookOpen size={17} /> 校内规则库
           {learnedRules.length > 0 && <span className="nav-badge">{learnedRules.length}</span>}
         </button>
 
-        <button
-          className={`nav-btn ${activeTab === 'settings' ? 'active' : ''}`}
-          onClick={() => setActiveTab('settings')}
-        >
+        <button className={`nav-btn ${activeTab === 'settings' ? 'active' : ''}`} onClick={() => setActiveTab('settings')}>
           <Settings size={17} /> 一次配置
         </button>
 
@@ -155,13 +162,25 @@ export default function App() {
             onPickFiles={async (kind) => {
               if (!window.oaApi) return [];
               return window.oaApi.pickFiles({
-                title: kind === 'images' ? '选择报价单照片/截图' : '选择电子发票/预算明细等附件',
+                title: kind === 'images' ? '选择报价单照片/截图' : '选择工作簿(.xlsx)/电子发票/预算明细等附件',
                 multi: true,
                 filters:
                   kind === 'images'
                     ? [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
-                    : [{ name: '文档与发票', extensions: ['pdf', 'xlsx', 'docx', 'png', 'jpg'] }],
+                    : [{ name: '工作簿与文档', extensions: ['xlsx', 'csv', 'pdf', 'docx', 'png', 'jpg'] }],
               });
+            }}
+            onSavePastedImage={async (base64, ext) => {
+              if (!window.oaApi) return null;
+              const p = await window.oaApi.savePastedImage(base64, ext);
+              showToast('已捕获粘贴的截图作为报价单图片');
+              return p;
+            }}
+            onPolishDraft={async (payload) => {
+              if (!window.oaApi) return null;
+              const res = await window.oaApi.polishIntakeDraft(payload);
+              showToast(res.usedLlm ? '已由通义千问提炼并润色标题与请示正文' : '已使用本地模板整理标题与正文（配置 API Key 可获 AI 润色）');
+              return res;
             }}
             onSubmitIntake={async (payload) => {
               if (!window.oaApi) {
@@ -245,22 +264,25 @@ export default function App() {
                 setBusy(false);
               }
             }}
+            onUpdateCaseItem={async (
+              caseId: string,
+              itemId: string,
+              patch: { itemKind?: ItemKind; goodsSubType?: GoodsSubType; assetBucketOverride?: AssetBucket | 'auto' }
+            ) => {
+              if (!window.oaApi) return;
+              const res = await window.oaApi.updateCaseItem(caseId, itemId, patch);
+              await refreshAll(caseId);
+              showToast(`分类已更新，当前办理路线：${res.plan.branchLabel}`);
+            }}
             onUploadCaseFiles={async (caseId, explicitKind) => {
               if (!window.oaApi) return;
               const files = await window.oaApi.pickFiles({
-                title: '选择要导入归档的文件',
+                title: '选择要导入归档的文件（工作簿/发票/扫描件/照片）',
                 multi: true,
               });
-              if (files.length === 0) return;
-              setBusy(true);
-              try {
-                const res = await window.oaApi.importCaseFiles(caseId, files, explicitKind);
-                await refreshAll(caseId);
-                showToast(`已规范命名并归档 ${res.length} 份文件`);
-              } finally {
-                setBusy(false);
-              }
+              await handleImportCasePaths(caseId, files, explicitKind);
             }}
+            onDropCaseFiles={handleImportCasePaths}
             onOpenPath={async (p) => {
               const res = await window.oaApi?.openPath(p);
               if (res && !res.ok) showToast(res.message);
@@ -269,6 +291,11 @@ export default function App() {
               const ok = await window.oaApi?.bringBrowserToFront();
               if (!ok) showToast('浏览器尚未启动，点击「自动推进下一环节」时会自动唤起');
             }}
+            onOpenSystemUrl={async (url) => {
+              const res = await window.oaApi?.openSystemUrlInBrowser(url);
+              if (res?.message) showToast(res.message);
+            }}
+            onGoToSettings={() => setActiveTab('settings')}
           />
         )}
 

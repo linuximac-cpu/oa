@@ -20,6 +20,17 @@ export function sanitizeFileSegment(raw: string): string {
     .trim();
 }
 
+/**
+ * 判断原始文件名是否属于无意义的默认/临时文件名（如 工作簿.xlsx / 新建表 / 微信图片 / image / Screenshot）
+ */
+export function isGenericOriginalStem(stem: string): boolean {
+  const clean = stem.replace(/\s+/g, '').toLowerCase();
+  if (!clean) return true;
+  return /^(工作簿\d*|工作表\d*|sheet\d*|book\d*|新建.*|未命名.*|image\d*|img[_-]?\d*|screenshot.*|截屏.*|截图.*|微信图片.*|wx_camera.*|pasted.*|[0-9a-f]{8,})$/i.test(
+    clean
+  );
+}
+
 export function buildSafeFileName(
   projectBaseName: string,
   suffix: string,
@@ -54,39 +65,47 @@ export function buildSafeFileName(
   };
 }
 
+/**
+ * 统一按「事项名称 + 附件类型标识」生成规范归档文件名（严格遵守 ≤50汉字 / 100字符 护栏）：
+ * 无论工作簿、报价单、预算明细还是其他资料，均自动冠以事项名称并替换掉「工作簿」等无意义原名。
+ */
 export function getStandardAttachmentName(
   kind: AttachmentKind,
   projectName: string,
   extra?: { invoiceLast6?: string; photoIndex?: number; originalName?: string; customLabel?: string }
 ): { fileName: string; truncated: boolean } {
-  const base = projectName || '未命名事项';
+  const base = sanitizeFileSegment(projectName) || '未命名事项';
+  const origExt = extra?.originalName?.match(/\.[a-zA-Z0-9]+$/)?.[0]?.toLowerCase() || '';
+  const origStem = extra?.originalName ? extra.originalName.replace(/\.[a-zA-Z0-9]+$/, '') : '';
+
   switch (kind) {
     case 'oa_approval_pdf':
       return buildSafeFileName(base, '请示审批单', '.pdf');
-    case 'procurement_excel':
-      return buildSafeFileName(base, '采购明细导入', '.xlsx');
+    case 'procurement_excel': {
+      const ext = origExt === '.csv' ? '.csv' : '.xlsx';
+      return buildSafeFileName(base, extra?.customLabel || '采购明细导入', ext);
+    }
     case 'procurement_application_pdf':
       return buildSafeFileName(base, '采购申请表', '.pdf');
     case 'procurement_approval_form_pdf':
       return buildSafeFileName(base, '采购文件审批表', '.pdf');
     case 'quote_file': {
-      const origExt = extra?.originalName?.match(/\.[a-zA-Z0-9]+$/)?.[0] || '.pdf';
-      return buildSafeFileName(base, extra?.customLabel || '报价单', origExt);
+      const ext = origExt || '.pdf';
+      return buildSafeFileName(base, extra?.customLabel || '报价单', ext);
     }
     case 'contract_pdf':
-      return buildSafeFileName(base, '采购合同', '.pdf');
+      return buildSafeFileName(base, '采购合同', origExt || '.pdf');
     case 'fast_acceptance_draft':
       return buildSafeFileName(base, '快速验收单', '.docx');
     case 'fast_acceptance_signed_pdf':
       return buildSafeFileName(base, '快速验收单', '.pdf');
     case 'invoice_original': {
       const tail = extra?.invoiceLast6 ? `电子发票_${extra.invoiceLast6}` : '电子发票';
-      return buildSafeFileName(base, tail, '.pdf');
+      return buildSafeFileName(base, tail, origExt || '.pdf');
     }
     case 'physical_photo': {
       const idx = extra?.photoIndex ?? 1;
-      const origExt = extra?.originalName?.match(/\.[a-zA-Z0-9]+$/)?.[0] || '.jpg';
-      return buildSafeFileName(base, `实物照_${idx}`, origExt);
+      return buildSafeFileName(base, `实物照_${idx}`, origExt || '.jpg');
     }
     case 'asset_fixed_pdf':
       return buildSafeFileName(base, '固定资产入库单', '.pdf');
@@ -96,12 +115,23 @@ export function getStandardAttachmentName(
       return buildSafeFileName(base, '易耗品入库单', '.pdf');
     case 'completion_notice_pdf':
       return buildSafeFileName(base, '办结通知书', '.pdf');
+    case 'budget_or_minutes': {
+      const ext = origExt || '.pdf';
+      const label =
+        extra?.customLabel ||
+        (!isGenericOriginalStem(origStem) && !origStem.includes(base)
+          ? origStem
+          : origExt === '.xlsx' || origExt === '.xls' || origExt === '.csv'
+            ? '预算明细'
+            : '佐证材料');
+      return buildSafeFileName(base, label, ext);
+    }
     default: {
-      const raw = extra?.originalName || '附件.pdf';
-      const dot = raw.lastIndexOf('.');
-      const stem = dot > 0 ? raw.slice(0, dot) : raw;
-      const ext = dot > 0 ? raw.slice(dot) : '.pdf';
-      return buildSafeFileName(stem, extra?.customLabel || '', ext);
+      const ext = origExt || '.pdf';
+      const meaningfulSuffix =
+        extra?.customLabel ||
+        (!isGenericOriginalStem(origStem) && !origStem.includes(base) ? origStem : '相关附件');
+      return buildSafeFileName(base, meaningfulSuffix, ext);
     }
   }
 }

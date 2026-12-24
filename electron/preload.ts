@@ -1,10 +1,19 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 const oaApi = {
+  // 文件拖放真实本地路径提取（Electron 32+ 必需）
+  getPathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file) || '';
+    } catch {
+      return '';
+    }
+  },
+
   // 初始化快照
   getBootstrap: () => ipcRenderer.invoke('app:bootstrap'),
 
-  // 设置与凭据（密码与 API Key 只进不出，前端仅获知 hasSsoPassword / hasApiKey）
+  // 设置与凭据（密码与 API Key 只进不出）
   saveSettings: (payload: {
     settingsPatch?: Record<string, unknown>;
     ssoPassword?: string;
@@ -12,13 +21,22 @@ const oaApi = {
   }) => ipcRenderer.invoke('settings:save', payload),
   saveMemoryProfile: (patch: Record<string, unknown>) => ipcRenderer.invoke('memory:save', patch),
   testLlmConnection: () => ipcRenderer.invoke('llm:test'),
+  polishIntakeDraft: (payload: {
+    userRequest: string;
+    itemsRawText?: string;
+    fundingChannelText?: string;
+    attachmentPaths?: string[];
+  }) => ipcRenderer.invoke('llm:polish-request', payload),
   testPortalLoginAndScan: () => ipcRenderer.invoke('session:test-and-scan'),
   bringBrowserToFront: (system?: string) => ipcRenderer.invoke('session:focus-browser', system),
+  openSystemUrlInBrowser: (url?: string) => ipcRenderer.invoke('session:open-url', url),
 
   // 事项全生命周期
   createCaseFromIntake: (input: Record<string, unknown>) => ipcRenderer.invoke('case:create-intake', input),
   getCaseDetail: (caseId: string) => ipcRenderer.invoke('case:detail', caseId),
   deleteCase: (caseId: string) => ipcRenderer.invoke('case:delete', caseId),
+  updateCaseItem: (caseId: string, itemId: string, patch: Record<string, unknown>) =>
+    ipcRenderer.invoke('case:update-item', caseId, itemId, patch),
   resolveRuleProposal: (caseId: string, confirmation: Record<string, unknown>) =>
     ipcRenderer.invoke('case:resolve-rule', caseId, confirmation),
   resolveMissingFields: (caseId: string, answers: Record<string, string>) =>
@@ -38,7 +56,9 @@ const oaApi = {
   exportRuleBook: () => ipcRenderer.invoke('rules:export'),
   importRuleBook: () => ipcRenderer.invoke('rules:import'),
 
-  // 本地文件与系统对话框
+  // 本地文件、剪贴板截图保存与系统对话框
+  savePastedImage: (base64Data: string, ext?: string) =>
+    ipcRenderer.invoke('dialog:save-pasted-image', base64Data, ext),
   pickFiles: (options?: { title?: string; filters?: { name: string; extensions: string[] }[]; multi?: boolean }) =>
     ipcRenderer.invoke('dialog:pick-files', options),
   pickDirectory: () => ipcRenderer.invoke('dialog:pick-directory'),

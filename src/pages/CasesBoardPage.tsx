@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
   Eye,
@@ -10,10 +11,16 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  ASSET_BUCKET_LABELS,
+  AssetBucket,
   BUDGET_TIER_LABELS,
   calcFinanceDocPageCount,
   classifyProcurementItem,
+  formatBeijingDateTime,
+  formatBeijingTime,
   getEffectiveTotalAmount,
+  GoodsSubType,
+  ItemKind,
   RuleConfirmationInput,
   STAGE_LABELS,
   StageRunState,
@@ -33,9 +40,17 @@ interface CasesBoardPageProps {
   onPollApprovals: () => Promise<void>;
   onResolveRule: (caseId: string, conf: RuleConfirmationInput) => Promise<void>;
   onResolveFields: (caseId: string, answers: Record<string, string>) => Promise<void>;
+  onUpdateCaseItem: (
+    caseId: string,
+    itemId: string,
+    patch: { itemKind?: ItemKind; goodsSubType?: GoodsSubType; assetBucketOverride?: AssetBucket | 'auto' }
+  ) => Promise<void>;
   onUploadCaseFiles: (caseId: string, explicitKind?: string) => Promise<void>;
+  onDropCaseFiles: (caseId: string, filePaths: string[], explicitKind?: string) => Promise<void>;
   onOpenPath: (p: string) => Promise<void>;
   onFocusBrowser: () => Promise<void>;
+  onOpenSystemUrl: (url?: string) => Promise<void>;
+  onGoToSettings: () => void;
 }
 
 const STATE_LABEL: Record<StageRunState, { text: string; cls: string }> = {
@@ -51,6 +66,15 @@ const STATE_LABEL: Record<StageRunState, { text: string; cls: string }> = {
   error: { text: '受阻需查看', cls: 'badge-danger' },
 };
 
+const PROJECT_TYPE_OPTIONS: { value: string; label: string; itemKind: ItemKind; goodsSubType: GoodsSubType }[] = [
+  { value: 'goods:general', label: '常规货物', itemKind: 'goods', goodsSubType: 'general' },
+  { value: 'goods:equipment', label: '设备', itemKind: 'goods', goodsSubType: 'equipment' },
+  { value: 'goods:furniture', label: '家具/用具', itemKind: 'goods', goodsSubType: 'furniture' },
+  { value: 'goods:book', label: '图书和档案', itemKind: 'goods', goodsSubType: 'book' },
+  { value: 'goods:software', label: '软件/无形', itemKind: 'goods', goodsSubType: 'software' },
+  { value: 'service:general', label: '服务类', itemKind: 'service', goodsSubType: 'general' },
+];
+
 export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   cases,
   selectedCaseId,
@@ -62,19 +86,40 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   onPollApprovals,
   onResolveRule,
   onResolveFields,
+  onUpdateCaseItem,
   onUploadCaseFiles,
+  onDropCaseFiles,
   onOpenPath,
   onFocusBrowser,
+  onOpenSystemUrl,
+  onGoToSettings,
 }) => {
+  const [attDragOver, setAttDragOver] = useState(false);
+
   const allOrderedStages = (detail?.plan.orderedStages || []).concat(detail?.plan.skippedStages || []);
   const docPages = detail ? calcFinanceDocPageCount(detail.attachments) : null;
+
+  const handleStageNodeClick = (stageId: WorkflowStageId, st: StageRunState) => {
+    if (!detail) return;
+    if (st === 'error' || st === 'awaiting_input' || st === 'awaiting_submit_confirm' || st === 'awaiting_offline_files') {
+      const anchor = document.getElementById('interaction-anchor');
+      if (anchor) {
+        anchor.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+      // 兼容历史旧事项没有生成 stage_error 交互卡时，直接帮用户切到浏览器现场或设置页
+      if (st === 'error') {
+        void onOpenSystemUrl();
+      }
+    }
+  };
 
   return (
     <div>
       <div className="page-header">
         <div>
           <h1 className="page-title">我的代办事项</h1>
-          <p className="page-desc">像查快递一样实时查看每个事项的自动推进状态、归档单据与审批巡检进度。</p>
+          <p className="page-desc">像查快递一样实时查看每个事项的自动推进状态、归档单据与审批巡检进度（时间统一按北京时间显示）。</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="btn" disabled={busy} onClick={() => void onPollApprovals()}>
@@ -112,7 +157,13 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                   <div className="chip-row" style={{ marginTop: 8 }}>
                     <span className="badge badge-gray">{BUDGET_TIER_LABELS[plan.budgetTier]}</span>
                     {hasAttention && (
-                      <span className="badge badge-warn">🔔 需要处理 1 步</span>
+                      <span
+                        className={`badge ${
+                          caseData.pendingInteraction?.kind === 'stage_error' ? 'badge-danger' : 'badge-warn'
+                        }`}
+                      >
+                        {caseData.pendingInteraction?.kind === 'stage_error' ? '⚠ 受阻待处理' : '🔔 需要处理 1 步'}
+                      </span>
                     )}
                     {plan.appliedRules.length > 0 && (
                       <span className="badge badge-purple">命中 {plan.appliedRules.length} 条扩展规则</span>
@@ -136,9 +187,12 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                       onAdvanceCase(detail.caseData.id, { forceSubmitCurrentStage: true })
                     }
                     onUploadFiles={(kind) => onUploadCaseFiles(detail.caseData.id, kind)}
+                    onDropFiles={(paths, kind) => onDropCaseFiles(detail.caseData.id, paths, kind)}
                     onOpenPath={onOpenPath}
                     onFocusBrowser={onFocusBrowser}
-                    onResumeAfterCaptcha={() => onAdvanceCase(detail.caseData.id)}
+                    onOpenSystemUrl={onOpenSystemUrl}
+                    onGoToSettings={onGoToSettings}
+                    onRetryStage={() => onAdvanceCase(detail.caseData.id)}
                   />
                 )}
 
@@ -169,11 +223,16 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     </div>
                   </div>
 
-                  {/* 五环节进度条 */}
+                  {/* 五环节进度条（受阻卡片可点击直达解决方法） */}
                   <div className="pipeline">
                     {allOrderedStages.map((stageId) => {
                       const st = detail.caseData.stageStatus[stageId];
                       const meta = STATE_LABEL[st] || STATE_LABEL.pending;
+                      const isClickable =
+                        st === 'error' ||
+                        st === 'awaiting_input' ||
+                        st === 'awaiting_submit_confirm' ||
+                        st === 'awaiting_offline_files';
                       const nodeCls =
                         st === 'done'
                           ? 'done'
@@ -185,20 +244,35 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                 ? ''
                                 : 'attention';
                       return (
-                        <div key={stageId} className={`stage-node ${nodeCls}`}>
+                        <div
+                          key={stageId}
+                          className={`stage-node ${nodeCls} ${isClickable ? 'clickable' : ''}`}
+                          onClick={() => handleStageNodeClick(stageId, st)}
+                          title={isClickable ? '点击查看原因与解决操作' : undefined}
+                        >
                           <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>
                             {STAGE_LABELS[stageId].replace(/^环节.：/, '')}
                           </div>
                           <span className={`badge ${meta.cls}`}>
-                            {st === 'done' ? <CheckCircle2 size={12} /> : <Clock size={12} />}
+                            {st === 'done' ? (
+                              <CheckCircle2 size={12} />
+                            ) : st === 'error' ? (
+                              <AlertTriangle size={12} />
+                            ) : (
+                              <Clock size={12} />
+                            )}
                             {meta.text}
                           </span>
+                          {st === 'error' && (
+                            <div style={{ fontSize: 11, color: '#dc2626', marginTop: 4 }}>
+                              点击查看解决方法 →
+                            </div>
+                          )}
                         </div>
                       );
                     })}
                   </div>
 
-                  {/* 规则提示区 */}
                   {detail.plan.hints.length > 0 && (
                     <div style={{ marginTop: 12, padding: '10px 12px', background: '#f8fafc', borderRadius: 8, fontSize: 12, color: '#475569' }}>
                       {detail.plan.hints.map((h, i) => (
@@ -208,40 +282,92 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                   )}
                 </div>
 
-                {/* 采购明细与自动资产分流 */}
+                {/* 采购明细与资产分流（严格区分「项目类型」与「按金额规则划分的资产分类」，双列均支持下拉修改） */}
                 <div className="card">
-                  <div className="card-title">自动识别的采购明细与资产分流（{detail.caseData.items.length} 条）</div>
+                  <div className="card-title" style={{ marginBottom: 4 }}>
+                    自动识别的采购明细与资产分流（共 {detail.caseData.items.length} 项，合计 ¥{getEffectiveTotalAmount(detail.caseData).toFixed(2)}）
+                  </div>
+                  <div style={{ fontSize: 12, color: '#64748b', marginBottom: 10 }}>
+                    金额规则：一般设备/软件 ≥1000元、家具 ≥500元、图书不限金额 → <strong>固定资产</strong>；200~1000元（家具&lt;500元）→ <strong>低值耐用品</strong>；&lt;200元 → <strong>易耗品</strong>；服务类不入资产。可随时下拉微调，全流程路线自动重算。
+                  </div>
                   <table className="kv-table">
                     <thead>
                       <tr>
                         <th>物资/服务名称</th>
+                        <th>规格型号</th>
                         <th>单价 × 数量</th>
-                        <th>标准单位</th>
-                        <th>自动资产分类</th>
+                        <th>单位</th>
+                        <th>项目类型（可改）</th>
+                        <th>资产分类（按金额规则 · 可改）</th>
                       </tr>
                     </thead>
                     <tbody>
                       {detail.caseData.items.map((it) => {
                         const cls = classifyProcurementItem(it);
+                        const projTypeVal =
+                          it.itemKind === 'service' ? 'service:general' : `goods:${it.goodsSubType || 'general'}`;
+                        const bucketSelectVal = it.assetBucketOverride || 'auto';
+                        const badgeCls =
+                          cls.bucket === 'fixed'
+                            ? 'badge-purple'
+                            : cls.bucket === 'low_value'
+                              ? 'badge-blue'
+                              : cls.bucket === 'consumable'
+                                ? 'badge-green'
+                                : 'badge-gray';
+
                         return (
                           <tr key={it.id}>
-                            <td>{it.name}</td>
+                            <td style={{ fontWeight: 600 }}>{it.name}</td>
+                            <td style={{ color: '#64748b', fontSize: 12 }}>{it.spec || '/'}</td>
                             <td>
                               ¥{it.unitPrice} × {it.quantity}
+                              <span style={{ color: '#64748b', fontSize: 11, marginLeft: 4 }}>
+                                (¥{(it.unitPrice * it.quantity).toFixed(0)})
+                              </span>
                             </td>
                             <td>{it.unit}</td>
                             <td>
-                              <span
-                                className={`badge ${
-                                  cls.bucket === 'fixed'
-                                    ? 'badge-purple'
-                                    : cls.bucket === 'none'
-                                      ? 'badge-gray'
-                                      : 'badge-blue'
-                                }`}
+                              <select
+                                className="inline-select"
+                                value={projTypeVal}
+                                onChange={(e) => {
+                                  const opt = PROJECT_TYPE_OPTIONS.find((o) => o.value === e.target.value);
+                                  if (!opt) return;
+                                  void onUpdateCaseItem(detail.caseData.id, it.id, {
+                                    itemKind: opt.itemKind,
+                                    goodsSubType: opt.goodsSubType,
+                                  });
+                                }}
                               >
-                                {cls.tabHint || '服务（不入资产）'}
-                              </span>
+                                {PROJECT_TYPE_OPTIONS.map((o) => (
+                                  <option key={o.value} value={o.value}>
+                                    {o.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                <span className={`badge ${badgeCls}`} title={cls.reason}>
+                                  {ASSET_BUCKET_LABELS[cls.bucket]}
+                                </span>
+                                <select
+                                  className="inline-select"
+                                  value={bucketSelectVal}
+                                  onChange={(e) =>
+                                    void onUpdateCaseItem(detail.caseData.id, it.id, {
+                                      assetBucketOverride: e.target.value as AssetBucket | 'auto',
+                                    })
+                                  }
+                                >
+                                  <option value="auto">按金额自动判定</option>
+                                  <option value="fixed">手动：固定资产</option>
+                                  <option value="low_value">手动：低值耐用品</option>
+                                  <option value="consumable">手动：易耗品</option>
+                                  <option value="none">手动：不入资产</option>
+                                </select>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -250,23 +376,49 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                   </table>
                 </div>
 
-                {/* 规范归档附件库 */}
-                <div className="card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                {/* 规范归档附件库（支持直接拖放文件上传，自动识别并按事项名称改名） */}
+                <div
+                  className={`card drop-zone ${attDragOver ? 'drag-over' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setAttDragOver(true);
+                  }}
+                  onDragLeave={() => setAttDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setAttDragOver(false);
+                    const paths: string[] = [];
+                    for (let i = 0; i < e.dataTransfer.files.length; i++) {
+                      const f = e.dataTransfer.files[i];
+                      const p = window.oaApi?.getPathForFile(f) || (f as unknown as { path?: string }).path || '';
+                      if (p) paths.push(p);
+                    }
+                    if (paths.length > 0) void onDropCaseFiles(detail.caseData.id, paths);
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
                     <div className="card-title" style={{ margin: 0 }}>
                       自动归档单据与 PDF 页数统计（报销单据数：{docPages?.totalPages || 0} 页）
                     </div>
                     <button className="btn" onClick={() => void onUploadCaseFiles(detail.caseData.id)}>
-                      <Upload size={14} /> 拖入/导入材料（发票/扫描件/照片）
+                      <Upload size={14} /> 选择或拖入材料（工作簿/发票/扫描件/照片）
                     </button>
                   </div>
+                  {attDragOver && (
+                    <div style={{ marginBottom: 10, fontSize: 13, fontWeight: 700, color: '#2563eb' }}>
+                      📥 松开鼠标即可上传：系统将自动识别附件类型并按事项名称规范改名归档！
+                    </div>
+                  )}
                   {detail.attachments.length === 0 ? (
-                    <div style={{ fontSize: 13, color: '#64748b' }}>暂无归档单据，机器人运行各环节后将自动静默导出并规范命名。</div>
+                    <div style={{ fontSize: 13, color: '#64748b' }}>
+                      暂无归档单据，可直接把工作簿、发票、扫描件或照片拖到此卡片中上传。
+                    </div>
                   ) : (
                     <table className="kv-table">
                       <thead>
                         <tr>
                           <th>规范文件名（≤50字护栏）</th>
+                          <th>识别说明</th>
                           <th>页数</th>
                           <th>状态</th>
                           <th>操作</th>
@@ -275,7 +427,8 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                       <tbody>
                         {detail.attachments.map((att) => (
                           <tr key={att.id}>
-                            <td>{att.fileName}</td>
+                            <td style={{ fontWeight: 600 }}>{att.fileName}</td>
+                            <td style={{ fontSize: 12, color: '#64748b' }}>{att.note || att.kind}</td>
                             <td>{att.pageCount > 0 ? `${att.pageCount} 页` : '-'}</td>
                             <td>
                               <span className="badge badge-green">{att.status}</span>
@@ -292,9 +445,9 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                   )}
                 </div>
 
-                {/* 过程留痕日志 */}
+                {/* 过程留痕日志（严格北京时间显示） */}
                 <div className="card">
-                  <div className="card-title">自动执行留痕日志（最近 {Math.min(detail.logs.length, 20)} 条）</div>
+                  <div className="card-title">自动执行留痕日志（北京时间 · 最近 {Math.min(detail.logs.length, 20)} 条）</div>
                   <div style={{ maxHeight: 220, overflowY: 'auto', fontSize: 12 }}>
                     {[...detail.logs].reverse().slice(0, 20).map((log) => (
                       <div
@@ -308,8 +461,11 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                         }}
                       >
                         <div>
-                          <span style={{ color: '#94a3b8', marginRight: 8 }}>
-                            {log.timestamp.slice(11, 19)}
+                          <span
+                            style={{ color: '#94a3b8', marginRight: 8 }}
+                            title={formatBeijingDateTime(log.timestamp)}
+                          >
+                            {formatBeijingTime(log.timestamp)}
                           </span>
                           <span className="badge badge-gray" style={{ marginRight: 6 }}>
                             {log.track}

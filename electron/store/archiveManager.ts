@@ -6,11 +6,16 @@ import {
   buildArchiveFolderName,
   CaseData,
   countPdfPages,
+  formatBeijingFileStamp,
+  formatBeijingYearMonth,
   generateFastAcceptanceDocx,
   generateProcurementExcelBuffer,
   getStandardAttachmentName,
   InvoiceRecord,
+  parseCsvText,
   parseInvoicePdf,
+  parseXlsxBuffer,
+  ProcurementItem,
   WorkflowStageId,
 } from '../../packages/core';
 import { LocalDb } from './localDb';
@@ -24,6 +29,7 @@ function guessMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === '.pdf') return 'application/pdf';
   if (ext === '.xlsx') return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  if (ext === '.csv') return 'text/csv';
   if (ext === '.docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
   if (ext === '.png') return 'image/png';
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
@@ -67,8 +73,9 @@ function defaultAttachmentFlags(kind: AttachmentKind): {
 
 /**
  * 本地文件系统直写归档管理器：
- * 彻底摆脱 Chrome 下载沙箱，直接按「{归档根目录}/{年月}_{项目简称}/{规范≤50字文件名}」落盘，
- * 并自动统计 PDF 页数、解析电子发票与生成 7 列 Excel / 快速验收单。
+ * - 按北京时间 `{YYYY-MM}_{项目简称}` 建档，彻底摆脱 Chrome 下载沙箱；
+ * - 导入工作簿/PDF/图片时自动内容识别（是否采购明细表、是否电子发票、是否预算/报价/验收单），
+ *   并强制按事项名称规范改名保存（≤50 汉字护栏）。
  */
 export class ArchiveManager {
   constructor(
@@ -85,7 +92,7 @@ export class ArchiveManager {
       return caseData.archiveDirPath;
     }
 
-    const ym = (caseData.createdAt || new Date().toISOString()).slice(0, 7);
+    const ym = formatBeijingYearMonth(caseData.createdAt || new Date());
     const folderName = buildArchiveFolderName(caseData.shortName || caseData.projectName || caseData.id, ym);
     const fullDir = path.join(rootDir, folderName);
     fs.mkdirSync(fullDir, { recursive: true });
@@ -117,9 +124,7 @@ export class ArchiveManager {
 
     const mimeType = guessMimeType(fileName);
     const isPdf = mimeType === 'application/pdf';
-    const pageCount = isPdf
-      ? await countPdfPages(Uint8Array.from(nodeBuf).buffer)
-      : 0;
+    const pageCount = isPdf ? await countPdfPages(Uint8Array.from(nodeBuf).buffer) : 0;
 
     const existingList = this.db.listAttachments(caseData.id);
     const existing = extra?.replaceExistingOfKind
@@ -151,36 +156,108 @@ export class ArchiveManager {
   }
 
   /**
-   * 经办人拖入本地文件（电子发票 PDF、签章扫描件快速验收单、实物照片、报价单等）：
-   * 自动智能识别文件类型、自动解析数电票、自动命名落盘到事项归档目录。
+   * 经办人拖入或选择本地文件（工作簿 Excel/CSV、电子发票 PDF、签章验收单、报价图、实物照等）：
+   * 1. 自动识别工作簿是否为「采购明细表」（若是则拆解全部物品并命名为 `{项目简称}采购明细.xlsx`）；
+   * 2. 自动识别电子发票 PDF 并离线解析；
+   * 3. 全部附件均按事项名称规范改名后保存至事项归档夹。
    */
   async importExternalFile(
     caseData: CaseData,
     sourceFilePath: string,
     explicitKind?: AttachmentKind
-  ): Promise<{ attachment: AttachmentMeta; parsedInvoice?: InvoiceRecord; warnings: string[] }> {
+  ): Promise<{
+    attachment: AttachmentMeta;
+    parsedInvoice?: InvoiceRecord;
+    parsedItems?: ProcurementItem[];
+    detectedCategoryLabel: string;
+    warnings: string[];
+  }> {
     const warnings: string[] = [];
     const buf = fs.readFileSync(sourceFilePath);
     const origName = path.basename(sourceFilePath);
     const ext = path.extname(origName).toLowerCase();
 
     let kind: AttachmentKind = explicitKind || 'other';
+    let customLabel: string | undefined;
+    let detectedCategoryLabel = '其他佐证附件';
     let parsedInvoice: InvoiceRecord | undefined;
+    let parsedItems: ProcurementItem[] | undefined;
     let invoiceLast6: string | undefined;
 
-    if (!explicitKind) {
+    // 1. 工作簿（.xlsx / .csv）内容识别：判定是「采购明细」还是「预算/其他表格」
+    if (ext === '.xlsx' || ext === '.csv') {
+      try {
+        const sheetRes =
+          ext === '.xlsx'
+            ? await parseXlsxBuffer(Uint8Array.from(buf).buffer)
+            : parseCsvText(buf.toString('utf8'));
+        if (sheetRes.isProcurementList && sheetRes.items.length > 0) {
+          parsedItems = sheetRes.items;
+          if (!explicitKind) {
+            kind = 'procurement_excel';
+            customLabel = '采购明细表';
+          }
+          detectedCategoryLabel = `采购明细表（识别出 ${sheetRes.items.length} 项物品）`;
+        } else {
+          if (!explicitKind) {
+            kind = 'budget_or_minutes';
+            customLabel = origName.includes('报价') ? '报价表' : '预算明细';
+          }
+          detectedCategoryLabel = '预算/其他数据工作簿';
+        }
+      } catch (err) {
+        warnings.push(`工作簿内容解析提示：${String(err)}`);
+        if (!explicitKind) {
+          kind = 'budget_or_minutes';
+          customLabel = '表格附件';
+        }
+      }
+    } else if (!explicitKind) {
       if (ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.webp') {
-        kind = origName.includes('报价') ? 'quote_file' : 'physical_photo';
+        if (/报价|明细|清单|微信|截屏|截图|pasted/i.test(origName)) {
+          kind = 'quote_file';
+          customLabel = '报价单截图';
+          detectedCategoryLabel = '报价单/明细截图';
+        } else {
+          kind = 'physical_photo';
+          detectedCategoryLabel = '实物照片';
+        }
       } else if (ext === '.pdf') {
-        if (origName.includes('验收')) kind = 'fast_acceptance_signed_pdf';
-        else if (origName.includes('请示') || origName.includes('传阅')) kind = 'oa_approval_pdf';
-        else if (origName.includes('合同')) kind = 'contract_pdf';
-        else if (origName.includes('报价') || origName.includes('比价')) kind = 'quote_file';
-        else if (origName.includes('发票') || /^\d{20}/.test(origName)) kind = 'invoice_original';
+        if (origName.includes('验收')) {
+          kind = 'fast_acceptance_signed_pdf';
+          detectedCategoryLabel = '签章版快速验收单';
+        } else if (origName.includes('请示') || origName.includes('传阅')) {
+          kind = 'oa_approval_pdf';
+          detectedCategoryLabel = 'OA请示审批单';
+        } else if (origName.includes('合同')) {
+          kind = 'contract_pdf';
+          detectedCategoryLabel = '采购合同';
+        } else if (origName.includes('审批表')) {
+          kind = 'procurement_approval_form_pdf';
+          detectedCategoryLabel = '采购文件审批表';
+        } else if (origName.includes('报价') || origName.includes('比价')) {
+          kind = 'quote_file';
+          detectedCategoryLabel = '供应商报价单';
+        } else if (origName.includes('预算') || origName.includes('纪要') || origName.includes('文件')) {
+          kind = 'budget_or_minutes';
+          detectedCategoryLabel = '预算明细/上级纪要';
+        } else if (origName.includes('发票') || /^\d{20}/.test(origName)) {
+          kind = 'invoice_original';
+          detectedCategoryLabel = '电子发票原件';
+        }
+      } else if (ext === '.docx' || ext === '.doc') {
+        if (origName.includes('验收')) {
+          kind = 'fast_acceptance_draft';
+          detectedCategoryLabel = '快速验收单草稿';
+        } else {
+          kind = 'budget_or_minutes';
+          customLabel = origName.includes('请示') ? '请示材料' : '说明文档';
+          detectedCategoryLabel = 'Word 说明附件';
+        }
       }
     }
 
-    // 如果是 PDF 且可能是电子发票，先做本地离线解析
+    // 2. 如果是 PDF 且可能是电子发票，先做本地离线解析
     if (ext === '.pdf' && (kind === 'invoice_original' || kind === 'other')) {
       const ab = Uint8Array.from(buf).buffer;
       const mem = this.db.getMemoryProfile();
@@ -193,6 +270,7 @@ export class ArchiveManager {
       });
       if (parsed.success && (parsed.invoice.invoiceNumber || parsed.invoice.totalAmount > 0)) {
         kind = 'invoice_original';
+        detectedCategoryLabel = '电子发票原件（已自动解析）';
         invoiceLast6 = parsed.invoice.invoiceNumber ? parsed.invoice.invoiceNumber.slice(-6) : undefined;
         parsedInvoice = {
           id: `inv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -209,11 +287,21 @@ export class ArchiveManager {
 
     const attachment = await this.saveBufferToArchive(caseData, kind, buf, {
       originalName: origName,
+      customLabel,
       invoiceLast6,
       photoIndex: kind === 'physical_photo' ? existingPhotos + 1 : undefined,
       status: kind === 'fast_acceptance_signed_pdf' ? 'signed' : 'ready',
+      note: `自动识别类型：${detectedCategoryLabel}（原文件：${origName}）`,
       replaceExistingOfKind: kind === 'fast_acceptance_signed_pdf' || kind === 'oa_approval_pdf',
     });
+
+    // 若从外部工作簿解析出了多条明细且当前事项尚未有这些明细，允许同步更新
+    if (parsedItems && parsedItems.length > 0) {
+      const latestCase = this.db.getCase(caseData.id) || caseData;
+      if (latestCase.items.length === 0) {
+        this.db.upsertCase({ ...latestCase, items: parsedItems });
+      }
+    }
 
     if (parsedInvoice) {
       parsedInvoice.attachmentId = attachment.id;
@@ -232,7 +320,7 @@ export class ArchiveManager {
       });
     }
 
-    return { attachment, parsedInvoice, warnings };
+    return { attachment, parsedInvoice, parsedItems, detectedCategoryLabel, warnings };
   }
 
   async generateAndArchiveProcurementExcel(caseData: CaseData): Promise<{
@@ -249,6 +337,7 @@ export class ArchiveManager {
 
     const result = await generateProcurementExcelBuffer(caseData.items, { templateBuffer });
     const attachment = await this.saveBufferToArchive(caseData, 'procurement_excel', result.buffer, {
+      customLabel: '采购明细导入',
       replaceExistingOfKind: true,
     });
     return {
@@ -276,7 +365,7 @@ export class ArchiveManager {
   saveStepScreenshot(caseData: CaseData, stage: string, stepLabel: string, pngBuffer: Buffer): string {
     const dir = path.join(this.ensureCaseArchiveDir(caseData), '_过程留痕截图');
     fs.mkdirSync(dir, { recursive: true });
-    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const ts = formatBeijingFileStamp(new Date());
     const safeLabel = stepLabel.replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 30);
     const filePath = path.join(dir, `${ts}_${stage}_${safeLabel}.png`);
     fs.writeFileSync(filePath, pngBuffer);

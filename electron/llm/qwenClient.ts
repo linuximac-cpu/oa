@@ -71,8 +71,20 @@ export interface IntakeParseInput {
   isOwnDeptFunding?: boolean;
   supplierText?: string;
   imagePaths?: string[];
+  /** 从上传的 .xlsx/.csv 工作簿中精确解析出的明细行（权威数据，不可丢项或合并） */
+  preParsedItems?: ProcurementItem[];
+  preParsedSummary?: string;
   memoryProfile: UserMemoryProfile;
   learnedRules: LearnedBusinessRule[];
+}
+
+export interface PolishRequestResult {
+  usedLlm: boolean;
+  projectName: string;
+  shortName: string;
+  oaTitle: string;
+  oaBody: string;
+  applyReason: string;
 }
 
 export interface IntakeParseResult {
@@ -252,7 +264,99 @@ export class QwenClient {
   }
 
   /**
-   * 需求入口智能解析：把新人一句话 + 任意粘贴明细/报价单图片 + 经费说明，
+   * 「一句话说明要做什么事」AI 提炼润色标题、OA 请示正文与申购理由
+   */
+  async polishRequestAndDraft(params: {
+    userRequest: string;
+    itemsSummary?: string;
+    fundingChannelText?: string;
+    memoryProfile: UserMemoryProfile;
+  }): Promise<PolishRequestResult> {
+    const dept = params.memoryProfile.applicantDept || '信息工程学院';
+    const rawReq = (params.userRequest || '').trim();
+    const fallbackProject =
+      rawReq
+        .replace(/^(?:需要|想要|拟|给|为)?(?:信息工程学院)?(?:采购|购买|买)?/, '')
+        .replace(/[。！!？?].*$/, '')
+        .slice(0, 20)
+        .trim() || '校内采购事项';
+    const fallbackName = fallbackProject.endsWith('采购') || fallbackProject.endsWith('服务')
+      ? fallbackProject
+      : `${fallbackProject}采购`;
+
+    const fallback: PolishRequestResult = {
+      usedLlm: false,
+      projectName: fallbackName,
+      shortName: fallbackName.slice(0, 14),
+      oaTitle: `${dept}关于${fallbackName}的请示报告`,
+      applyReason: rawReq || `为保障${dept}教学及日常实训工作顺利开展，拟实施「${fallbackName}」。`,
+      oaBody: [
+        '各位领导：',
+        `为保障${dept}教学及实训工作顺利开展，拟实施「${fallbackName}」。${rawReq}`,
+        params.itemsSummary ? `采购明细如下：\n${params.itemsSummary}` : '',
+        `经费拟从${params.fundingChannelText || '相关专项经费'}中列支。`,
+        '妥否，请批示。',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    };
+
+    if (!this.hasApiKey()) return fallback;
+
+    const { llm, apiKey, forbiddenSecrets = [] } = this.getConfig();
+    try {
+      const raw = await this.transport.chat({
+        baseUrl: llm.baseUrl,
+        apiKey,
+        model: llm.textModel,
+        temperature: 0.25,
+        messages: [
+          {
+            role: 'system',
+            content: [
+              '你是高校行政公文与采购文秘助手，请根据经办人的一句话描述，提炼规范精炼的采购项目名称，并润色成正式得体的《校内请示报告》标题、请示正文与采购申购理由。',
+              '严格仅输出 JSON 对象：',
+              JSON.stringify({
+                projectName: '规范项目名称（10~24字）',
+                shortName: '简短项目名（≤14字，用于附件命名）',
+                oaTitle: `${dept}关于xxx的请示报告`,
+                applyReason: '采购管理系统申购理由（50~120字，突出教学/实训必要性）',
+                oaBody: '正式校内请示报告正文（含称谓、事由、明细预算概要、经费列支渠道、妥否请批示）',
+              }),
+            ].join('\n'),
+          },
+          {
+            role: 'user',
+            content: sanitizeSecrets(
+              [
+                `所属部门：${dept}`,
+                `经办人原话：${rawReq || '（未填）'}`,
+                params.itemsSummary ? `已识别采购明细：\n${params.itemsSummary}` : '',
+                params.fundingChannelText ? `资金渠道：${params.fundingChannelText}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+              forbiddenSecrets
+            ),
+          },
+        ],
+      });
+      const parsed = extractJsonFromText<Partial<PolishRequestResult>>(raw);
+      return {
+        usedLlm: true,
+        projectName: (parsed.projectName || fallback.projectName).trim(),
+        shortName: (parsed.shortName || parsed.projectName?.slice(0, 14) || fallback.shortName).trim(),
+        oaTitle: (parsed.oaTitle || fallback.oaTitle).trim(),
+        applyReason: (parsed.applyReason || fallback.applyReason).trim(),
+        oaBody: (parsed.oaBody || fallback.oaBody).trim(),
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  /**
+   * 需求入口智能解析：把新人一句话 + 任意粘贴明细/工作簿行/报价单图片 + 经费说明，
    * 拆解为严格符合校内 61 单位白名单和资产大类的结构化事项，并生成缺项反问。
    */
   async parseIntakeRequest(input: IntakeParseInput): Promise<IntakeParseResult> {
@@ -267,14 +371,15 @@ export class QwenClient {
 
     const systemPrompt = [
       '你是福州职业技术学院「校内事项全流程代办机器人」的智能需求解析专家。',
-      '你的任务是把经办人的一句话描述、采购明细（文字或报价单图片）和资金渠道，精准拆解为标准 JSON，尽可能减少人工填表。',
+      '你的任务是把经办人的一句话描述、采购明细（文字、工作簿表格或报价单图片）和资金渠道，精准拆解为标准 JSON，尽可能减少人工填表。',
+      '【极其重要】如果用户提供了工作簿/表格明细，必须逐条保留工作簿中的全部物品（严禁合并成一条，严禁修改真实数量和单价）！',
       rulesPrompt,
       '',
       '【输出要求】严格仅输出一个 JSON 对象，不要附加解释文字，格式如下：',
       JSON.stringify(
         {
           projectName: '规范项目名称（如：信息工程学院实训室交换机采购）',
-          shortName: '简短项目名（≤15字，用于文件命名）',
+          shortName: '简短项目名（≤14字，用于文件命名）',
           isOwnDeptFunding: true,
           fundingSource: '经费来源名称',
           applyReason: '清晰得体的申购理由（50~150字）',
@@ -294,7 +399,7 @@ export class QwenClient {
               brand: '品牌（无则填 /）',
               spec: '规格型号（无则填 /）',
               techParams: '主要技术参数（无则填 /）',
-              unit: '必须在61个白名单单位内（如 台、项、套、个）',
+              unit: '必须在61个白名单单位内（如 台、项、套、个、面）',
             },
           ],
           missingQuestions: [
@@ -317,6 +422,9 @@ export class QwenClient {
     const userText = sanitizeSecrets(
       [
         `【要做什么事】\n${input.userRequest || '（未填）'}`,
+        input.preParsedSummary
+          ? `【从上传工作簿中已精确提取的采购明细（共 ${input.preParsedItems?.length || 0} 项，请逐条保留不可合并）】\n${input.preParsedSummary}`
+          : '',
         input.itemsRawText ? `【粘贴的采购明细/报价单文字】\n${input.itemsRawText}` : '',
         input.fundingChannelText ? `【资金支付渠道】\n${input.fundingChannelText}` : '',
         input.isOwnDeptFunding !== undefined
@@ -353,15 +461,15 @@ export class QwenClient {
       });
 
       const parsed = extractJsonFromText<Partial<IntakeParseResult> & { items?: Partial<ProcurementItem>[] }>(raw);
-      const items: ProcurementItem[] = (parsed.items || []).map((it, idx) => {
+      const llmItems: ProcurementItem[] = (parsed.items || []).map((it, idx) => {
         const itemKind: ItemKind = it.itemKind === 'service' ? 'service' : 'goods';
         const subType: GoodsSubType =
           it.goodsSubType === 'furniture' ||
           it.goodsSubType === 'book' ||
           it.goodsSubType === 'software' ||
-          it.goodsSubType === 'general'
+          it.goodsSubType === 'equipment'
             ? it.goodsSubType
-            : 'equipment';
+            : 'general';
         return {
           id: `item_${Date.now()}_${idx}`,
           name: (it.name || `物资${idx + 1}`).trim(),
@@ -376,6 +484,23 @@ export class QwenClient {
           acceptanceResult: '合格',
         };
       });
+
+      // 当工作簿已精确解析出明细时，以工作簿行数为准（防止模型误合并或篡改真实数量单价）
+      const items: ProcurementItem[] =
+        input.preParsedItems && input.preParsedItems.length > 0
+          ? input.preParsedItems.map((sheetItem) => {
+              const matchedAi = llmItems.find(
+                (ai) => ai.name.includes(sheetItem.name) || sheetItem.name.includes(ai.name)
+              );
+              return matchedAi
+                ? {
+                    ...sheetItem,
+                    itemKind: matchedAi.itemKind,
+                    goodsSubType: matchedAi.goodsSubType,
+                  }
+                : sheetItem;
+            })
+          : llmItems;
 
       const isOwnDept =
         input.isOwnDeptFunding !== undefined
@@ -406,7 +531,6 @@ export class QwenClient {
         aiRuleAdvice: parsed.aiRuleAdvice || undefined,
       };
     } catch {
-      // 网络或配额异常时优雅回退至本地启发式解析，并附提示
       const fallback = this.heuristicIntakeParse(input);
       fallback.aiSummary = `${fallback.aiSummary}（云端模型暂不可用，已自动使用本地规则解析兜底）`;
       return fallback;
@@ -676,8 +800,12 @@ export class QwenClient {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const items: ProcurementItem[] = [];
-    for (const line of lines) {
+    const items: ProcurementItem[] =
+      input.preParsedItems && input.preParsedItems.length > 0
+        ? [...input.preParsedItems]
+        : [];
+    if (items.length === 0) {
+      for (const line of lines) {
       // 匹配如「交换机 3台 单价1200元」或「布线维修服务 1项 2800元」或 CSV/Tab 行
       const m =
         line.match(
@@ -716,6 +844,7 @@ export class QwenClient {
             acceptanceResult: '合格',
           });
         }
+      }
       }
     }
 

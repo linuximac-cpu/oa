@@ -1,11 +1,19 @@
 import React, { useState } from 'react';
-import { FileUp, Image as ImageIcon, Sparkles, Wand2 } from 'lucide-react';
+import { FileUp, Image as ImageIcon, Sparkles, Wand2, X } from 'lucide-react';
 import { UserMemoryProfile } from '../../packages/core';
+import { PolishDraftResponse } from '../types/bridge';
 
 interface NewCasePageProps {
   memoryProfile: UserMemoryProfile;
   busy: boolean;
   onPickFiles: (kind: 'images' | 'attachments') => Promise<string[]>;
+  onSavePastedImage: (base64: string, ext?: string) => Promise<string | null>;
+  onPolishDraft: (payload: {
+    userRequest: string;
+    itemsRawText?: string;
+    fundingChannelText?: string;
+    attachmentPaths?: string[];
+  }) => Promise<PolishDraftResponse | null>;
   onSubmitIntake: (payload: {
     userRequest: string;
     itemsRawText: string;
@@ -15,8 +23,15 @@ interface NewCasePageProps {
     fundingCardId?: string;
     imagePaths: string[];
     attachmentPaths: string[];
+    polishedProjectName?: string;
+    polishedShortName?: string;
+    polishedOaTitle?: string;
+    polishedOaBody?: string;
+    polishedApplyReason?: string;
   }) => Promise<void>;
 }
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
 
 const EXAMPLES = [
   {
@@ -49,6 +64,8 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
   memoryProfile,
   busy,
   onPickFiles,
+  onSavePastedImage,
+  onPolishDraft,
   onSubmitIntake,
 }) => {
   const [userRequest, setUserRequest] = useState('');
@@ -59,6 +76,16 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
   const [supplierText, setSupplierText] = useState('');
   const [imagePaths, setImagePaths] = useState<string[]>([]);
   const [attachmentPaths, setAttachmentPaths] = useState<string[]>([]);
+  const [dragOverBox, setDragOverBox] = useState(false);
+
+  // 大模型润色结果（可编辑）
+  const [polishing, setPolishing] = useState(false);
+  const [polishedProjectName, setPolishedProjectName] = useState('');
+  const [polishedShortName, setPolishedShortName] = useState('');
+  const [polishedOaTitle, setPolishedOaTitle] = useState('');
+  const [polishedOaBody, setPolishedOaBody] = useState('');
+  const [polishedApplyReason, setPolishedApplyReason] = useState('');
+  const [showPolishedBox, setShowPolishedBox] = useState(false);
 
   const applyExample = (ex: (typeof EXAMPLES)[number]) => {
     setUserRequest(ex.userRequest);
@@ -68,27 +95,169 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
     setSupplierText(ex.supplierText);
   };
 
+  const addLocalFiles = (paths: string[]) => {
+    const imgs: string[] = [];
+    const docs: string[] = [];
+    for (const p of paths) {
+      if (!p) continue;
+      if (IMAGE_EXT_RE.test(p)) imgs.push(p);
+      else docs.push(p);
+    }
+    if (imgs.length > 0) {
+      setImagePaths((prev) => Array.from(new Set([...prev, ...imgs])));
+    }
+    if (docs.length > 0) {
+      setAttachmentPaths((prev) => Array.from(new Set([...prev, ...docs])));
+    }
+  };
+
+  const handleDropFiles = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOverBox(false);
+    const files = e.dataTransfer.files;
+    const paths: string[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const p = window.oaApi?.getPathForFile(f) || (f as unknown as { path?: string }).path || '';
+      if (p) paths.push(p);
+    }
+    if (paths.length > 0) {
+      addLocalFiles(paths);
+    }
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === 'file' && it.type.startsWith('image/')) {
+        e.preventDefault();
+        const file = it.getAsFile();
+        if (!file) continue;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const dataUrl = String(reader.result || '');
+          const ext = it.type.split('/')[1] || 'png';
+          const savedPath = await onSavePastedImage(dataUrl, ext);
+          if (savedPath) {
+            setImagePaths((prev) => Array.from(new Set([...prev, savedPath])));
+          }
+        };
+        reader.readAsDataURL(file);
+      }
+    }
+  };
+
+  const handlePolishClick = async () => {
+    setPolishing(true);
+    try {
+      const res = await onPolishDraft({
+        userRequest,
+        itemsRawText,
+        fundingChannelText,
+        attachmentPaths,
+      });
+      if (res) {
+        setPolishedProjectName(res.projectName);
+        setPolishedShortName(res.shortName);
+        setPolishedOaTitle(res.oaTitle);
+        setPolishedOaBody(res.oaBody);
+        setPolishedApplyReason(res.applyReason);
+        setShowPolishedBox(true);
+      }
+    } finally {
+      setPolishing(false);
+    }
+  };
+
   return (
     <div style={{ maxWidth: 880 }}>
       <div className="page-header">
         <div>
           <h1 className="page-title">发起新事项（极简入口）</h1>
           <p className="page-desc">
-            不需要记住致远 OA、采购、资产、财务的操作步骤。只需告诉机器人“买什么、怎么付”，其余全部自动推演并推进。
+            不需要记住致远 OA、采购、资产、财务的操作步骤。只需告诉机器人“买什么、怎么付”，或直接把工作簿/报价截图拖进来，其余全部自动推演并推进。
           </p>
         </div>
       </div>
 
+      {/* ① 一句话说明 + AI 提炼润色 */}
       <div className="card">
-        <div className="card-title">
-          <Sparkles size={17} color="#2563eb" /> ① 一句话说明要做什么事
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+          <div className="card-title" style={{ margin: 0 }}>
+            <Sparkles size={17} color="#2563eb" /> ① 一句话说明要做什么事
+          </div>
+          <button
+            type="button"
+            className="btn"
+            style={{ borderColor: '#c4b5fd', color: '#6d28d9', background: '#f5f3ff' }}
+            disabled={polishing || busy || (!userRequest.trim() && attachmentPaths.length === 0)}
+            onClick={() => void handlePolishClick()}
+          >
+            <Sparkles size={14} /> {polishing ? '通义千问润色中...' : 'AI 提炼润色标题与请示内容'}
+          </button>
         </div>
+
         <textarea
           className="textarea"
           value={userRequest}
           onChange={(e) => setUserRequest(e.target.value)}
           placeholder="例如：给信息工程学院实训室买 3 台交换机和 1 项布线维修服务，下周教学急用..."
         />
+
+        {showPolishedBox && (
+          <div
+            style={{
+              marginTop: 12,
+              padding: 14,
+              borderRadius: 10,
+              background: '#f5f3ff',
+              border: '1px solid #ddd6fe',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 13, fontWeight: 700, color: '#5b21b6' }}>
+              ✨ AI 提炼与公文润色预览（可直接微调，提交后自动填入致远 OA 与采购系统）
+            </div>
+            <div className="form-grid">
+              <div className="field">
+                <label>提炼采购项目名称（同步用于自动归档命名）</label>
+                <input
+                  className="input"
+                  value={polishedProjectName}
+                  onChange={(e) => {
+                    setPolishedProjectName(e.target.value);
+                    setPolishedShortName(e.target.value.slice(0, 14));
+                  }}
+                />
+              </div>
+              <div className="field">
+                <label>致远 OA 请示标题</label>
+                <input
+                  className="input"
+                  value={polishedOaTitle}
+                  onChange={(e) => setPolishedOaTitle(e.target.value)}
+                />
+              </div>
+              <div className="field full">
+                <label>润色后 OA 请示正文 / 申购理由</label>
+                <textarea
+                  className="textarea"
+                  style={{ minHeight: 84 }}
+                  value={polishedOaBody}
+                  onChange={(e) => {
+                    setPolishedOaBody(e.target.value);
+                    setPolishedApplyReason(e.target.value);
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="chip-row">
           <span style={{ fontSize: 12, color: '#64748b', alignSelf: 'center' }}>新手快捷体验：</span>
           {EXAMPLES.map((ex) => (
@@ -99,23 +268,38 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
         </div>
       </div>
 
-      <div className="card">
+      {/* ② 采购明细 / 报价单（全面支持拖放文件 + Cmd+V 粘贴截图 + 工作簿自动分项解析） */}
+      <div
+        className={`card drop-zone ${dragOverBox ? 'drag-over' : ''}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOverBox(true);
+        }}
+        onDragLeave={() => setDragOverBox(false)}
+        onDrop={handleDropFiles}
+      >
         <div className="card-title">
-          <FileUp size={17} color="#2563eb" /> ② 采购明细 / 报价单（文字、图片、发票随便给）
+          <FileUp size={17} color="#2563eb" /> ② 采购明细 / 报价单（支持直接拖入工作簿、截图、发票，或 Cmd+V 粘贴截图）
         </div>
         <textarea
           className="textarea"
           value={itemsRawText}
           onChange={(e) => setItemsRawText(e.target.value)}
-          placeholder="直接粘贴微信聊天记录、供应商报价文字，每行一条即可（如：核心交换机 2台 单价1600元），也可点击下方直接上传报价单图片/PDF..."
+          onPaste={(e) => void handlePaste(e)}
+          placeholder="直接粘贴文字明细或微信截图（Cmd+V），或把 Excel 工作簿(.xlsx)、报价单图片、电子发票 PDF 直接拖进此框即可自动识别..."
         />
+        {dragOverBox && (
+          <div style={{ marginTop: 8, fontSize: 13, fontWeight: 700, color: '#2563eb' }}>
+            📥 松开鼠标即可上传：工作簿将自动分项识别全部物品并按事项名改名归档！
+          </div>
+        )}
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 10 }}>
           <button
             type="button"
             className="btn"
             onClick={async () => {
               const picked = await onPickFiles('images');
-              if (picked.length > 0) setImagePaths((prev) => [...prev, ...picked]);
+              if (picked.length > 0) addLocalFiles(picked);
             }}
           >
             <ImageIcon size={15} /> 添加报价单照片/截图（通义千问 VL 自动识图）
@@ -125,28 +309,42 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
             className="btn"
             onClick={async () => {
               const picked = await onPickFiles('attachments');
-              if (picked.length > 0) setAttachmentPaths((prev) => [...prev, ...picked]);
+              if (picked.length > 0) addLocalFiles(picked);
             }}
           >
-            <FileUp size={15} /> 附带电子发票 / 预算明细 / 上级纪要 PDF
+            <FileUp size={15} /> 附带采购明细工作簿(.xlsx) / 电子发票 / 预算明细 PDF
           </button>
+        </div>
+        <div className="drop-hint">
+          提示：拖入的 `.xlsx/.csv` 工作簿会自动判断是「采购明细表」还是「预算/其他附件」，逐行拆解所有物品并按事项名称规范改名保存。
         </div>
         {(imagePaths.length > 0 || attachmentPaths.length > 0) && (
           <div className="chip-row" style={{ marginTop: 10 }}>
-            {imagePaths.map((p, i) => (
-              <span key={p + i} className="badge badge-purple">
+            {imagePaths.map((p) => (
+              <span key={p} className="badge badge-purple" style={{ paddingRight: 6 }}>
                 🖼 {p.split(/[\\/]/).pop()}
+                <X
+                  size={13}
+                  style={{ cursor: 'pointer', marginLeft: 4 }}
+                  onClick={() => setImagePaths((prev) => prev.filter((x) => x !== p))}
+                />
               </span>
             ))}
-            {attachmentPaths.map((p, i) => (
-              <span key={p + i} className="badge badge-blue">
+            {attachmentPaths.map((p) => (
+              <span key={p} className="badge badge-blue" style={{ paddingRight: 6 }}>
                 📎 {p.split(/[\\/]/).pop()}
+                <X
+                  size={13}
+                  style={{ cursor: 'pointer', marginLeft: 4 }}
+                  onClick={() => setAttachmentPaths((prev) => prev.filter((x) => x !== p))}
+                />
               </span>
             ))}
           </div>
         )}
       </div>
 
+      {/* ③ 资金支付渠道 */}
       <div className="card">
         <div className="card-title">③ 资金支付渠道与供应商（可选）</div>
         <div className="form-grid">
@@ -210,7 +408,13 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
         <button
           className="btn btn-primary btn-lg"
-          disabled={busy || (!userRequest.trim() && !itemsRawText.trim() && imagePaths.length === 0)}
+          disabled={
+            busy ||
+            (!userRequest.trim() &&
+              !itemsRawText.trim() &&
+              imagePaths.length === 0 &&
+              attachmentPaths.length === 0)
+          }
           onClick={() =>
             void onSubmitIntake({
               userRequest,
@@ -221,10 +425,15 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
               fundingCardId: fundingCardId || undefined,
               imagePaths,
               attachmentPaths,
+              polishedProjectName: showPolishedBox ? polishedProjectName : undefined,
+              polishedShortName: showPolishedBox ? polishedShortName : undefined,
+              polishedOaTitle: showPolishedBox ? polishedOaTitle : undefined,
+              polishedOaBody: showPolishedBox ? polishedOaBody : undefined,
+              polishedApplyReason: showPolishedBox ? polishedApplyReason : undefined,
             })
           }
         >
-          <Wand2 size={18} /> {busy ? '通义千问正在智能拆解路线...' : '智能解析并生成代办路线'}
+          <Wand2 size={18} /> {busy ? '正在解析工作簿并生成代办路线...' : '智能解析并生成代办路线'}
         </button>
       </div>
     </div>
