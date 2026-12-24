@@ -1,0 +1,453 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WorkflowOrchestrator } from '../electron/engine/orchestrator';
+import { PageAgent } from '../electron/engine/pageAgent';
+import { SessionManager } from '../electron/engine/sessionManager';
+import { QwenClient } from '../electron/llm/qwenClient';
+import { ArchiveManager } from '../electron/store/archiveManager';
+import { LocalDb } from '../electron/store/localDb';
+import { SecretStore } from '../electron/store/secretStore';
+
+/**
+ * 端到端 Playwright 真实 Chrome 仿真测试：
+ * 模拟校内 WebVPN 统一登录 → 信息门户点击图标进入 OA / 采购 / 资产 / 财务 →
+ * 中途强制制造“无操作超时掉线”验证自动重登自愈 → 静默 CDP printToPDF 归档 →
+ * 动态 *价税合计防写校验码护栏 → Track 2 AI 自感知填报未知字段并沉淀经验库 → L3 报销确认提交。
+ */
+describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2E 测试', () => {
+  let server: http.Server;
+  let baseUrl = '';
+  let sessionValid = false;
+  let loginCount = 0;
+  let oaSubmittedTitle = '';
+  let procSubmittedProject = '';
+  let procUploadedExcelName = '';
+  let assetSubmittedName = '';
+  let assetContractChoice = '';
+  let financeVerifyCodeValue = '';
+  let financeTotalAmountValue = '';
+  let financeStep4Count = 0;
+  let financeSubmitted = false;
+  let financeUnknownFieldValue = '';
+
+  let tmpDir = '';
+  let sessionManager: SessionManager;
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-oa-e2e-'));
+
+    server = http.createServer((req, res) => {
+      const url = req.url || '/';
+
+      if (url === '/login') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>校内统一身份认证</title></head><body>
+          <h1>统一身份认证 WebVPN</h1>
+          <form method="POST" action="/do-login">
+            <input name="username" placeholder="请输入工号" />
+            <input type="password" name="password" placeholder="请输入密码" />
+            <button type="submit">登 录</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+
+      if (url === '/do-login') {
+        loginCount++;
+        sessionValid = true;
+        res.writeHead(302, { Location: '/portal' });
+        res.end();
+        return;
+      }
+
+      // 除登录页外，模拟“无操作一段时间后会话离线”强制跳回 /login
+      if (!sessionValid) {
+        res.writeHead(302, { Location: '/login' });
+        res.end();
+        return;
+      }
+
+      if (url === '/portal') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>福州职业技术学院信息门户</title></head><body>
+          <h1>校内信息门户</h1>
+          <div class="apps">
+            <a class="portal-card" href="/oa" target="_blank">协同办公</a>
+            <a class="portal-card" href="/procurement" target="_blank">采购管理</a>
+            <a class="portal-card" href="/asset" target="_blank">资产管理</a>
+            <a class="portal-card" href="/finance" target="_blank">网上报账</a>
+          </div>
+        </body></html>`);
+        return;
+      }
+
+      if (url === '/oa') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>致远OA</title></head><body>
+          <h1>校内请示报告文件传阅单</h1>
+          <table>
+            <tr><td>拟稿人</td><td>林老师</td><td>拟稿部门</td><td>信息工程学院</td></tr>
+            <tr><td>文件标题</td><td><input id="oa_title" /></td></tr>
+            <tr><td>正文</td><td><textarea id="oa_body"></textarea></td></tr>
+          </table>
+          <button id="oa_submit" onclick="
+            fetch('/api/oa-submit', {method:'POST', body: JSON.stringify({title: document.getElementById('oa_title').value})});
+            document.getElementById('oa_list').innerHTML = '<tr><td>' + document.getElementById('oa_title').value + '</td><td>已办结</td><td><a href=/oa-print target=_blank>打印表单</a></td></tr>';
+          ">发送</button>
+          <table id="oa_list"></table>
+        </body></html>`);
+        return;
+      }
+
+      if (url === '/api/oa-submit') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          oaSubmittedTitle = JSON.parse(body || '{}').title || '';
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+
+      if (url === '/oa-print') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>printForm.jsp</title></head><body>
+          <h2>校内请示报告文件传阅单（审批完结）</h2>
+          <p>标题：${oaSubmittedTitle}</p><p>领导批示：同意。</p>
+        </body></html>`);
+        return;
+      }
+
+      if (url === '/procurement') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>采购管理系统</title></head><body>
+          <h1>1万以下直购备案</h1>
+          <table>
+            <tr><td>*申购单位</td><td><input value="信息工程学院" readonly /></td></tr>
+            <tr><td>*联系人</td><td><input value="林老师 13800138000" readonly /></td></tr>
+            <tr><td>*项目名称</td><td><input id="p_name" /></td></tr>
+            <tr><td>*经费来源</td><td><input id="p_fund" /></td></tr>
+            <tr><td>*申购理由</td><td><textarea id="p_reason"></textarea></td></tr>
+            <tr><td>*供应商</td><td><input id="p_sup" /></td></tr>
+            <tr><td>采购明细导入</td><td><input id="p_excel" type="file" onchange="window._excelName = this.files[0]?.name || ''" /></td></tr>
+            <tr><td>相关人员</td><td><input id="p_rev" /></td></tr>
+          </table>
+          <button onclick="
+            fetch('/api/proc-submit', {method:'POST', body: JSON.stringify({name: document.getElementById('p_name').value, excel: window._excelName || ''})});
+            document.getElementById('proc_status').innerHTML = '<tr><td>202609180001</td><td>' + document.getElementById('p_name').value + '</td><td>审批通过</td><td><a href=/proc-print target=_blank>打印申请表</a></td></tr>';
+          ">提交申请</button>
+          <table id="proc_status"></table>
+          <hr/>
+          <h2>采购验收入库</h2>
+          <table>
+            <tr><td>*验收时间</td><td><input id="acc_date" /></td></tr>
+            <tr><td>*验收报告</td><td><input id="acc_file" type="file" /></td></tr>
+          </table>
+          <button onclick="document.getElementById('acc_done').innerHTML = '<a href=/acc-notice target=_blank>打印办结通知书</a>'">提交验收</button>
+          <div id="acc_done"></div>
+        </body></html>`);
+        return;
+      }
+
+      if (url === '/api/proc-submit') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}');
+          procSubmittedProject = parsed.name || '';
+          procUploadedExcelName = parsed.excel || '';
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+
+      if (url === '/proc-print' || url === '/acc-notice') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body><h2>${url === '/proc-print' ? '采购申请表' : '采购办结通知书'}</h2><p>项目：${procSubmittedProject}</p></body></html>`);
+        return;
+      }
+
+      if (url === '/asset') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>普诺迪资产综合管理系统</title></head><body>
+          <h1>低值耐用品登记</h1>
+          <table>
+            <tr><td>*台件</td><td><input id="a_qty" /></td></tr>
+            <tr><td>*资产名称</td><td><input id="a_name" /></td></tr>
+            <tr><td>*单价(元)</td><td><input id="a_price" /></td></tr>
+            <tr><td>*金额(元)</td><td><input id="a_total" /></td></tr>
+            <tr><td>*厂家</td><td><input id="a_maker" /></td></tr>
+            <tr><td>*取得日期</td><td><input id="a_date" /></td></tr>
+            <tr><td>*保修期限</td><td><input id="a_warranty" /></td></tr>
+            <tr><td>*发票号</td><td><input id="a_inv" /></td></tr>
+            <tr><td>*是否有合同</td><td><select id="a_contract"><option value="">请选择</option><option value="是">是</option><option value="否">否</option></select></td></tr>
+            <tr><td>*发票图片</td><td><input id="a_inv_file" type="file" /></td></tr>
+          </table>
+          <button onclick="
+            fetch('/api/asset-submit', {method:'POST', body: JSON.stringify({name: document.getElementById('a_name').value, contract: document.getElementById('a_contract').value})});
+            document.getElementById('a_no').textContent = '入库单号：DD2026091801';
+          ">提交入库</button>
+          <div id="a_no"></div>
+        </body></html>`);
+        return;
+      }
+
+      if (url === '/api/asset-submit') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}');
+          assetSubmittedName = parsed.name || '';
+          assetContractChoice = parsed.contract || '';
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+
+      if (url === '/finance') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>神州浩天网上自助报账平台</title></head><body>
+          <h1>日常报销 YB2026091800088</h1>
+          <table>
+            <tr><td>委托业务费</td><td><input id="f_sum" /></td><td><input id="f_pages" /></td><td><input id="f_amt" /></td></tr>
+          </table>
+          <div id="tax_box">
+            <div><label for="f_invno">发票号码</label><input id="f_invno" oninput="
+              if (this.value.length === 20) {
+                setTimeout(() => {
+                  document.getElementById('dyn_slot').innerHTML = '<label for=f_tax_total>*价税合计</label><input id=f_tax_total />';
+                }, 150);
+              }
+            " /></div>
+            <div><label for="f_invdate">开票日期</label><input id="f_invdate" /></div>
+            <div><label for="f_verify">校验码</label><input id="f_verify" /></div>
+            <div id="dyn_slot"></div>
+            <div><label for="f_budget_code">*经费项目预算编码</label><input id="f_budget_code" required /></div>
+            <div><label>税票原件</label><input id="f_inv_up" type="file" /></div>
+            <div><label>报销佐证附件</label><input id="f_att_up" type="file" multiple onchange="window._step4Count = this.files.length" /></div>
+          </div>
+          <button onclick="
+            fetch('/api/finance-submit', {
+              method:'POST',
+              body: JSON.stringify({
+                verify: document.getElementById('f_verify').value,
+                taxTotal: document.getElementById('f_tax_total')?.value || '',
+                step4Count: window._step4Count || 0,
+                budgetCode: document.getElementById('f_budget_code').value
+              })
+            });
+          ">正式提交</button>
+        </body></html>`);
+        return;
+      }
+
+      if (url === '/api/finance-submit') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}');
+          financeVerifyCodeValue = parsed.verify || '';
+          financeTotalAmountValue = parsed.taxTotal || '';
+          financeStep4Count = parsed.step4Count || 0;
+          financeUnknownFieldValue = parsed.budgetCode || '';
+          financeSubmitted = true;
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        if (addr && typeof addr === 'object') {
+          baseUrl = `http://127.0.0.1:${addr.port}`;
+        }
+        resolve();
+      });
+    });
+  });
+
+  afterAll(async () => {
+    await sessionManager?.close();
+    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('完整跑通：统一登录 → OA静默提交与导出PDF → 模拟离线掉线自愈 → 采购上传Excel → 资产入库 → 验收 → 财务L3核对提交 & AI经验沉淀', async () => {
+    const db = new LocalDb(tmpDir, path.join(tmpDir, '校内事项归档'));
+    const secrets = new SecretStore(tmpDir);
+    db.updateSettings({
+      ssoLoginUrl: `${baseUrl}/login`,
+      ssoUsername: '2026001',
+      headlessMode: true,
+      stageSubmitPolicy: {
+        oa: 'L2_conditional',
+        procurement: 'L2_conditional',
+        asset: 'L1_silent',
+        acceptance: 'L1_silent',
+        finance: 'L3_confirm',
+      },
+    });
+    secrets.setSecret('ssoPassword', 'fvti-pass-123');
+    secrets.setSecret('llmApiKey', 'sk-mock-qwen');
+
+    const archive = new ArchiveManager(db, {
+      templatesDir: path.resolve('packages/core/templates'),
+      pdfJsDir: path.resolve('public/pdfjs'),
+    });
+
+    // 模拟通义千问客户端：在财务页遇到未知必填项「*经费项目预算编码」时输出高置信度 AI 动作并沉淀经验库
+    const qwen = new QwenClient(
+      () => ({ llm: db.getSettings().llm, apiKey: secrets.getSecret('llmApiKey') }),
+      {
+        async chat(params) {
+          const prompt = JSON.stringify(params.messages);
+          if (prompt.includes('需求解析专家')) {
+            return JSON.stringify({
+              projectName: '信息工程学院实训耗材采购',
+              shortName: '实训耗材采购',
+              isOwnDeptFunding: false,
+              fundingSource: '学校实验实训中心实训经费',
+              applyReason: '保障本学期实验实训耗材供应',
+              projectUsage: '教学',
+              oaTitle: '信息工程学院关于实训耗材采购的请示报告',
+              oaBody: '各位领导：拟采购实训硒鼓4个，预算1200元，拟从学校实验实训中心实训经费中列支。妥否，请批示。',
+              supplierName: '福州文汇有限公司',
+              items: [
+                {
+                  name: '实训打印硒鼓',
+                  itemKind: 'goods',
+                  goodsSubType: 'general',
+                  unitPrice: 300,
+                  quantity: 4,
+                  brand: '惠普',
+                  spec: 'CC388A',
+                  techParams: '原装',
+                  unit: '个',
+                },
+              ],
+              missingQuestions: [],
+              aiSummary: '已解析 1 条低值耐用品明细（总额 ¥1200）',
+            });
+          }
+          // PageAgent Track 2 响应未知必填项
+          return JSON.stringify({
+            actions: [
+              {
+                fieldId: 'f_unknown',
+                label: '*经费项目预算编码',
+                action: 'fill',
+                value: 'YS-2026-204',
+                confidence: 'high',
+                reason: '结合信息工程学院项目编码规则自动填入',
+                learnableMapping: { valueSource: 'fixed', fixedValue: 'YS-2026-204' },
+              },
+            ],
+            questionsForUser: [],
+          });
+        },
+      }
+    );
+
+    sessionManager = new SessionManager(db, secrets);
+    const pageAgent = new PageAgent(db, qwen);
+    const orchestrator = new WorkflowOrchestrator(db, archive, qwen, sessionManager, pageAgent);
+
+    // 1. 新人一句话发起事项
+    const created = await orchestrator.createCaseFromIntake({
+      userRequest: '用实训中心经费给实训室买4个打印硒鼓，每个300元',
+      fundingChannelText: '学校实验实训中心实训经费',
+      isOwnDeptFunding: false,
+    });
+    const caseId = created.caseData.id;
+    expect(created.plan.needOa).toBe(true);
+    expect(created.plan.needFastAcceptanceDoc).toBe(false); // 5万以下无固资免纸质快速验收单
+    expect(created.plan.financeEntry).toBe('日常报销');
+
+    // 2. 自动推进环节一：致远 OA（自动通过 /login → /portal 点击「协同办公」→ 填表并静默提交）
+    const oaRes = await orchestrator.advanceCase(caseId);
+    expect(oaRes.result.outcome).toBe('submitted_awaiting_approval');
+    expect(oaSubmittedTitle).toContain('实训耗材采购');
+    expect(loginCount).toBe(1);
+
+    // 后台审批巡检：检测到 OA 已办结 → 静默 CDP printToPDF 导出并规范命名归档
+    const poll1 = await orchestrator.pollAllWaitingApprovals();
+    expect(poll1.advanced).toContain(caseId);
+    const oaPdf = db.listAttachments(caseId).find((a) => a.kind === 'oa_approval_pdf');
+    expect(oaPdf).toBeDefined();
+    expect(oaPdf!.fileName).toBe('实训耗材采购请示审批单.pdf');
+    expect(fs.existsSync(oaPdf!.localPath)).toBe(true);
+
+    // 3. 【关键测试】人为触发“无操作会话离线”，验证推进采购时自动检测掉线并静默重登自愈！
+    sessionValid = false;
+    const procRes = await orchestrator.advanceCase(caseId);
+    expect(procRes.result.outcome).toBe('submitted_awaiting_approval');
+    expect(loginCount).toBeGreaterThanOrEqual(2); // 证明自动触发了掉线重登
+    expect(procSubmittedProject).toBe('信息工程学院实训耗材采购');
+    expect(procUploadedExcelName).toContain('采购明细导入.xlsx');
+
+    // 巡检采购审批通过 → 静默导出《采购申请表.pdf》并采集追踪号
+    const poll2 = await orchestrator.pollAllWaitingApprovals();
+    expect(poll2.advanced).toContain(caseId);
+    expect(db.getCase(caseId)?.procurementTrackingNo).toBe('202609180001');
+
+    // 4. 推进环节四（先入库再验收）：先提示缺少电子发票 → 导入一份模拟电子发票后自动完成入库！
+    const assetWait = await orchestrator.advanceCase(caseId);
+    expect(assetWait.result.outcome).toBe('needs_offline_files');
+
+    // 模拟经办人拖入电子发票并写入解析结果
+    const fakePdfPath = path.join(tmpDir, 'demo_invoice.pdf');
+    fs.writeFileSync(fakePdfPath, '%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 >> endobj\n%%EOF');
+    const cNow = db.getCase(caseId)!;
+    cNow.invoices.push({
+      id: 'inv_e2e_1',
+      invoiceNumber: '24352000000987654321',
+      issueDate: '2026-09-18',
+      sellerName: '福州文汇有限公司',
+      sellerBankName: '中国银行福州分行',
+      sellerBankAccount: '6222021234567890',
+      totalAmount: 1200,
+    });
+    db.upsertCase(cNow);
+    await archive.saveBufferToArchive(cNow, 'invoice_original', fs.readFileSync(fakePdfPath), {
+      invoiceLast6: '654321',
+    });
+
+    const assetDone = await orchestrator.advanceCase(caseId);
+    expect(assetDone.result.outcome).toBe('completed');
+    expect(assetSubmittedName).toBe('实训打印硒鼓');
+    expect(assetContractChoice).toBe('否');
+    expect(db.getCase(caseId)?.assetEntryNos).toContain('DD2026091801');
+
+    // 5. 推进环节三（采购验收）：自动拿《低值品入库单.pdf》视同快速验收单提交并导出《办结通知书.pdf》
+    const accDone = await orchestrator.advanceCase(caseId);
+    expect(accDone.result.outcome).toBe('completed');
+    expect(db.listAttachments(caseId).some((a) => a.kind === 'completion_notice_pdf')).toBe(true);
+
+    // 6. 推进环节五（财务报销）：L3 高风险默认停在提交前核对卡，且 Track 2 AI 补填了未知字段并沉淀经验库
+    const finGate = await orchestrator.advanceCase(caseId);
+    expect(finGate.result.outcome).toBe('needs_submit_confirm');
+    expect(db.getCase(caseId)?.financeBizNo).toBe('YB2026091800088');
+    expect(db.listLearnedMappings('finance').some((m) => m.labelText === '经费项目预算编码')).toBe(true);
+
+    // 用户点击「核对无误，由机器人正式提交」→ 完成闭环，并验证校验码未被误填、价税合计已填、非发票附件批量上传
+    const finDone = await orchestrator.advanceCase(caseId, { forceSubmitCurrentStage: true });
+    expect(finDone.result.outcome).toBe('completed');
+    expect(financeSubmitted).toBe(true);
+    expect(financeVerifyCodeValue).toBe(''); // 绝不污染校验码！
+    expect(financeTotalAmountValue).toBe('1200'); // 动态 *价税合计准确填写！
+    expect(financeUnknownFieldValue).toBe('YS-2026-204'); // AI 自动填报未知必填项！
+    expect(financeStep4Count).toBeGreaterThanOrEqual(3); // OA单 + 采购申请表 + 入库单 + 办结通知书（不含发票）
+  }, 60000);
+});

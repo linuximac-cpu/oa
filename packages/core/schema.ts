@@ -1,0 +1,575 @@
+export type WorkflowStageId = 'oa' | 'procurement' | 'asset' | 'acceptance' | 'finance';
+
+export type StageState = 'pending' | 'in_progress' | 'done' | 'skipped';
+
+export type StageRunState =
+  | 'pending'
+  | 'running'
+  | 'awaiting_input'
+  | 'awaiting_rule_confirm'
+  | 'awaiting_submit_confirm'
+  | 'awaiting_approval'
+  | 'awaiting_offline_files'
+  | 'done'
+  | 'skipped'
+  | 'error';
+
+export type BudgetTier = 'under_10k' | '10k_to_50k' | '50k_to_100k' | 'over_100k';
+
+export type ItemKind = 'goods' | 'service';
+
+export type GoodsSubType = 'equipment' | 'furniture' | 'book' | 'software' | 'general';
+
+export type AssetBucket = 'fixed' | 'low_value' | 'consumable' | 'none';
+
+export type AssetTabType = '设备' | '家具' | '软件' | '图书和档案' | '无形资产' | '低值耐用品' | '易耗品';
+
+export type AutonomyLevel = 'L1_silent' | 'L2_conditional' | 'L3_confirm';
+
+export type WorkflowBranchType =
+  | 'pure_service'
+  | 'goods_no_fixed'
+  | 'mixed_no_fixed'
+  | 'has_fixed_asset';
+
+export type AttachmentKind =
+  | 'oa_approval_pdf'
+  | 'budget_or_minutes'
+  | 'procurement_excel'
+  | 'procurement_application_pdf'
+  | 'procurement_approval_form_pdf'
+  | 'quote_file'
+  | 'contract_pdf'
+  | 'fast_acceptance_draft'
+  | 'fast_acceptance_signed_pdf'
+  | 'invoice_original'
+  | 'physical_photo'
+  | 'asset_fixed_pdf'
+  | 'asset_low_value_pdf'
+  | 'asset_consumable_pdf'
+  | 'completion_notice_pdf'
+  | 'other';
+
+export type AttachmentStatus = 'draft' | 'awaiting_sign' | 'signed' | 'ready' | 'uploaded';
+
+export const ALLOWED_UNITS: readonly string[] = [
+  '项', '台', '瓶', '套', '件', '组', '个', '张', '打', '卷',
+  '袋', '把', '包', '本', '尺', '寸', '斗', '堵', '吨', '朵',
+  '方', '根', '公斤', '罐', '盒', '架', '斤', '颗', '口', '辆',
+  '枚', '面', '匹', '片', '升', '丝', '条', '月', '丈', '支',
+  '只', '年', '箱', '桶', '萝', '令', '双', '米', '克', '千克',
+  '平方米', '提', '粒', '盘', '批', '人', '次', '块', '幅', '付', '对',
+];
+
+export interface ProcurementItem {
+  id: string;
+  name: string;
+  itemKind: ItemKind;
+  goodsSubType: GoodsSubType;
+  unitPrice: number;
+  quantity: number;
+  brand: string;
+  spec: string;
+  techParams: string;
+  unit: string;
+  acceptanceResult: string;
+  assetBucketOverride?: AssetBucket;
+}
+
+export interface InvoiceRecord {
+  id: string;
+  invoiceNumber: string;
+  invoiceCode?: string;
+  issueDate: string; // YYYY-MM-DD
+  sellerName: string;
+  sellerTaxId?: string;
+  sellerBankName?: string;
+  sellerBankAccount?: string;
+  sellerBankRegion?: string;
+  sellerAddressPhone?: string;
+  totalAmount: number;
+  taxAmount?: number;
+  amountWithoutTax?: number;
+  attachmentId?: string;
+}
+
+export interface AttachmentMeta {
+  id: string;
+  caseId: string;
+  kind: AttachmentKind;
+  fileName: string;
+  localPath: string;
+  mimeType: string;
+  size: number;
+  pageCount: number; // PDF 页数；非 PDF 为 0
+  status: AttachmentStatus;
+  uploadToFinanceStep4: boolean;
+  includeInDocCount: boolean;
+  stageOrigin: WorkflowStageId | 'pre';
+  createdAt: string;
+  updatedAt: string;
+  note?: string;
+}
+
+export type SharedFieldKey =
+  | 'projectName'
+  | 'fundingSource'
+  | 'applyReason'
+  | 'projectUsage'
+  | 'applicantName'
+  | 'applicantPhone'
+  | 'applicantDept'
+  | 'supplierName'
+  | 'supplierContact'
+  | 'supplierPhone'
+  | 'supplierAddress'
+  | 'reviewerName'
+  | 'procurementTrackingNo'
+  | 'deliveryDate'
+  | 'acceptanceDate'
+  | 'acceptanceSummary'
+  | 'totalAmount'
+  | 'invoiceNumber'
+  | 'invoiceDate'
+  | 'invoiceSeller'
+  | 'invoiceAmount'
+  | 'warrantyDate'
+  | 'docPageCount';
+
+export interface CaseCheckpoint {
+  stage: WorkflowStageId;
+  subStep: string;
+  lastUrl?: string;
+  portalSystem?: 'oa' | 'procurement' | 'asset' | 'finance';
+  retryCount: number;
+  updatedAt: string;
+}
+
+export interface MissingFieldQuestion {
+  fieldKey: string;
+  label: string;
+  question: string;
+  options?: string[];
+  defaultValue?: string;
+  required: boolean;
+  stage?: WorkflowStageId;
+}
+
+export interface ExtraAttachmentRequirement {
+  name: string;
+  kind?: AttachmentKind;
+  stage: WorkflowStageId;
+  uploadToFinanceStep4: boolean;
+  includeInDocCount: boolean;
+  note?: string;
+}
+
+export interface RuleConditions {
+  minAmount?: number;
+  maxAmount?: number;
+  budgetTiers?: BudgetTier[];
+  branches?: WorkflowBranchType[];
+  isOwnDeptFunding?: boolean;
+  itemKinds?: ItemKind[];
+  keywords?: string[];
+  stage?: WorkflowStageId;
+}
+
+export interface RuleEffects {
+  requireOa?: boolean;
+  requireFastAcceptanceDoc?: boolean;
+  requireContract?: boolean;
+  extraRequiredAttachments?: ExtraAttachmentRequirement[];
+  overrideProcurementEntry?: string;
+  overrideFinanceEntry?: '日常报销' | '资产报销';
+  defaultFieldValues?: Record<string, string>;
+  extraHints?: string[];
+  forceConfirmStages?: WorkflowStageId[];
+}
+
+/**
+ * 可自学习与持久化的校内扩展业务规则（例如：1万~5万、5万~10万、10万以上、特定业务审批要求）
+ */
+export interface LearnedBusinessRule {
+  id: string;
+  name: string;
+  category: 'routing' | 'document' | 'field_mapping' | 'approval' | 'validation' | 'custom';
+  enabled: boolean;
+  priority: number;
+  conditions: RuleConditions;
+  effects: RuleEffects;
+  /** 自然语言规则描述，同步注入通义千问 Prompt 辅助填报与页面判断 */
+  naturalLanguageRule: string;
+  source: 'user_confirmed_proposal' | 'user_manual' | 'imported';
+  createdFromCaseId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RuleGap {
+  id: string;
+  gapType: 'budget_tier_uncovered' | 'unknown_stage_rule' | 'special_category';
+  budgetTier: BudgetTier;
+  totalAmount: number;
+  title: string;
+  description: string;
+  suggestedRuleName: string;
+  suggestedConditions: RuleConditions;
+  suggestedEffects: RuleEffects;
+  suggestedNaturalLanguage: string;
+  questions: MissingFieldQuestion[];
+}
+
+export interface PendingInteraction {
+  id: string;
+  caseId: string;
+  kind: 'missing_field' | 'rule_proposal' | 'submit_confirm' | 'offline_files' | 'captcha_or_takeover';
+  stage: WorkflowStageId | 'intake';
+  title: string;
+  description: string;
+  questions?: MissingFieldQuestion[];
+  ruleGap?: RuleGap;
+  submitSummary?: {
+    stageLabel: string;
+    riskLevel: AutonomyLevel;
+    keyFields: { label: string; value: string; confidence?: 'high' | 'medium' | 'low' }[];
+    attachments: string[];
+    screenshotPath?: string;
+    warnings?: string[];
+  };
+  offlineFilesRequest?: {
+    needFastAcceptanceSigned: boolean;
+    fastAcceptanceDraftPath?: string;
+    needInvoice: boolean;
+    needPhysicalPhoto: boolean;
+    extraAttachmentNames?: string[];
+  };
+  createdAt: string;
+}
+
+export interface LearnedFieldMapping {
+  id: string;
+  system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+  pageSignature: string;
+  labelText: string;
+  selectorHint?: string;
+  valueSource: SharedFieldKey | 'fixed' | 'memory';
+  fixedValue?: string;
+  memoryKey?: string;
+  confidence: 'high' | 'medium';
+  hitCount: number;
+  updatedAt: string;
+}
+
+export interface CaseData {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  /** 用户原始一句话需求描述 */
+  rawUserRequest: string;
+  /** 前置分支：经费支出部门是否为本部门（true=默认直进采购，false=先走致远OA；可被1万以上规则覆盖） */
+  isOwnDeptFunding: boolean;
+  /** 预算档位（自动由金额计算，触发 >=1万 动态规则检测） */
+  budgetTier: BudgetTier;
+  projectName: string;
+  shortName: string;
+  fundingSource: string;
+  fundingCardId?: string;
+  applyReason: string;
+  projectUsage: string; // 如 教学 / 科研 / 行政
+  needSecretaryApproval: 'yes' | 'no' | '';
+  applicantName: string;
+  applicantPhone: string;
+  applicantDept: string;
+  oaTitle: string;
+  oaBody: string;
+  oaDate: string;
+  oaTrackingId?: string;
+  supplierName: string;
+  supplierContact: string;
+  supplierPhone: string;
+  supplierAddress: string;
+  reviewerName: string;
+  procurementTrackingNo: string;
+  procurementSubmitDate: string;
+  deliveryDate: string;
+  acceptanceDate: string;
+  acceptanceSummary: string;
+  financeBizNo: string;
+  financeExpenseRow: string; // 默认：委托业务费
+  assetEntryNos: string[];
+  items: ProcurementItem[];
+  invoices: InvoiceRecord[];
+  /** 扩展动态字段（由新规则或 AI 询问后采集的 1 万以上特有字段） */
+  extraFields: Record<string, string>;
+  stageStatus: Record<WorkflowStageId, StageRunState>;
+  checkpoint?: CaseCheckpoint;
+  pendingInteraction?: PendingInteraction | null;
+  archiveDirPath?: string;
+}
+
+export interface SupplierPreset {
+  id: string;
+  name: string;
+  contact: string;
+  phone: string;
+  address?: string;
+  bankName?: string;
+  bankAccount?: string;
+  bankRegion?: string;
+}
+
+export interface FundingCardPreset {
+  id: string;
+  accountNo: string;
+  fundName: string;
+  department: string;
+  owner: string;
+  isOwnDept: boolean;
+}
+
+export interface AssetPrefsPreset {
+  useDept: string;
+  eduCategoryCode: string;
+  fundSubject: string;
+  useDirection: string;
+  userName: string;
+  storageLocation: string;
+}
+
+export interface UserMemoryProfile {
+  employeeNo: string;
+  applicantName: string;
+  applicantPhone: string;
+  applicantDept: string;
+  suppliers: SupplierPreset[];
+  fundingCards: FundingCardPreset[];
+  reviewers: string[];
+  assetPrefs: AssetPrefsPreset;
+  buyerNameKeyword: string;
+}
+
+export type LlmProviderId = 'qwen' | 'deepseek' | 'zhipu' | 'doubao' | 'kimi' | 'custom';
+
+export interface LlmProviderConfig {
+  provider: LlmProviderId;
+  baseUrl: string;
+  textModel: string;
+  visionModel: string;
+  temperature: number;
+  hasApiKey?: boolean;
+}
+
+export interface PortalSystemEntry {
+  system: 'oa' | 'procurement' | 'asset' | 'finance';
+  displayName: string;
+  iconAliases: string[];
+  directUrlHint?: string;
+}
+
+export interface StageSubmitPolicy {
+  oa: AutonomyLevel;
+  procurement: AutonomyLevel;
+  asset: AutonomyLevel;
+  acceptance: AutonomyLevel;
+  finance: AutonomyLevel;
+}
+
+export interface AppSettings {
+  ssoLoginUrl: string;
+  ssoUsername: string;
+  hasSsoPassword?: boolean;
+  archiveRootDir: string;
+  keepAliveMinutes: number;
+  pollApprovalMinutes: number;
+  /** false = 可视浏览器窗口（推荐观察/接管），true = 静默无头运行 */
+  headlessMode: boolean;
+  chromeExecutablePath: string;
+  llm: LlmProviderConfig;
+  stageSubmitPolicy: StageSubmitPolicy;
+  portalSystems: PortalSystemEntry[];
+}
+
+export interface ExecutionLogEntry {
+  id: string;
+  caseId: string;
+  stage: WorkflowStageId | 'intake' | 'session';
+  timestamp: string;
+  level: 'info' | 'warn' | 'error' | 'success';
+  track: 'rule' | 'script' | 'ai' | 'user' | 'session';
+  message: string;
+  screenshotPath?: string;
+}
+
+export const LLM_PROVIDER_PRESETS: Record<
+  LlmProviderId,
+  { label: string; baseUrl: string; textModel: string; visionModel: string; hint: string }
+> = {
+  qwen: {
+    label: '阿里云通义千问（推荐默认）',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    textModel: 'qwen-plus',
+    visionModel: 'qwen-vl-max',
+    hint: '阿里云百炼 DashScope OpenAI 兼容模式，文本与报价单/发票视觉理解均衡稳定',
+  },
+  deepseek: {
+    label: 'DeepSeek 深度求索',
+    baseUrl: 'https://api.deepseek.com/v1',
+    textModel: 'deepseek-chat',
+    visionModel: 'deepseek-chat',
+    hint: '纯文本表单理解性价比极高（图片识别建议搭配通义千问 VL）',
+  },
+  zhipu: {
+    label: '智谱清言 GLM',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    textModel: 'glm-4-plus',
+    visionModel: 'glm-4v-plus',
+    hint: '智谱开放平台，支持长文本与多模态视觉识别',
+  },
+  doubao: {
+    label: '火山引擎豆包',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    textModel: 'doubao-1-5-pro-32k-250115',
+    visionModel: 'doubao-1-5-vision-pro-32k-250115',
+    hint: '填写火山方舟推理接入点 ID 或标准模型名',
+  },
+  kimi: {
+    label: '月之暗面 Kimi',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    textModel: 'moonshot-v1-32k',
+    visionModel: 'moonshot-v1-32k-vision-preview',
+    hint: '长上下文报价单与合同文件解析表现优秀',
+  },
+  custom: {
+    label: '自定义 OpenAI 兼容接口（含校内/本地 Ollama）',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    textModel: 'qwen2.5:14b',
+    visionModel: 'qwen2.5vl:7b',
+    hint: '支持任意 OpenAI 兼容代理或局域网私有大模型',
+  },
+};
+
+export function createDefaultSettings(archiveRootDir = ''): AppSettings {
+  return {
+    ssoLoginUrl: 'https://sso.fvti.cn/login',
+    ssoUsername: '',
+    hasSsoPassword: false,
+    archiveRootDir,
+    keepAliveMinutes: 8,
+    pollApprovalMinutes: 20,
+    headlessMode: false,
+    chromeExecutablePath: '',
+    llm: {
+      provider: 'qwen',
+      baseUrl: LLM_PROVIDER_PRESETS.qwen.baseUrl,
+      textModel: LLM_PROVIDER_PRESETS.qwen.textModel,
+      visionModel: LLM_PROVIDER_PRESETS.qwen.visionModel,
+      temperature: 0.1,
+      hasApiKey: false,
+    },
+    stageSubmitPolicy: {
+      oa: 'L2_conditional',
+      procurement: 'L2_conditional',
+      asset: 'L1_silent',
+      acceptance: 'L2_conditional',
+      finance: 'L3_confirm',
+    },
+    portalSystems: [
+      {
+        system: 'oa',
+        displayName: '办公协同（致远OA）',
+        iconAliases: ['办公系统', '协同办公', '致远OA', 'OA系统', '办公协同', 'OA'],
+        directUrlHint: 'seeyon',
+      },
+      {
+        system: 'procurement',
+        displayName: '采购管理系统',
+        iconAliases: ['采购管理', '采购系统', '招标采购', '采招系统', '政府采购'],
+        directUrlHint: 'purchase',
+      },
+      {
+        system: 'asset',
+        displayName: '资产综合管理系统（普诺迪）',
+        iconAliases: ['资产管理', '资产系统', '固定资产', '资产综合管理', '国有资产'],
+        directUrlHint: 'asset',
+      },
+      {
+        system: 'finance',
+        displayName: '网上报账平台（神州浩天）',
+        iconAliases: ['网上报账', '财务报销', '财务系统', '自助报账', '财务平台', '财务处'],
+        directUrlHint: 'finance',
+      },
+    ],
+  };
+}
+
+export function createDefaultMemoryProfile(): UserMemoryProfile {
+  return {
+    employeeNo: '',
+    applicantName: '',
+    applicantPhone: '',
+    applicantDept: '信息工程学院',
+    suppliers: [],
+    fundingCards: [],
+    reviewers: [],
+    assetPrefs: {
+      useDept: '信息工程学院',
+      eduCategoryCode: '',
+      fundSubject: '教学',
+      useDirection: '教学',
+      userName: '',
+      storageLocation: '',
+    },
+    buyerNameKeyword: '福州职业技术',
+  };
+}
+
+export function createEmptyCase(partial?: Partial<CaseData>): CaseData {
+  const now = new Date().toISOString();
+  const today = now.slice(0, 10);
+  return {
+    id: `case_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: now,
+    updatedAt: now,
+    rawUserRequest: '',
+    isOwnDeptFunding: true,
+    budgetTier: 'under_10k',
+    projectName: '',
+    shortName: '',
+    fundingSource: '',
+    applyReason: '',
+    projectUsage: '教学',
+    needSecretaryApproval: '',
+    applicantName: '',
+    applicantPhone: '',
+    applicantDept: '',
+    oaTitle: '',
+    oaBody: '',
+    oaDate: today,
+    supplierName: '',
+    supplierContact: '',
+    supplierPhone: '',
+    supplierAddress: '',
+    reviewerName: '',
+    procurementTrackingNo: '',
+    procurementSubmitDate: '',
+    deliveryDate: today,
+    acceptanceDate: today,
+    acceptanceSummary: '按要求完成供货及服务，经查验符合要求，验收合格。',
+    financeBizNo: '',
+    financeExpenseRow: '委托业务费',
+    assetEntryNos: [],
+    items: [],
+    invoices: [],
+    extraFields: {},
+    stageStatus: {
+      oa: 'skipped',
+      procurement: 'pending',
+      asset: 'pending',
+      acceptance: 'pending',
+      finance: 'pending',
+    },
+    pendingInteraction: null,
+    ...partial,
+  };
+}

@@ -1,0 +1,309 @@
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
+import { AppSettings, AttachmentKind, RuleConfirmationInput, WorkflowStageId } from '../packages/core';
+import { WorkflowOrchestrator } from './engine/orchestrator';
+import { PageAgent } from './engine/pageAgent';
+import { PortalSystemId, SessionManager } from './engine/sessionManager';
+import { QwenClient } from './llm/qwenClient';
+import { ArchiveManager } from './store/archiveManager';
+import { LocalDb, RuleBookExportBundle } from './store/localDb';
+import { SecretStore } from './store/secretStore';
+
+let mainWindow: BrowserWindow | null = null;
+let db: LocalDb;
+let secrets: SecretStore;
+let archive: ArchiveManager;
+let qwen: QwenClient;
+let session: SessionManager;
+let pageAgent: PageAgent;
+let orchestrator: WorkflowOrchestrator;
+
+function resolveResourcePaths(): { templatesDir: string; pdfJsDir: string } {
+  if (app.isPackaged) {
+    return {
+      templatesDir: path.join(process.resourcesPath, 'templates'),
+      pdfJsDir: path.join(process.resourcesPath, 'pdfjs'),
+    };
+  }
+  const root = path.resolve(__dirname, '..');
+  return {
+    templatesDir: path.join(root, 'packages', 'core', 'templates'),
+    pdfJsDir: path.join(root, 'public', 'pdfjs'),
+  };
+}
+
+function getSafeSettingsForRenderer(): AppSettings {
+  const s = db.getSettings();
+  return {
+    ...s,
+    hasSsoPassword: secrets.hasSecret('ssoPassword'),
+    llm: {
+      ...s.llm,
+      hasApiKey: secrets.hasSecret('llmApiKey'),
+    },
+  };
+}
+
+function broadcastEvent(evt: { type: string; caseId?: string; message?: string }): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('agent:event', evt);
+  }
+}
+
+function initBackend(): void {
+  const userDataDir = app.getPath('userData');
+  const defaultArchive = path.join(app.getPath('documents'), '校内事项归档');
+  const resPaths = resolveResourcePaths();
+
+  db = new LocalDb(userDataDir, defaultArchive);
+  secrets = new SecretStore(userDataDir, safeStorage);
+  archive = new ArchiveManager(db, resPaths);
+
+  qwen = new QwenClient(() => ({
+    llm: db.getSettings().llm,
+    apiKey: secrets.getSecret('llmApiKey'),
+    forbiddenSecrets: [secrets.getSecret('ssoPassword')].filter(Boolean),
+  }));
+
+  session = new SessionManager(db, secrets, (msg) => {
+    broadcastEvent({ type: 'session_status', message: msg });
+  });
+
+  pageAgent = new PageAgent(db, qwen);
+  orchestrator = new WorkflowOrchestrator(db, archive, qwen, session, pageAgent, (evt) => {
+    broadcastEvent(evt);
+  });
+  orchestrator.startApprovalPolling();
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('app:bootstrap', () => {
+    const cases = db.listCases().map((c) => ({
+      caseData: c,
+      plan: orchestrator.getCasePlan(c),
+      attachmentsCount: db.listAttachments(c.id).length,
+    }));
+    return {
+      settings: getSafeSettingsForRenderer(),
+      memoryProfile: db.getMemoryProfile(),
+      cases,
+      learnedRules: db.listLearnedRules(),
+      learnedMappings: db.listLearnedMappings(),
+      sessionSummary: session.getSessionSummary(),
+    };
+  });
+
+  ipcMain.handle(
+    'settings:save',
+    (_e, payload: { settingsPatch?: Partial<AppSettings>; ssoPassword?: string; llmApiKey?: string }) => {
+      if (payload.ssoPassword !== undefined && payload.ssoPassword !== '__UNCHANGED__') {
+        secrets.setSecret('ssoPassword', payload.ssoPassword);
+      }
+      if (payload.llmApiKey !== undefined && payload.llmApiKey !== '__UNCHANGED__') {
+        secrets.setSecret('llmApiKey', payload.llmApiKey);
+      }
+      if (payload.settingsPatch) {
+        db.updateSettings(payload.settingsPatch);
+        session.startKeepAlive();
+        orchestrator.startApprovalPolling();
+      }
+      return getSafeSettingsForRenderer();
+    }
+  );
+
+  ipcMain.handle('memory:save', (_e, patch) => db.updateMemoryProfile(patch));
+  ipcMain.handle('llm:test', () => qwen.testConnection());
+
+  ipcMain.handle('session:test-and-scan', async () => {
+    const loginRes = await session.ensurePortalLoggedIn();
+    if (!loginRes.ok) {
+      return { ok: false, needsCaptcha: loginRes.needsCaptcha, message: loginRes.message, icons: [] };
+    }
+    const icons = await session.scanPortalIcons();
+    return { ok: true, message: loginRes.message, icons };
+  });
+
+  ipcMain.handle('session:focus-browser', (_e, system?: PortalSystemId) =>
+    session.bringBrowserToFront(system)
+  );
+
+  ipcMain.handle('case:create-intake', (_e, input) => orchestrator.createCaseFromIntake(input));
+
+  ipcMain.handle('case:detail', (_e, caseId: string) => {
+    const caseData = db.getCase(caseId);
+    if (!caseData) return null;
+    return {
+      caseData,
+      plan: orchestrator.getCasePlan(caseData),
+      attachments: db.listAttachments(caseId),
+      logs: db.listLogs(caseId),
+    };
+  });
+
+  ipcMain.handle('case:delete', (_e, caseId: string) => {
+    db.deleteCase(caseId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('case:resolve-rule', (_e, caseId: string, confirmation: RuleConfirmationInput) =>
+    orchestrator.resolveRuleProposal(caseId, confirmation)
+  );
+
+  ipcMain.handle('case:resolve-fields', (_e, caseId: string, answers: Record<string, string>) =>
+    orchestrator.resolveMissingFields(caseId, answers)
+  );
+
+  ipcMain.handle(
+    'case:advance',
+    (_e, caseId: string, options?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }) =>
+      orchestrator.advanceCase(caseId, options)
+  );
+
+  ipcMain.handle('case:poll-approvals', () => orchestrator.pollAllWaitingApprovals());
+
+  ipcMain.handle(
+    'case:import-files',
+    async (_e, caseId: string, filePaths: string[], explicitKind?: AttachmentKind) => {
+      const caseData = db.getCase(caseId);
+      if (!caseData) throw new Error('事项不存在');
+      const results = [];
+      for (const fp of filePaths) {
+        const res = await archive.importExternalFile(caseData, fp, explicitKind);
+        results.push(res);
+      }
+      // 如果正在等待线下材料，导入后清除阻塞以便立即点击续跑
+      const latest = db.getCase(caseId);
+      if (latest?.pendingInteraction?.kind === 'offline_files') {
+        latest.pendingInteraction = null;
+        db.upsertCase(latest);
+      }
+      broadcastEvent({ type: 'case_updated', caseId });
+      return results;
+    }
+  );
+
+  ipcMain.handle('case:gen-fast-acceptance', async (_e, caseId: string) => {
+    const caseData = db.getCase(caseId);
+    if (!caseData) throw new Error('事项不存在');
+    const att = await archive.generateAndArchiveFastAcceptance(caseData);
+    broadcastEvent({ type: 'case_updated', caseId });
+    return att;
+  });
+
+  ipcMain.handle('rules:list', () => ({
+    learnedRules: db.listLearnedRules(),
+    learnedMappings: db.listLearnedMappings(),
+  }));
+
+  ipcMain.handle('rules:add-natural', async (_e, naturalText: string) => {
+    const compiled = await qwen.compileNaturalLanguageRule(naturalText);
+    const now = new Date().toISOString();
+    return db.upsertLearnedRule({
+      ...compiled,
+      id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  ipcMain.handle('rules:toggle', (_e, ruleId: string, enabled: boolean) => {
+    const rule = db.listLearnedRules().find((r) => r.id === ruleId);
+    if (!rule) return null;
+    return db.upsertLearnedRule({ ...rule, enabled });
+  });
+
+  ipcMain.handle('rules:delete', (_e, ruleId: string) => {
+    db.deleteLearnedRule(ruleId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('rules:export', async () => {
+    const bundle = db.exportRuleBook();
+    const res = await dialog.showSaveDialog({
+      title: '导出校内业务规则包（可分享给同部门新人导入）',
+      defaultPath: `校内业务规则包_${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON 规则包', extensions: ['json'] }],
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+    fs.writeFileSync(res.filePath, JSON.stringify(bundle, null, 2), 'utf8');
+    return { canceled: false, filePath: res.filePath };
+  });
+
+  ipcMain.handle('rules:import', async () => {
+    const res = await dialog.showOpenDialog({
+      title: '导入校内业务规则包',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON 规则包', extensions: ['json'] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) return { canceled: true };
+    const raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8')) as RuleBookExportBundle;
+    const imported = db.importRuleBook(raw);
+    return { canceled: false, ...imported };
+  });
+
+  ipcMain.handle(
+    'dialog:pick-files',
+    async (_e, options?: { title?: string; filters?: { name: string; extensions: string[] }[]; multi?: boolean }) => {
+      const res = await dialog.showOpenDialog({
+        title: options?.title || '选择文件',
+        properties: options?.multi ? ['openFile', 'multiSelections'] : ['openFile'],
+        filters: options?.filters,
+      });
+      return res.canceled ? [] : res.filePaths;
+    }
+  );
+
+  ipcMain.handle('dialog:pick-directory', async () => {
+    const res = await dialog.showOpenDialog({
+      title: '选择本地归档根目录',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    return res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0];
+  });
+
+  ipcMain.handle('shell:open-path', async (_e, targetPath: string) => {
+    if (!targetPath || !fs.existsSync(targetPath)) return { ok: false, message: '文件或目录不存在' };
+    const err = await shell.openPath(targetPath);
+    return { ok: !err, message: err || '已打开' };
+  });
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1220,
+    height: 820,
+    minWidth: 980,
+    minHeight: 680,
+    title: '校内事项全流程代办助手',
+    backgroundColor: '#f5f7fb',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  if (process.env.VITE_DEV_SERVER_URL) {
+    void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
+  } else {
+    void mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  }
+}
+
+app.whenReady().then(() => {
+  initBackend();
+  registerIpcHandlers();
+  createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', async () => {
+  orchestrator?.stopApprovalPolling();
+  await session?.close();
+  if (process.platform !== 'darwin') app.quit();
+});

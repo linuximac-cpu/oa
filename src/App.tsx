@@ -1,0 +1,355 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { BookOpen, Bot, Inbox, PlusCircle, Settings } from 'lucide-react';
+import {
+  AppSettings,
+  createDefaultMemoryProfile,
+  createDefaultSettings,
+  LearnedBusinessRule,
+  LearnedFieldMapping,
+  RuleConfirmationInput,
+  UserMemoryProfile,
+  WorkflowStageId,
+} from '../packages/core';
+import { CasesBoardPage } from './pages/CasesBoardPage';
+import { NewCasePage } from './pages/NewCasePage';
+import { RuleBookPage } from './pages/RuleBookPage';
+import { SettingsPage } from './pages/SettingsPage';
+import { CaseDetailResponse, CaseListSummary } from './types/bridge';
+
+type TabId = 'new' | 'cases' | 'rules' | 'settings';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<TabId>('new');
+  const [settings, setSettings] = useState<AppSettings>(() => createDefaultSettings());
+  const [memoryProfile, setMemoryProfile] = useState<UserMemoryProfile>(() => createDefaultMemoryProfile());
+  const [cases, setCases] = useState<CaseListSummary[]>([]);
+  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
+  const [selectedDetail, setSelectedDetail] = useState<CaseDetailResponse | null>(null);
+  const [learnedRules, setLearnedRules] = useState<LearnedBusinessRule[]>([]);
+  const [learnedMappings, setLearnedMappings] = useState<LearnedFieldMapping[]>([]);
+  const [portalOnline, setPortalOnline] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [toast, setToast] = useState('');
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((curr) => (curr === msg ? '' : curr));
+    }, 4500);
+  }, []);
+
+  const refreshAll = useCallback(async (focusCaseId?: string | null) => {
+    const api = window.oaApi;
+    if (!api) return;
+    const boot = await api.getBootstrap();
+    setSettings(boot.settings);
+    setMemoryProfile(boot.memoryProfile);
+    setCases(boot.cases);
+    setLearnedRules(boot.learnedRules);
+    setLearnedMappings(boot.learnedMappings);
+    setPortalOnline(boot.sessionSummary.portalOnline);
+
+    const nextId =
+      focusCaseId !== undefined
+        ? focusCaseId
+        : selectedCaseId || boot.cases[0]?.caseData.id || null;
+    setSelectedCaseId(nextId);
+    if (nextId) {
+      const d = await api.getCaseDetail(nextId);
+      setSelectedDetail(d);
+    } else {
+      setSelectedDetail(null);
+    }
+  }, [selectedCaseId]);
+
+  useEffect(() => {
+    void refreshAll();
+    const unsub = window.oaApi?.onEvent((evt) => {
+      if (evt.message && (evt.type === 'notification' || evt.type === 'session_status')) {
+        showToast(evt.message);
+      }
+      if (evt.type === 'case_updated') {
+        void refreshAll(evt.caseId || undefined);
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [refreshAll, showToast]);
+
+  const handleSelectCase = async (caseId: string) => {
+    setSelectedCaseId(caseId);
+    if (!window.oaApi) return;
+    const d = await window.oaApi.getCaseDetail(caseId);
+    setSelectedDetail(d);
+  };
+
+  const attentionCount = cases.filter((c) => Boolean(c.caseData.pendingInteraction)).length;
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-icon">
+            <Bot size={20} />
+          </div>
+          <div>
+            <div className="brand-title">校内事项代办助手</div>
+            <div className="brand-sub">AI + RPA 全流程自动办理</div>
+          </div>
+        </div>
+
+        <button
+          className={`nav-btn ${activeTab === 'new' ? 'active' : ''}`}
+          onClick={() => setActiveTab('new')}
+        >
+          <PlusCircle size={17} /> 发起新事项
+        </button>
+
+        <button
+          className={`nav-btn ${activeTab === 'cases' ? 'active' : ''}`}
+          onClick={() => setActiveTab('cases')}
+        >
+          <Inbox size={17} /> 我的事项
+          {attentionCount > 0 ? (
+            <span className="nav-badge" style={{ background: '#f59e0b' }}>
+              {attentionCount} 待确认
+            </span>
+          ) : (
+            cases.length > 0 && <span className="nav-badge">{cases.length}</span>
+          )}
+        </button>
+
+        <button
+          className={`nav-btn ${activeTab === 'rules' ? 'active' : ''}`}
+          onClick={() => setActiveTab('rules')}
+        >
+          <BookOpen size={17} /> 校内规则库
+          {learnedRules.length > 0 && <span className="nav-badge">{learnedRules.length}</span>}
+        </button>
+
+        <button
+          className={`nav-btn ${activeTab === 'settings' ? 'active' : ''}`}
+          onClick={() => setActiveTab('settings')}
+        >
+          <Settings size={17} /> 一次配置
+        </button>
+
+        <div className="sidebar-footer">
+          <div>
+            <span className={`status-dot ${portalOnline ? 'online' : 'idle'}`} />
+            门户会话：{portalOnline ? '在线保活中' : '待启动'}
+          </div>
+          <div>
+            模型：{settings.llm.textModel}
+            {settings.llm.hasApiKey ? ' · 已配置' : ' · 本地兜底'}
+          </div>
+        </div>
+      </aside>
+
+      <main className="main-area">
+        {activeTab === 'new' && (
+          <NewCasePage
+            memoryProfile={memoryProfile}
+            busy={busy}
+            onPickFiles={async (kind) => {
+              if (!window.oaApi) return [];
+              return window.oaApi.pickFiles({
+                title: kind === 'images' ? '选择报价单照片/截图' : '选择电子发票/预算明细等附件',
+                multi: true,
+                filters:
+                  kind === 'images'
+                    ? [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
+                    : [{ name: '文档与发票', extensions: ['pdf', 'xlsx', 'docx', 'png', 'jpg'] }],
+              });
+            }}
+            onSubmitIntake={async (payload) => {
+              if (!window.oaApi) {
+                showToast('请通过 Electron 桌面客户端运行以启用完整自动化能力');
+                return;
+              }
+              setBusy(true);
+              try {
+                const res = await window.oaApi.createCaseFromIntake(payload);
+                await refreshAll(res.caseData.id);
+                setActiveTab('cases');
+                showToast(res.intake.aiSummary);
+              } catch (err) {
+                showToast(`解析失败：${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
+        )}
+
+        {activeTab === 'cases' && (
+          <CasesBoardPage
+            cases={cases}
+            selectedCaseId={selectedCaseId}
+            detail={selectedDetail}
+            busy={busy}
+            onSelectCase={(id) => void handleSelectCase(id)}
+            onDeleteCase={async (id) => {
+              await window.oaApi?.deleteCase(id);
+              await refreshAll(null);
+              showToast('已删除事项记录');
+            }}
+            onAdvanceCase={async (id, opts?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                const res = await window.oaApi.advanceCase(id, opts);
+                await refreshAll(id);
+                showToast(res.result.message);
+              } catch (err) {
+                showToast(`执行提示：${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onPollApprovals={async () => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                const res = await window.oaApi.pollApprovals();
+                await refreshAll();
+                showToast(`已巡检 ${res.checked} 个审批中事项，自动推进 ${res.advanced.length} 个`);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onResolveRule={async (caseId, conf: RuleConfirmationInput) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                const res = await window.oaApi.resolveRuleProposal(caseId, conf);
+                await refreshAll(caseId);
+                showToast(
+                  res.savedRule
+                    ? `已永久记入规则库「${res.savedRule.name}」，路线图已更新！`
+                    : '已按本次确认更新路线图'
+                );
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onResolveFields={async (caseId, answers) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                await window.oaApi.resolveMissingFields(caseId, answers);
+                await refreshAll(caseId);
+                showToast('已补全信息，可点击「自动推进下一环节」继续');
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onUploadCaseFiles={async (caseId, explicitKind) => {
+              if (!window.oaApi) return;
+              const files = await window.oaApi.pickFiles({
+                title: '选择要导入归档的文件',
+                multi: true,
+              });
+              if (files.length === 0) return;
+              setBusy(true);
+              try {
+                const res = await window.oaApi.importCaseFiles(caseId, files, explicitKind);
+                await refreshAll(caseId);
+                showToast(`已规范命名并归档 ${res.length} 份文件`);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onOpenPath={async (p) => {
+              const res = await window.oaApi?.openPath(p);
+              if (res && !res.ok) showToast(res.message);
+            }}
+            onFocusBrowser={async () => {
+              const ok = await window.oaApi?.bringBrowserToFront();
+              if (!ok) showToast('浏览器尚未启动，点击「自动推进下一环节」时会自动唤起');
+            }}
+          />
+        )}
+
+        {activeTab === 'rules' && (
+          <RuleBookPage
+            learnedRules={learnedRules}
+            learnedMappings={learnedMappings}
+            busy={busy}
+            onAddNaturalRule={async (text) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                const r = await window.oaApi.addNaturalRule(text);
+                await refreshAll();
+                showToast(`已记录新规则：「${r.name}」`);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onToggleRule={async (id, enabled) => {
+              await window.oaApi?.toggleRule(id, enabled);
+              await refreshAll();
+            }}
+            onDeleteRule={async (id) => {
+              await window.oaApi?.deleteRule(id);
+              await refreshAll();
+              showToast('已删除规则');
+            }}
+            onExportRuleBook={async () => {
+              const res = await window.oaApi?.exportRuleBook();
+              if (res && !res.canceled) showToast(`规则包已导出：${res.filePath}`);
+            }}
+            onImportRuleBook={async () => {
+              const res = await window.oaApi?.importRuleBook();
+              if (res && !res.canceled) {
+                await refreshAll();
+                showToast(`已导入 ${res.addedRules || 0} 条业务规则与 ${res.addedMappings || 0} 条页面经验`);
+              }
+            }}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsPage
+            settings={settings}
+            memoryProfile={memoryProfile}
+            busy={busy}
+            onSaveSettings={async (payload) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                await window.oaApi.saveSettings(payload);
+                await refreshAll();
+                showToast('配置与加密凭据已保存');
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onSaveMemory={async (patch) => {
+              await window.oaApi?.saveMemoryProfile(patch);
+              await refreshAll();
+            }}
+            onTestLlm={async () => {
+              if (!window.oaApi) return { ok: false, message: '未连接到桌面后端' };
+              return window.oaApi.testLlmConnection();
+            }}
+            onTestPortalLogin={async () => {
+              if (!window.oaApi) return { ok: false, message: '未连接到桌面后端', icons: [] };
+              setBusy(true);
+              try {
+                return await window.oaApi.testPortalLoginAndScan();
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onPickDirectory={async () => (await window.oaApi?.pickDirectory()) || null}
+          />
+        )}
+      </main>
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}

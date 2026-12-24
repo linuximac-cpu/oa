@@ -1,0 +1,413 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  AppSettings,
+  AttachmentMeta,
+  CaseData,
+  createDefaultMemoryProfile,
+  createDefaultSettings,
+  ExecutionLogEntry,
+  LearnedBusinessRule,
+  LearnedFieldMapping,
+  UserMemoryProfile,
+} from '../../packages/core';
+
+export interface DatabaseSnapshot {
+  version: 1;
+  settings: AppSettings;
+  memoryProfile: UserMemoryProfile;
+  cases: CaseData[];
+  attachments: AttachmentMeta[];
+  learnedRules: LearnedBusinessRule[];
+  learnedMappings: LearnedFieldMapping[];
+  logs: ExecutionLogEntry[];
+}
+
+export interface RuleBookExportBundle {
+  schemaVersion: 1;
+  exportedAt: string;
+  source: 'fvti-oa-agent';
+  learnedRules: LearnedBusinessRule[];
+  learnedMappings: LearnedFieldMapping[];
+}
+
+/**
+ * 零原生编译依赖的原子持久化本地数据库（支持 macOS arm64 / Windows x64 / Linux 全平台免 rebuild）：
+ * 每次写入均采用「写临时文件 → 原子 rename」并保留最近备份，防止崩溃损坏数据。
+ */
+export class LocalDb {
+  private readonly dbPath: string;
+  private readonly backupPath: string;
+  private state: DatabaseSnapshot;
+
+  constructor(dataDir: string, defaultArchiveRoot?: string) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.dbPath = path.join(dataDir, 'fvti-oa-db.json');
+    this.backupPath = path.join(dataDir, 'fvti-oa-db.bak.json');
+    const archiveRoot = defaultArchiveRoot || path.join(os.homedir(), 'Documents', '校内事项归档');
+    this.state = this.load(archiveRoot);
+  }
+
+  private createInitialState(archiveRoot: string): DatabaseSnapshot {
+    return {
+      version: 1,
+      settings: createDefaultSettings(archiveRoot),
+      memoryProfile: createDefaultMemoryProfile(),
+      cases: [],
+      attachments: [],
+      learnedRules: [],
+      learnedMappings: [],
+      logs: [],
+    };
+  }
+
+  private load(archiveRoot: string): DatabaseSnapshot {
+    const initial = this.createInitialState(archiveRoot);
+    for (const candidate of [this.dbPath, this.backupPath]) {
+      if (!fs.existsSync(candidate)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as Partial<DatabaseSnapshot>;
+        const defaults = createDefaultSettings(archiveRoot);
+        return {
+          version: 1,
+          settings: {
+            ...defaults,
+            ...(parsed.settings || {}),
+            llm: { ...defaults.llm, ...(parsed.settings?.llm || {}) },
+            stageSubmitPolicy: {
+              ...defaults.stageSubmitPolicy,
+              ...(parsed.settings?.stageSubmitPolicy || {}),
+            },
+            portalSystems:
+              parsed.settings?.portalSystems && parsed.settings.portalSystems.length > 0
+                ? parsed.settings.portalSystems
+                : defaults.portalSystems,
+          },
+          memoryProfile: {
+            ...createDefaultMemoryProfile(),
+            ...(parsed.memoryProfile || {}),
+            assetPrefs: {
+              ...createDefaultMemoryProfile().assetPrefs,
+              ...(parsed.memoryProfile?.assetPrefs || {}),
+            },
+          },
+          cases: Array.isArray(parsed.cases) ? parsed.cases : [],
+          attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
+          learnedRules: Array.isArray(parsed.learnedRules) ? parsed.learnedRules : [],
+          learnedMappings: Array.isArray(parsed.learnedMappings) ? parsed.learnedMappings : [],
+          logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+        };
+      } catch {
+        // try backup
+      }
+    }
+    return initial;
+  }
+
+  private persist(): void {
+    const json = JSON.stringify(this.state, null, 2);
+    const tmp = `${this.dbPath}.tmp`;
+    fs.writeFileSync(tmp, json, 'utf8');
+    if (fs.existsSync(this.dbPath)) {
+      try {
+        fs.copyFileSync(this.dbPath, this.backupPath);
+      } catch {
+        // non-fatal backup error
+      }
+    }
+    fs.renameSync(tmp, this.dbPath);
+  }
+
+  // ---- Settings ----
+  getSettings(): AppSettings {
+    return structuredClone(this.state.settings);
+  }
+
+  updateSettings(patch: Partial<AppSettings>): AppSettings {
+    this.state.settings = {
+      ...this.state.settings,
+      ...patch,
+      llm: patch.llm ? { ...this.state.settings.llm, ...patch.llm } : this.state.settings.llm,
+      stageSubmitPolicy: patch.stageSubmitPolicy
+        ? { ...this.state.settings.stageSubmitPolicy, ...patch.stageSubmitPolicy }
+        : this.state.settings.stageSubmitPolicy,
+      portalSystems: patch.portalSystems ?? this.state.settings.portalSystems,
+    };
+    this.persist();
+    return this.getSettings();
+  }
+
+  // ---- Memory Profile ----
+  getMemoryProfile(): UserMemoryProfile {
+    return structuredClone(this.state.memoryProfile);
+  }
+
+  updateMemoryProfile(patch: Partial<UserMemoryProfile>): UserMemoryProfile {
+    this.state.memoryProfile = {
+      ...this.state.memoryProfile,
+      ...patch,
+      assetPrefs: patch.assetPrefs
+        ? { ...this.state.memoryProfile.assetPrefs, ...patch.assetPrefs }
+        : this.state.memoryProfile.assetPrefs,
+    };
+    this.persist();
+    return this.getMemoryProfile();
+  }
+
+  /**
+   * 运行中从系统页面自动采集并沉淀个人常用记忆（不覆盖用户已手工设置的非空值，自动去重追加）
+   */
+  enrichMemoryFromCollected(collected: {
+    applicantName?: string;
+    applicantPhone?: string;
+    applicantDept?: string;
+    employeeNo?: string;
+    reviewerName?: string;
+    supplier?: { name: string; contact?: string; phone?: string; address?: string; bankName?: string; bankAccount?: string };
+    fundingCard?: { accountNo: string; fundName: string; department: string; owner: string; isOwnDept?: boolean };
+  }): UserMemoryProfile {
+    const m = this.state.memoryProfile;
+    let dirty = false;
+
+    if (collected.applicantName && !m.applicantName) {
+      m.applicantName = collected.applicantName;
+      dirty = true;
+    }
+    if (collected.applicantPhone && !m.applicantPhone) {
+      m.applicantPhone = collected.applicantPhone;
+      dirty = true;
+    }
+    if (collected.applicantDept && (!m.applicantDept || m.applicantDept === '信息工程学院')) {
+      m.applicantDept = collected.applicantDept;
+      dirty = true;
+    }
+    if (collected.employeeNo && !m.employeeNo) {
+      m.employeeNo = collected.employeeNo;
+      dirty = true;
+    }
+    if (collected.reviewerName && !m.reviewers.includes(collected.reviewerName)) {
+      m.reviewers.push(collected.reviewerName);
+      dirty = true;
+    }
+    if (collected.supplier?.name) {
+      const exists = m.suppliers.find((s) => s.name === collected.supplier!.name);
+      if (!exists) {
+        m.suppliers.push({
+          id: `sup_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          name: collected.supplier.name,
+          contact: collected.supplier.contact || '',
+          phone: collected.supplier.phone || '',
+          address: collected.supplier.address || '',
+          bankName: collected.supplier.bankName || '',
+          bankAccount: collected.supplier.bankAccount || '',
+        });
+        dirty = true;
+      } else {
+        if (collected.supplier.bankName && !exists.bankName) {
+          exists.bankName = collected.supplier.bankName;
+          dirty = true;
+        }
+        if (collected.supplier.bankAccount && !exists.bankAccount) {
+          exists.bankAccount = collected.supplier.bankAccount;
+          dirty = true;
+        }
+      }
+    }
+    if (collected.fundingCard && (collected.fundingCard.fundName || collected.fundingCard.accountNo)) {
+      const exists = m.fundingCards.find(
+        (c) =>
+          (collected.fundingCard!.accountNo && c.accountNo === collected.fundingCard!.accountNo) ||
+          (collected.fundingCard!.fundName && c.fundName === collected.fundingCard!.fundName)
+      );
+      if (!exists) {
+        m.fundingCards.push({
+          id: `card_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          accountNo: collected.fundingCard.accountNo || '',
+          fundName: collected.fundingCard.fundName || '',
+          department: collected.fundingCard.department || '',
+          owner: collected.fundingCard.owner || '',
+          isOwnDept: collected.fundingCard.isOwnDept ?? true,
+        });
+        dirty = true;
+      }
+    }
+
+    if (dirty) this.persist();
+    return this.getMemoryProfile();
+  }
+
+  // ---- Cases ----
+  listCases(): CaseData[] {
+    return structuredClone(
+      [...this.state.cases].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    );
+  }
+
+  getCase(caseId: string): CaseData | null {
+    const found = this.state.cases.find((c) => c.id === caseId);
+    return found ? structuredClone(found) : null;
+  }
+
+  upsertCase(caseData: CaseData): CaseData {
+    const now = new Date().toISOString();
+    const next: CaseData = { ...structuredClone(caseData), updatedAt: now };
+    const idx = this.state.cases.findIndex((c) => c.id === next.id);
+    if (idx >= 0) {
+      this.state.cases[idx] = next;
+    } else {
+      this.state.cases.unshift(next);
+    }
+    this.persist();
+    return structuredClone(next);
+  }
+
+  deleteCase(caseId: string): void {
+    this.state.cases = this.state.cases.filter((c) => c.id !== caseId);
+    this.state.attachments = this.state.attachments.filter((a) => a.caseId !== caseId);
+    this.state.logs = this.state.logs.filter((l) => l.caseId !== caseId);
+    this.persist();
+  }
+
+  // ---- Attachments ----
+  listAttachments(caseId: string): AttachmentMeta[] {
+    return structuredClone(this.state.attachments.filter((a) => a.caseId === caseId));
+  }
+
+  upsertAttachment(att: AttachmentMeta): AttachmentMeta {
+    const idx = this.state.attachments.findIndex((a) => a.id === att.id);
+    const cloned = structuredClone(att);
+    if (idx >= 0) {
+      this.state.attachments[idx] = cloned;
+    } else {
+      this.state.attachments.push(cloned);
+    }
+    this.persist();
+    return structuredClone(cloned);
+  }
+
+  deleteAttachment(attId: string): void {
+    this.state.attachments = this.state.attachments.filter((a) => a.id !== attId);
+    this.persist();
+  }
+
+  // ---- Self-Learning Business Rules ----
+  listLearnedRules(): LearnedBusinessRule[] {
+    return structuredClone(
+      [...this.state.learnedRules].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))
+    );
+  }
+
+  upsertLearnedRule(rule: LearnedBusinessRule): LearnedBusinessRule {
+    const next = { ...structuredClone(rule), updatedAt: new Date().toISOString() };
+    const idx = this.state.learnedRules.findIndex((r) => r.id === next.id);
+    if (idx >= 0) {
+      this.state.learnedRules[idx] = next;
+    } else {
+      this.state.learnedRules.unshift(next);
+    }
+    this.persist();
+    return structuredClone(next);
+  }
+
+  deleteLearnedRule(ruleId: string): void {
+    this.state.learnedRules = this.state.learnedRules.filter((r) => r.id !== ruleId);
+    this.persist();
+  }
+
+  // ---- Learned Page Field Mappings (Site Playbook Experience) ----
+  listLearnedMappings(system?: LearnedFieldMapping['system']): LearnedFieldMapping[] {
+    const all = system
+      ? this.state.learnedMappings.filter((m) => m.system === system)
+      : this.state.learnedMappings;
+    return structuredClone(all);
+  }
+
+  recordLearnedMapping(mapping: Omit<LearnedFieldMapping, 'id' | 'hitCount' | 'updatedAt'>): LearnedFieldMapping {
+    const now = new Date().toISOString();
+    const existing = this.state.learnedMappings.find(
+      (m) =>
+        m.system === mapping.system &&
+        m.pageSignature === mapping.pageSignature &&
+        m.labelText === mapping.labelText
+    );
+    if (existing) {
+      existing.valueSource = mapping.valueSource;
+      existing.fixedValue = mapping.fixedValue;
+      existing.memoryKey = mapping.memoryKey;
+      existing.selectorHint = mapping.selectorHint || existing.selectorHint;
+      existing.confidence = mapping.confidence;
+      existing.hitCount += 1;
+      existing.updatedAt = now;
+      this.persist();
+      return structuredClone(existing);
+    }
+    const created: LearnedFieldMapping = {
+      ...mapping,
+      id: `map_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      hitCount: 1,
+      updatedAt: now,
+    };
+    this.state.learnedMappings.push(created);
+    this.persist();
+    return structuredClone(created);
+  }
+
+  // ---- RuleBook Share (Export / Import for Colleagues) ----
+  exportRuleBook(): RuleBookExportBundle {
+    return {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      source: 'fvti-oa-agent',
+      learnedRules: this.listLearnedRules(),
+      learnedMappings: this.listLearnedMappings(),
+    };
+  }
+
+  importRuleBook(bundle: RuleBookExportBundle): { addedRules: number; addedMappings: number } {
+    let addedRules = 0;
+    let addedMappings = 0;
+    for (const rule of bundle.learnedRules || []) {
+      const exists = this.state.learnedRules.some((r) => r.id === rule.id || r.name === rule.name);
+      if (!exists) {
+        this.state.learnedRules.push({
+          ...structuredClone(rule),
+          source: 'imported',
+          updatedAt: new Date().toISOString(),
+        });
+        addedRules++;
+      }
+    }
+    for (const map of bundle.learnedMappings || []) {
+      const exists = this.state.learnedMappings.some(
+        (m) => m.system === map.system && m.pageSignature === map.pageSignature && m.labelText === map.labelText
+      );
+      if (!exists) {
+        this.state.learnedMappings.push(structuredClone(map));
+        addedMappings++;
+      }
+    }
+    if (addedRules > 0 || addedMappings > 0) this.persist();
+    return { addedRules, addedMappings };
+  }
+
+  // ---- Execution Logs ----
+  appendLog(entry: Omit<ExecutionLogEntry, 'id' | 'timestamp'>): ExecutionLogEntry {
+    const full: ExecutionLogEntry = {
+      ...entry,
+      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.state.logs.push(full);
+    // 每个事项保留最近 300 条日志，全局上限 3000 条
+    if (this.state.logs.length > 3000) {
+      this.state.logs = this.state.logs.slice(-2500);
+    }
+    this.persist();
+    return structuredClone(full);
+  }
+
+  listLogs(caseId: string): ExecutionLogEntry[] {
+    return structuredClone(this.state.logs.filter((l) => l.caseId === caseId));
+  }
+}
