@@ -20,6 +20,15 @@ export interface DiscoveredPortalIcon {
   matchedSystem?: PortalSystemId;
 }
 
+export interface WindowMatchCriteria {
+  urlPatterns?: string[];
+  titleKeywords?: string[];
+  contentKeywords?: string[];
+  requiredFieldLabels?: string[];
+  buttonKeywords?: string[];
+  excludeUrlPatterns?: string[];
+}
+
 function detectSystemChromePath(configuredPath?: string): string | undefined {
   if (configuredPath && fs.existsSync(configuredPath)) return configuredPath;
   const candidates =
@@ -508,6 +517,23 @@ export class SessionManager {
       this.systemPages.delete(system);
     }
 
+    // 优先复用浏览器里已打开（含经办人手动点开）的对应系统窗口或弹窗
+    if (this.context) {
+      const settingsNow = this.db.getSettings();
+      const entryNow = settingsNow.portalSystems.find((s) => s.system === system);
+      if (entryNow?.directUrlHint) {
+        const alreadyOpen = await this.findBestWindow({
+          urlPatterns: [entryNow.directUrlHint],
+          contentKeywords: entryNow.iconAliases.slice(0, 3),
+        });
+        if (alreadyOpen && !(await this.isPageSessionExpired(alreadyOpen))) {
+          this.systemPages.set(system, alreadyOpen);
+          this.lastActivityAt = Date.now();
+          return { ok: true, message: `已自动识别并切换到打开中的 ${entryNow.displayName} 窗口`, page: alreadyOpen };
+        }
+      }
+    }
+
     const portalRes = await this.ensurePortalLoggedIn();
     if (!portalRes.ok || !portalRes.page) {
       return portalRes;
@@ -554,7 +580,6 @@ export class SessionManager {
         targetPage = newPage;
       } else {
         await portal.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-        // 同窗口跳转时保留新页作为目标页
         targetPage = portal;
       }
     } else if (entry.directUrlHint && /^https?:\/\//i.test(entry.directUrlHint)) {
@@ -589,6 +614,191 @@ export class SessionManager {
       message: `已进入 ${entry.displayName}`,
       page: targetPage,
     };
+  }
+
+  /**
+   * 全局多窗口/弹窗智能识别与自动切换器：
+   * 扫描浏览器中全部已打开的标签页与 window.open 独立弹窗（并穿透每个窗口内的全部 iframe），
+   * 按 URL、标题、正文关键字、可编辑表单标签与按钮特征打分，自动切换到最匹配的正确窗口！
+   */
+  async findBestWindow(criteria: WindowMatchCriteria): Promise<Page | null> {
+    if (!this.context) return null;
+    const pages = this.context.pages().filter((p) => !p.isClosed());
+    if (pages.length === 0) return null;
+
+    let best: { page: Page; score: number } | null = null;
+
+    for (let idx = 0; idx < pages.length; idx++) {
+      const page = pages[idx];
+      const url = page.url() || '';
+      if (!url || url === 'about:blank') continue;
+      if (criteria.excludeUrlPatterns?.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))) {
+        continue;
+      }
+      if (await this.isPageSessionExpired(page)) continue;
+
+      let score = 0;
+      const title = await page.title().catch(() => '');
+
+      if (criteria.urlPatterns?.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))) {
+        score += 45;
+      }
+      if (criteria.titleKeywords?.some((kw) => title.includes(kw))) {
+        score += 30;
+      }
+
+      // 穿透该窗口内的主文档及全部 iframe 扫描文本、可编辑表单标签与按钮
+      let combinedText = '';
+      let matchedFieldCount = 0;
+      let matchedBtn = false;
+
+      for (const frame of page.frames().filter((f) => !f.isDetached())) {
+        const frameUrl = frame.url() || '';
+        if (criteria.urlPatterns?.some((pat) => frameUrl.toLowerCase().includes(pat.toLowerCase()))) {
+          score += 30;
+        }
+        const info = await frame
+          .evaluate(
+            ({ fieldLabels, btnWords }) => {
+              const txt = (document.body?.innerText || '').slice(0, 3500);
+              const inputs = Array.from(
+                document.querySelectorAll<HTMLElement>(
+                  'input:not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select, [contenteditable="true"]'
+                )
+              );
+              let fieldsHit = 0;
+              for (const lbl of fieldLabels) {
+                const hasLblText = txt.includes(lbl);
+                if (hasLblText && inputs.length > 0) fieldsHit++;
+              }
+              let hasBtn = false;
+              if (btnWords.length > 0) {
+                const btns = Array.from(
+                  document.querySelectorAll<HTMLElement>('button, a, input[type="button"], input[type="submit"], span')
+                );
+                hasBtn = btns.some((el) => {
+                  const t = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
+                  return btnWords.some((w) => t === w || (t.includes(w) && t.length <= 16));
+                });
+              }
+              return { txt, fieldsHit, hasBtn };
+            },
+            {
+              fieldLabels: criteria.requiredFieldLabels || [],
+              btnWords: criteria.buttonKeywords || [],
+            }
+          )
+          .catch(() => null);
+        if (!info) continue;
+        combinedText += ' ' + info.txt;
+        matchedFieldCount = Math.max(matchedFieldCount, info.fieldsHit);
+        if (info.hasBtn) matchedBtn = true;
+      }
+
+      if (criteria.contentKeywords) {
+        let kwHits = 0;
+        for (const kw of criteria.contentKeywords) {
+          if (combinedText.includes(kw)) kwHits++;
+        }
+        score += Math.min(60, kwHits * 25);
+      }
+      score += matchedFieldCount * 35;
+      if (matchedBtn) score += 20;
+
+      // 越晚弹出的窗口在同分时优先级更高
+      if (score > 0) score += idx * 2;
+
+      if (score >= 40 && (!best || score > best.score)) {
+        best = { page, score };
+      }
+    }
+
+    if (best) {
+      await best.page.bringToFront().catch(() => {});
+      return best.page;
+    }
+    return null;
+  }
+
+  /**
+   * 列出当前浏览器全部打开的窗口摘要（便于日志诊断与弹窗追踪）
+   */
+  async listOpenWindows(): Promise<{ index: number; url: string; title: string }[]> {
+    if (!this.context) return [];
+    const pages = this.context.pages().filter((p) => !p.isClosed());
+    const out: { index: number; url: string; title: string }[] = [];
+    for (let i = 0; i < pages.length; i++) {
+      out.push({
+        index: i,
+        url: pages[i].url(),
+        title: await pages[i].title().catch(() => ''),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 在源页面（含全部 iframe）点击目标入口文字（如「请示报告文件传阅单」或「打印」），
+   * 自动捕获由此弹出的新窗口/新标签页并切换过去；若在原页打开或弹窗已存在也自动识别返回。
+   */
+  async clickAndCaptureTargetWindow(
+    sourcePage: Page,
+    clickTexts: string[],
+    criteria: WindowMatchCriteria,
+    timeoutMs = 7000
+  ): Promise<Page | null> {
+    const context = sourcePage.context();
+    const popupPromise = context.waitForEvent('page', { timeout: timeoutMs }).catch(() => null);
+
+    let clicked = false;
+    for (const frame of sourcePage.frames().filter((f) => !f.isDetached())) {
+      clicked = await frame
+        .evaluate((texts: string[]) => {
+          const isVis = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          const nodes = Array.from(
+            document.querySelectorAll<HTMLElement>(
+              'a, button, span, div, li, td, [role="button"], [onclick]'
+            )
+          ).filter((el) => isVis(el));
+
+          for (const targetText of texts) {
+            const clean = targetText.replace(/\s+/g, '');
+            // 优先精确匹配最内层叶节点，避免点中大容器 div
+            const exact = nodes.filter((el) => {
+              const txt = (el.innerText || el.getAttribute('title') || '').replace(/\s+/g, '');
+              return txt === clean || (txt.includes(clean) && txt.length <= clean.length + 12);
+            });
+            // 取子元素最少（最精确）的命中节点
+            exact.sort((a, b) => a.children.length - b.children.length);
+            if (exact[0]) {
+              exact[0].scrollIntoView({ block: 'center' });
+              exact[0].click();
+              return true;
+            }
+          }
+          return false;
+        }, clickTexts)
+        .catch(() => false);
+      if (clicked) break;
+    }
+
+    if (!clicked) return null;
+
+    const newPage = await popupPromise;
+    if (newPage) {
+      await newPage.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+      await newPage.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+      await newPage.waitForTimeout(600);
+      await newPage.bringToFront().catch(() => {});
+      return newPage;
+    }
+
+    await sourcePage.waitForTimeout(800);
+    return (await this.findBestWindow(criteria)) || sourcePage;
   }
 
   /**

@@ -21,6 +21,7 @@ import {
   getEffectiveTotalAmount,
   GoodsSubType,
   ItemKind,
+  OaApprovalFlowConfig,
   RuleConfirmationInput,
   STAGE_LABELS,
   StageRunState,
@@ -36,7 +37,14 @@ interface CasesBoardPageProps {
   busy: boolean;
   onSelectCase: (caseId: string) => void;
   onDeleteCase: (caseId: string) => Promise<void>;
-  onAdvanceCase: (caseId: string, opts?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }) => Promise<void>;
+  onAdvanceCase: (
+    caseId: string,
+    opts?: {
+      forceSubmitCurrentStage?: boolean;
+      targetStage?: WorkflowStageId;
+      oaSubmitEdits?: { oaTitle?: string; oaBody?: string; oaFlow?: OaApprovalFlowConfig };
+    }
+  ) => Promise<void>;
   onPollApprovals: () => Promise<void>;
   onResolveRule: (caseId: string, conf: RuleConfirmationInput) => Promise<void>;
   onResolveFields: (caseId: string, answers: Record<string, string>) => Promise<void>;
@@ -183,8 +191,8 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     busy={busy}
                     onResolveRule={(conf) => onResolveRule(detail.caseData.id, conf)}
                     onResolveFields={(ans) => onResolveFields(detail.caseData.id, ans)}
-                    onConfirmSubmit={() =>
-                      onAdvanceCase(detail.caseData.id, { forceSubmitCurrentStage: true })
+                    onConfirmSubmit={(oaSubmitEdits) =>
+                      onAdvanceCase(detail.caseData.id, { forceSubmitCurrentStage: true, oaSubmitEdits })
                     }
                     onUploadFiles={(kind) => onUploadCaseFiles(detail.caseData.id, kind)}
                     onDropFiles={(paths, kind) => onDropCaseFiles(detail.caseData.id, paths, kind)}
@@ -223,7 +231,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     </div>
                   </div>
 
-                  {/* 五环节进度条（受阻卡片可点击直达解决方法） */}
+                  {/* 五环节进度条（受阻卡片可点击直达解决方法，等审批环节支持重新填报/重发） */}
                   <div className="pipeline">
                     {allOrderedStages.map((stageId) => {
                       const st = detail.caseData.stageStatus[stageId];
@@ -267,6 +275,29 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                             <div style={{ fontSize: 11, color: '#dc2626', marginTop: 4 }}>
                               点击查看解决方法 →
                             </div>
+                          )}
+                          {st === 'awaiting_approval' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onAdvanceCase(detail.caseData.id, { targetStage: stageId });
+                              }}
+                              style={{
+                                marginTop: 6,
+                                padding: '2px 7px',
+                                fontSize: 11,
+                                color: '#2563eb',
+                                background: '#eff6ff',
+                                border: '1px solid #bfdbfe',
+                                borderRadius: 6,
+                                cursor: busy ? 'not-allowed' : 'pointer',
+                              }}
+                              title="若系统中尚未实际发出，点此重新打开弹窗并自动填报/核对发送"
+                            >
+                              未发出？重新填报 ↻
+                            </button>
                           )}
                         </div>
                       );

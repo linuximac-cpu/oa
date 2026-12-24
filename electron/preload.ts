@@ -41,7 +41,7 @@ const oaApi = {
     ipcRenderer.invoke('case:resolve-rule', caseId, confirmation),
   resolveMissingFields: (caseId: string, answers: Record<string, string>) =>
     ipcRenderer.invoke('case:resolve-fields', caseId, answers),
-  advanceCase: (caseId: string, options?: { forceSubmitCurrentStage?: boolean; targetStage?: string }) =>
+  advanceCase: (caseId: string, options?: Record<string, unknown>) =>
     ipcRenderer.invoke('case:advance', caseId, options),
   pollApprovals: () => ipcRenderer.invoke('case:poll-approvals'),
   importCaseFiles: (caseId: string, filePaths: string[], explicitKind?: string) =>

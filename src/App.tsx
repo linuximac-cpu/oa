@@ -214,7 +214,18 @@ export default function App() {
               await refreshAll(null);
               showToast('已删除事项记录');
             }}
-            onAdvanceCase={async (id, opts?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }) => {
+            onAdvanceCase={async (
+              id,
+              opts?: {
+                forceSubmitCurrentStage?: boolean;
+                targetStage?: WorkflowStageId;
+                oaSubmitEdits?: {
+                  oaTitle?: string;
+                  oaBody?: string;
+                  oaFlow?: import('../packages/core').OaApprovalFlowConfig;
+                };
+              }
+            ) => {
               if (!window.oaApi) return;
               setBusy(true);
               try {

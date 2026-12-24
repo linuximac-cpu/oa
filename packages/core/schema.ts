@@ -227,6 +227,46 @@ export const ASSET_BUCKET_LABELS: Record<AssetBucket, string> = {
   none: '不入资产（服务类）',
 };
 
+export const SCHOOL_VICE_PRESIDENTS: readonly string[] = [
+  '张兰英',
+  '刘春兰',
+  '陈伟',
+  '饶绪黎',
+  '包良烨',
+  '纪浩鹏',
+];
+
+/**
+ * 致远 OA《校内请示报告文件传阅单》多节点审批人员配置
+ * 流程顺序：发起者 → 部门主管(副职)/空节点 → 部门主管(正职) → 发起者[选会签] → 会签岗/空节点 →
+ * 发起者[选分管校领导] → 分管校领导/空节点 → 发起者[选是否报院长] → 党委副书记、院长/空节点 →
+ * 发起者[选是否报书记] → 党委书记/空节点 → 发起者 → END
+ */
+export interface OaApprovalFlowConfig {
+  deputyLeaderName: string;
+  skipDeputyLeader: boolean;
+  deptHeadName: string;
+  countersignName: string;
+  skipCountersign: boolean;
+  vicePresidentName: string;
+  needPresidentApproval: boolean;
+  needSecretaryApproval: boolean;
+}
+
+export function createDefaultOaFlow(partial?: Partial<OaApprovalFlowConfig>): OaApprovalFlowConfig {
+  return {
+    deputyLeaderName: '',
+    skipDeputyLeader: false,
+    deptHeadName: '',
+    countersignName: '',
+    skipCountersign: false,
+    vicePresidentName: '',
+    needPresidentApproval: false,
+    needSecretaryApproval: false,
+    ...partial,
+  };
+}
+
 export interface PendingInteraction {
   id: string;
   caseId: string;
@@ -245,7 +285,11 @@ export interface PendingInteraction {
   submitSummary?: {
     stageLabel: string;
     riskLevel: AutonomyLevel;
-    keyFields: { label: string; value: string; confidence?: 'high' | 'medium' | 'low' }[];
+    keyFields: { label: string; value: string; confidence?: 'high' | 'medium' | 'low'; multiline?: boolean }[];
+    /** 致远 OA 专用：可查看全文并在线微调的标题、正文与审批人员 */
+    oaFullTitle?: string;
+    oaFullBody?: string;
+    oaFlow?: OaApprovalFlowConfig;
     attachments: string[];
     screenshotPath?: string;
     warnings?: string[];
@@ -306,6 +350,8 @@ export interface CaseData {
   oaBody: string;
   oaDate: string;
   oaTrackingId?: string;
+  /** 致远 OA 多节点审批流人员配置（部门副职/部门主管/会签/分管校领导/院长/书记） */
+  oaFlow?: OaApprovalFlowConfig;
   supplierName: string;
   supplierContact: string;
   supplierPhone: string;
@@ -366,6 +412,7 @@ export interface UserMemoryProfile {
   suppliers: SupplierPreset[];
   fundingCards: FundingCardPreset[];
   reviewers: string[];
+  defaultOaFlow?: OaApprovalFlowConfig;
   assetPrefs: AssetPrefsPreset;
   buyerNameKeyword: string;
 }
@@ -489,7 +536,7 @@ export function createDefaultSettings(archiveRootDir = ''): AppSettings {
       hasApiKey: false,
     },
     stageSubmitPolicy: {
-      oa: 'L2_conditional',
+      oa: 'L3_confirm',
       procurement: 'L2_conditional',
       asset: 'L1_silent',
       acceptance: 'L2_conditional',
@@ -533,6 +580,7 @@ export function createDefaultMemoryProfile(): UserMemoryProfile {
     suppliers: [],
     fundingCards: [],
     reviewers: [],
+    defaultOaFlow: createDefaultOaFlow(),
     assetPrefs: {
       useDept: '信息工程学院',
       eduCategoryCode: '',
@@ -572,6 +620,7 @@ export function createEmptyCase(partial?: Partial<CaseData>): CaseData {
     oaTitle: '',
     oaBody: '',
     oaDate: today,
+    oaFlow: createDefaultOaFlow(),
     supplierName: '',
     supplierContact: '',
     supplierPhone: '',

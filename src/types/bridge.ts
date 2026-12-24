@@ -89,6 +89,7 @@ export interface OaDesktopBridge {
     polishedOaTitle?: string;
     polishedOaBody?: string;
     polishedApplyReason?: string;
+    oaFlow?: import('../../packages/core').OaApprovalFlowConfig;
   }): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan; intake: { aiSummary: string; usedLlm: boolean } }>;
   getCaseDetail(caseId: string): Promise<CaseDetailResponse | null>;
   deleteCase(caseId: string): Promise<{ ok: boolean }>;
@@ -111,7 +112,15 @@ export interface OaDesktopBridge {
   resolveMissingFields(caseId: string, answers: Record<string, string>): Promise<CaseData>;
   advanceCase(
     caseId: string,
-    options?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }
+    options?: {
+      forceSubmitCurrentStage?: boolean;
+      targetStage?: WorkflowStageId;
+      oaSubmitEdits?: {
+        oaTitle?: string;
+        oaBody?: string;
+        oaFlow?: import('../../packages/core').OaApprovalFlowConfig;
+      };
+    }
   ): Promise<{ caseData: CaseData; result: { outcome: string; message: string } }>;
   pollApprovals(): Promise<{ checked: number; advanced: string[] }>;
   importCaseFiles(

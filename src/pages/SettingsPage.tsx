@@ -3,12 +3,14 @@ import { CheckCircle2, FolderOpen, KeyRound, Save, Shield, Sparkles, Wifi } from
 import {
   AppSettings,
   AutonomyLevel,
+  createDefaultOaFlow,
   LLM_PROVIDER_PRESETS,
   LlmProviderId,
   STAGE_LABELS,
   UserMemoryProfile,
   WorkflowStageId,
 } from '../../packages/core';
+import { OaFlowEditor } from '../components/OaFlowEditor';
 
 interface SettingsPageProps {
   settings: AppSettings;
@@ -355,6 +357,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 })
               }
               placeholder="例如：信息楼 305 实训室"
+            />
+          </div>
+          <div className="field full" style={{ marginTop: 6 }}>
+            <OaFlowEditor
+              value={createDefaultOaFlow(mem.defaultOaFlow)}
+              onChange={(next) => setMem({ ...mem, defaultOaFlow: next })}
+              compact
             />
           </div>
         </div>

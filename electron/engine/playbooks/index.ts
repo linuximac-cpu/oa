@@ -71,55 +71,179 @@ async function captureScreenshot(ctx: PlaybookContext, page: Page, stage: Workfl
 }
 
 /**
- * 环节一：办公协同审批（致远 OA）
+ * 环节一：办公协同审批（致远 OA《校内请示报告文件传阅单》）
+ * 1. 自动扫描全部浏览器标签/弹窗：若《请示报告文件传阅单》填报弹窗已打开（即使不在主窗口），自动识别并切换过去；
+ * 2. 若未打开，自动进入 OA 首页并在「我的模板」点击「请示报告文件传阅单」，自动捕获新弹出的填报弹窗；
+ * 3. 精准填写文件标题与正文、自动上传全部前置附件（含工作簿采购明细表、预算明细、报价单）；
+ * 4. 核对卡完整展示「正文全文」与「审批流程人员（部门副职/正职/会签/分管校领导/院长/书记）」；
+ * 5. 点击「发送」后严格处理分支/选人弹窗并校验发件结果，绝不虚报「等领导审批」。
  */
 export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false): Promise<PlaybookStageResult> {
-  const openRes = await ctx.session.openSystem('oa');
-  if (!openRes.ok || !openRes.page) {
+  const oaFormCriteria = {
+    urlPatterns: ['collaboration.do', 'newColl', 'templateNewColl'],
+    titleKeywords: ['请示报告文件传阅单', '新建协同', '校内请示报告'],
+    contentKeywords: ['校内请示报告文件传阅单', '文件标题', '拟稿人', '拟稿部门'],
+    requiredFieldLabels: ['文件标题', '正文'],
+    buttonKeywords: ['发送', '保存待发'],
+    excludeUrlPatterns: ['printForm.jsp'],
+  };
+
+  // 第 1 步：全局多窗口扫描——即使经办人已手动点开弹窗或焦点切回主窗口，也自动切到正确的填报弹窗
+  let formPage = await ctx.session.findBestWindow(oaFormCriteria);
+
+  if (!formPage) {
+    const openRes = await ctx.session.openSystem('oa');
+    if (!openRes.ok || !openRes.page) {
+      return {
+        outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error',
+        message: openRes.message,
+      };
+    }
+    const oaMainPage = openRes.page;
+
+    // 再次检查 openSystem 返回的页面本身是否就是表单页（兼容简单单页 OA）
+    const alreadyForm = await oaMainPage
+      .evaluate(() => {
+        const txt = document.body?.innerText || '';
+        const hasInputs = document.querySelectorAll('input:not([type="hidden"]), textarea').length >= 2;
+        return txt.includes('文件标题') && txt.includes('正文') && hasInputs;
+      })
+      .catch(() => false);
+
+    if (alreadyForm) {
+      formPage = oaMainPage;
+    } else {
+      ctx.log('info', 'script', '正在致远 OA「我的模板」中查找并打开《请示报告文件传阅单》弹窗...');
+      // 先尝试在「我的模板」直接点击「请示报告文件传阅单」并捕获弹出的新窗口
+      formPage = await ctx.session.clickAndCaptureTargetWindow(
+        oaMainPage,
+        ['请示报告文件传阅单', '校内请示报告文件传阅单'],
+        oaFormCriteria,
+        8000
+      );
+
+      // 若首页未展开模板，再兜底尝试点击「新建事项」
+      if (!formPage) {
+        formPage = await ctx.session.clickAndCaptureTargetWindow(
+          oaMainPage,
+          ['新建事项', '新建请示', '发起请示', '新建协同'],
+          oaFormCriteria,
+          6000
+        );
+      }
+    }
+  } else {
+    ctx.log('info', 'script', '已自动识别并切换到打开中的《请示报告文件传阅单》独立弹窗');
+  }
+
+  if (!formPage) {
     return {
-      outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error',
-      message: openRes.message,
+      outcome: 'error',
+      message:
+        '未定位到致远 OA《请示报告文件传阅单》填报弹窗（在 OA 首页「我的模板」中未自动打开成功）。请点击「打开目标系统网页」，在 OA 首页左下角「我的模板」点开「请示报告文件传阅单」弹窗后，直接回到本软件点击「已处理，重新尝试当前环节」，机器人会自动识别并切换到该弹窗填报！',
     };
   }
-  const page = openRes.page;
+
+  await formPage.bringToFront().catch(() => {});
+  await formPage.waitForTimeout(500);
+
   const fillLogs: FieldFillLog[] = [];
   const warnings: string[] = [];
 
-  // 点击新建请示/新建协同入口（若当前处于 OA 首页）
-  await ctx.agent.clickByTexts(page, ['新建事项', '新建请示', '发起请示', '新建协同']).catch(() => false);
-  await page.waitForTimeout(400);
-
-  // 反向自采集系统自动带出的拟稿人/拟稿部门/日期
-  const sysName = await ctx.agent.readByLabels(page, ['拟稿人', '发起人']);
-  const sysDept = await ctx.agent.readByLabels(page, ['拟稿部门', '发起部门']);
-  const sysDate = await ctx.agent.readByLabels(page, ['日期']);
+  // 反向自采集系统自动带出的拟稿人 / 拟稿部门 / 日期
+  const sysName = await ctx.agent.readByLabels(formPage, ['拟稿人', '发起人']);
+  const sysDept = await ctx.agent.readByLabels(formPage, ['拟稿部门', '发起部门']);
+  const sysDate = await ctx.agent.readByLabels(formPage, ['日期']);
   if (sysName || sysDept) {
     ctx.db.enrichMemoryFromCollected({ applicantName: sysName, applicantDept: sysDept });
   }
 
-  const titleVal = ctx.caseData.oaTitle || `${sysDept || ctx.memory.applicantDept || '信息工程学院'}关于${ctx.caseData.projectName}的请示报告`;
+  const titleVal =
+    ctx.caseData.oaTitle ||
+    `${sysDept || ctx.memory.applicantDept || '信息工程学院'}关于${ctx.caseData.projectName}的请示报告`;
   const bodyVal =
     ctx.caseData.oaBody ||
     `各位领导：\n因工作需要，拟开展「${ctx.caseData.projectName}」（${ctx.caseData.applyReason}）。\n本次采购预算为${getEffectiveTotalAmount(ctx.caseData).toFixed(2)}元，拟从${ctx.caseData.fundingSource || '专项经费'}中列支。\n妥否，请批示。`;
 
-  const rTitle = await ctx.agent.fillByLabels(page, ['文件标题', '标题'], titleVal);
-  fillLogs.push({ label: '文件标题', value: titleVal, status: rTitle.ok ? 'filled' : 'failed', confidence: 'high', track: 'script', reason: rTitle.reason });
+  const rTitle = await ctx.agent.fillByLabels(formPage, ['文件标题', '标题'], titleVal);
+  fillLogs.push({
+    label: '文件标题',
+    value: titleVal,
+    status: rTitle.ok ? 'filled' : 'failed',
+    confidence: 'high',
+    track: 'script',
+    reason: rTitle.reason,
+  });
 
-  const rBody = await ctx.agent.fillByLabels(page, ['正文', '内容', '请示内容'], bodyVal);
-  fillLogs.push({ label: '正文', value: bodyVal.slice(0, 50), status: rBody.ok ? 'filled' : 'failed', confidence: 'high', track: 'script', reason: rBody.reason });
+  const rBody = await ctx.agent.fillByLabels(formPage, ['正文', '请示正文', '请示内容', '内容'], bodyVal);
+  fillLogs.push({
+    label: '正文',
+    value: bodyVal,
+    status: rBody.ok ? 'filled' : 'failed',
+    confidence: 'high',
+    track: 'script',
+    reason: rBody.reason,
+  });
 
-  // 上传前置附件（如有预算明细/上级纪要）
-  const preAttachments = ctx.db
+  // 严格校验：如果文件标题和正文都未能填入，绝不能假装已填好！
+  if (!rTitle.ok && !rBody.ok) {
+    const shotErr = await captureScreenshot(ctx, formPage, 'oa', 'oa_form_not_found');
+    return {
+      outcome: 'error',
+      message:
+        '已切换到当前窗口，但未能定位到《校内请示报告文件传阅单》的「文件标题」和「正文」输入框（可能当前仍停留在 OA 首页而非模板弹窗）。请点开「我的模板 → 请示报告文件传阅单」后重试。',
+      fillLogs,
+      screenshotPath: shotErr,
+    };
+  }
+
+  // 上传全部前置佐证附件（含工作簿采购明细表、预算明细、报价单、上级纪要等；若同一弹窗已上传过则跳过防重复）
+  const oaAttachments = ctx.db
     .listAttachments(ctx.caseData.id)
-    .filter((a) => a.kind === 'budget_or_minutes' || a.kind === 'quote_file')
-    .map((a) => a.localPath);
-  if (preAttachments.length > 0) {
-    await ctx.agent.uploadFiles(page, preAttachments, '附件');
+    .filter((a) =>
+      ['procurement_excel', 'budget_or_minutes', 'quote_file', 'procurement_approval_form_pdf', 'other'].includes(
+        a.kind
+      )
+    );
+  if (oaAttachments.length > 0) {
+    let existingPageText = '';
+    for (const f of formPage.frames().filter((fr) => !fr.isDetached())) {
+      existingPageText += ' ' + (await f.evaluate(() => document.body?.innerText || '').catch(() => ''));
+    }
+    const pendingToUpload = oaAttachments.filter((a) => !existingPageText.includes(a.fileName));
+    if (pendingToUpload.length === 0) {
+      fillLogs.push({
+        label: `OA 附件上传（${oaAttachments.length}份）`,
+        value: oaAttachments.map((a) => a.fileName).join('、'),
+        status: 'filled',
+        confidence: 'high',
+        track: 'script',
+        reason: '弹窗中已检测到全部附件，跳过重复上传',
+      });
+    } else {
+      const upRes = await ctx.agent.uploadFiles(
+        formPage,
+        pendingToUpload.map((a) => a.localPath),
+        '附件',
+        ['上传附件(最大100M)', '上传附件', '添加附件']
+      );
+      fillLogs.push({
+        label: `OA 附件上传（${pendingToUpload.length}份）`,
+        value: pendingToUpload.map((a) => a.fileName).join('、'),
+        status: upRes.ok ? 'filled' : 'skipped',
+        confidence: 'high',
+        track: 'script',
+        reason: upRes.reason,
+      });
+      if (!upRes.ok) {
+        warnings.push(`自动上传 OA 附件未完成（${upRes.reason || '请于 OA 弹窗左上角点「上传附件」确认'}）`);
+      }
+    }
   }
 
   // Track 2 自感知补位
   const aiRes = await ctx.agent.fillRemainingFieldsWithAiAndExperience({
-    page,
+    page: formPage,
     system: 'oa',
     stage: 'oa',
     caseData: ctx.caseData,
@@ -128,7 +252,7 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
   });
   fillLogs.push(...aiRes.logs);
 
-  const shot = await captureScreenshot(ctx, page, 'oa', 'oa_filled');
+  const shot = await captureScreenshot(ctx, formPage, 'oa', 'oa_filled');
   if (aiRes.questionsForUser.length > 0) {
     return {
       outcome: 'needs_input',
@@ -148,14 +272,29 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
     };
   }
 
+  const oaFlow = ctx.caseData.oaFlow || ctx.memory.defaultOaFlow;
+  const flowSummary = oaFlow
+    ? [
+        oaFlow.skipDeputyLeader ? '部门副职：跳过(空节点)' : `部门副职：${oaFlow.deputyLeaderName || '系统默认/待选'}`,
+        `部门主管(正职)：${oaFlow.deptHeadName || '系统默认/待选'}`,
+        oaFlow.skipCountersign ? '会签岗：跳过(空节点)' : `会签岗：${oaFlow.countersignName || '流程回发起人时再选'}`,
+        `分管校领导：${oaFlow.vicePresidentName || '跳过(空节点)'}`,
+        oaFlow.needPresidentApproval ? '党委副书记/院长：需要' : '',
+        oaFlow.needSecretaryApproval ? '党委书记：需要' : '',
+      ]
+        .filter(Boolean)
+        .join(' → ')
+    : '使用 OA 模板默认流程';
+
   const canSilent = forceSubmitNow || shouldSilentSubmit(ctx.submitPolicy, 'oa', ctx.plan, fillLogs, warnings);
   if (!canSilent) {
     return {
       outcome: 'needs_submit_confirm',
-      message: '致远 OA 请示单已自动填好，请核对后一键提交',
+      message: '致远 OA 请示单已自动填入弹窗，请核对正文全文与审批人员后一键发送',
       updatedCase: {
         oaTitle: titleVal,
         oaBody: bodyVal,
+        oaFlow,
         applicantName: sysName || ctx.caseData.applicantName,
         applicantDept: sysDept || ctx.caseData.applicantDept,
         oaDate: sysDate || ctx.caseData.oaDate,
@@ -167,18 +306,22 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
         caseId: ctx.caseData.id,
         kind: 'submit_confirm',
         stage: 'oa',
-        title: '核对致远 OA 请示审批单',
-        description: '以下内容已自动填入致远 OA，确认无误后机器人将为您提交审批。',
+        title: '核对致远 OA 请示审批单（正文全文 & 审批人员）',
+        description: '以下标题、正文全文与附件已自动填入致远 OA 传阅单弹窗，您可在下方微调正文或预选各级审批人员后点击正式发送。',
         submitSummary: {
           stageLabel: '环节一：致远 OA 请示审批',
           riskLevel: ctx.submitPolicy,
+          oaFullTitle: titleVal,
+          oaFullBody: bodyVal,
+          oaFlow,
           keyFields: [
             { label: '文件标题', value: titleVal, confidence: 'high' },
             { label: '预算总额', value: `¥${getEffectiveTotalAmount(ctx.caseData).toFixed(2)}`, confidence: 'high' },
             { label: '经费来源', value: ctx.caseData.fundingSource || '待补充', confidence: ctx.caseData.fundingSource ? 'high' : 'medium' },
-            { label: '请示正文摘要', value: bodyVal.slice(0, 100), confidence: 'high' },
+            { label: '预设审批路线', value: flowSummary, confidence: 'high' },
+            { label: '请示正文全文', value: bodyVal, confidence: 'high', multiline: true },
           ],
-          attachments: preAttachments.map((p) => p.split(/[\\/]/).pop() || p),
+          attachments: oaAttachments.map((a) => a.fileName),
           screenshotPath: shot,
           warnings,
         },
@@ -187,17 +330,82 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
     };
   }
 
-  const submitted = await ctx.agent.clickByTexts(page, ['发送', '提交审批', '提交', '发起']);
-  await page.waitForTimeout(600);
-  const afterShot = await captureScreenshot(ctx, page, 'oa', 'oa_submitted');
-  ctx.log('success', 'script', `致远 OA 请示单已${submitted ? '静默提交' : '准备就绪'}，进入后台审批巡检`, afterShot);
+  // 点击「发送」并严格校验是否弹出分支选人窗口或真实发送成功
+  const clickedSend = await ctx.agent.clickByTexts(formPage, ['发送', '发 送', '提交审批', '提交']);
+  if (!clickedSend) {
+    const errShot = await captureScreenshot(ctx, formPage, 'oa', 'oa_send_btn_missing');
+    return {
+      outcome: 'error',
+      message: '未能点击致远 OA 弹窗左上角的「发送」按钮，请切换到浏览器窗口检查是否已打开传阅单并点击发送。',
+      fillLogs,
+      screenshotPath: errShot,
+    };
+  }
+
+  await formPage.waitForTimeout(900);
+
+  // 自动处理发送后可能弹出的「选择分支 / 部门副职 / 部门主管 / 选人弹窗」
+  if (!formPage.isClosed()) {
+    const preferredAtSend = [
+      oaFlow && !oaFlow.skipDeputyLeader ? oaFlow.deputyLeaderName : '',
+      oaFlow?.deptHeadName || '',
+    ].filter(Boolean);
+    const branchRes = await ctx.agent.handleSeeyonBranchOrPersonDialog(
+      formPage,
+      preferredAtSend,
+      Boolean(oaFlow?.skipDeputyLeader || !oaFlow?.deputyLeaderName)
+    );
+    if (branchRes.dialogFound && !branchRes.resolved) {
+      return {
+        outcome: 'needs_captcha',
+        message: `致远 OA 弹出了流程分支/选人窗口（${branchRes.dialogText?.slice(0, 80) || '请选择部门副职或审批人'}），请在弹出的浏览器窗口点选审批人并确认发送后，回到本软件继续。`,
+      };
+    }
+    await formPage.waitForTimeout(600);
+  }
+
+  // 发件结果二次校验：若弹窗仍停留在 newColl 且出现明确报错弹窗/红字，绝不虚报「等领导审批」！
+  if (!formPage.isClosed()) {
+    const errBanner = await formPage
+      .evaluate(() => {
+        const alertEl = document.querySelector<HTMLElement>(
+          '.error, .alert-danger, .msg_box_error, .el-message--error, [role="alert"], .seeyon-error, .dialog_box_error'
+        );
+        if (alertEl) {
+          const st = getComputedStyle(alertEl);
+          const rect = alertEl.getBoundingClientRect();
+          if (st.display !== 'none' && st.visibility !== 'hidden' && rect.width > 0 && alertEl.innerText.trim()) {
+            return alertEl.innerText.trim();
+          }
+        }
+        const body = document.body?.innerText || '';
+        const m = body.match(/(发送失败[^\n]{0,40}|提交失败[^\n]{0,40}|标题不能为空[^\n]{0,20}|正文不能为空[^\n]{0,20})/);
+        return m ? m[1] : '';
+      })
+      .catch(() => '');
+    if (errBanner) {
+      const errShot = await captureScreenshot(ctx, formPage, 'oa', 'oa_send_error');
+      return {
+        outcome: 'error',
+        message: `致远 OA 点击发送后页面提示未通过校验：「${errBanner}」。请点击「打开目标系统网页」处理该提示后再重试。`,
+        fillLogs,
+        screenshotPath: errShot,
+      };
+    }
+  }
+
+  const afterShot = !formPage.isClosed()
+    ? await captureScreenshot(ctx, formPage, 'oa', 'oa_submitted')
+    : undefined;
+  ctx.log('success', 'script', `致远 OA《${titleVal}》已确认发送，进入后台审批与回退选人巡检`, afterShot);
 
   return {
     outcome: 'submitted_awaiting_approval',
-    message: '致远 OA 请示审批已发起，后台将自动巡检审批进度，完结后静默导出 PDF 归档。',
+    message: '致远 OA 请示审批已真实发送！后台将自动巡检「待办工作（流程回到发起人选下环节审批人）」与「已发事项（已结束导出 PDF）」。',
     updatedCase: {
       oaTitle: titleVal,
       oaBody: bodyVal,
+      oaFlow,
       applicantName: sysName || ctx.caseData.applicantName,
       applicantDept: sysDept || ctx.caseData.applicantDept,
       oaDate: sysDate || ctx.caseData.oaDate,
@@ -208,54 +416,167 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
 }
 
 /**
- * 巡检致远 OA 审批状态并在完结后静默导出《请示审批单.pdf》
+ * 巡检致远 OA 审批状态：
+ * 1. 若流程回到了发起人自己的「待办事项」（发起者[协同] 节点），自动打开弹窗并按预设审批人（会签/分管校领导/院长/书记/空节点）选择下一环节推进；
+ * 2. 若在「已发事项」中看到该事项当前待办人为「已结束 / 已办结」，自动打开详情 → 点打印 → 捕获 printForm.jsp 弹窗 → 静默 CDP 导 PDF 归档！
  */
-export async function pollOaApprovalAndExport(ctx: PlaybookContext): Promise<{ approved: boolean; attachment?: AttachmentMeta; message: string }> {
-  const openRes = await ctx.session.openSystem('oa');
-  if (!openRes.ok || !openRes.page) {
-    return { approved: false, message: openRes.message };
+export async function pollOaApprovalAndExport(
+  ctx: PlaybookContext
+): Promise<{ approved: boolean; routedNextNode?: boolean; attachment?: AttachmentMeta; message: string }> {
+  const oaMain =
+    (await ctx.session.findBestWindow({
+      urlPatterns: ['seeyon/main.do', '/oa'],
+      contentKeywords: ['协同工作', '已发事项', '我的工作', '待办工作', '致远OA'],
+    })) || (await ctx.session.openSystem('oa')).page;
+
+  if (!oaMain) {
+    return { approved: false, message: '未能连接到致远 OA 窗口' };
   }
-  const page = openRes.page;
-  const approved = await page
-    .evaluate((titleKey: string) => {
-      const rows = Array.from(document.querySelectorAll('tr, .oa-item, .list-row'));
-      const hit = rows.find((r) => (r.textContent || '').includes(titleKey));
-      if (!hit) return /已办结|已通过|审批完结|已结束/.test(document.body?.innerText || '');
-      return /已办结|已通过|审批完结|已结束/.test(hit.textContent || '');
-    }, (ctx.caseData.oaTitle || ctx.caseData.projectName).slice(0, 10))
-    .catch(() => false);
+
+  const titleKey = (ctx.caseData.oaTitle || ctx.caseData.projectName).slice(0, 10);
+  const flow = ctx.caseData.oaFlow || ctx.memory.defaultOaFlow;
+
+  // 1. 穿透主文档与全部 iframe 检查是否回到发起人的「待办工作 / 待办事项」（即需要选择下一环节审批人）
+  let returnedToInitiator = false;
+  for (const frame of oaMain.frames().filter((f) => !f.isDetached())) {
+    const hit = await frame
+      .evaluate((key: string) => {
+        const bodyTxt = document.body?.innerText || '';
+        if (!/待办|发起者|协同/.test(bodyTxt)) return false;
+        const rows = Array.from(document.querySelectorAll('tr, .oa-item, .list-row, li'));
+        return rows.some(
+          (r) =>
+            (r.textContent || '').includes(key) &&
+            !/已结束|已办结|已通过|审批完结/.test(r.textContent || '')
+        );
+      }, titleKey)
+      .catch(() => false);
+    if (hit) {
+      returnedToInitiator = true;
+      break;
+    }
+  }
+
+  if (returnedToInitiator && flow) {
+    const todoPopup = await ctx.session.clickAndCaptureTargetWindow(
+      oaMain,
+      [titleKey],
+      { urlPatterns: ['collaboration.do'], contentKeywords: ['提交', '处理', '校内请示报告'] },
+      5000
+    );
+    if (todoPopup && todoPopup !== oaMain) {
+      await ctx.agent.clickByTexts(todoPopup, ['提交', '同意', '发送']).catch(() => false);
+      await todoPopup.waitForTimeout(700);
+      const nextPreferred = [
+        !flow.skipCountersign ? flow.countersignName : '',
+        flow.vicePresidentName || '',
+        flow.needPresidentApproval ? '党委副书记' : '',
+        flow.needSecretaryApproval ? '党委书记' : '',
+      ].filter(Boolean);
+      const branchRes = await ctx.agent.handleSeeyonBranchOrPersonDialog(
+        todoPopup,
+        nextPreferred,
+        true
+      );
+      if (branchRes.dialogFound && branchRes.resolved) {
+        return {
+          approved: false,
+          routedNextNode: true,
+          message: `流程已回到发起人待办，机器人已按预设审批路线自动选定下一环节人员并提交`,
+        };
+      }
+    }
+  }
+
+  // 2. 穿透主文档与全部 iframe 检查「已发事项」中该事项是否已结束（严格匹配同行文本中的「已结束 / 已办结 / 已通过」）
+  await ctx.agent.clickByTexts(oaMain, ['已发事项']).catch(() => false);
+  await oaMain.waitForTimeout(400);
+
+  let approved = false;
+  for (const frame of oaMain.frames().filter((f) => !f.isDetached())) {
+    const hitApproved = await frame
+      .evaluate((key: string) => {
+        const rows = Array.from(document.querySelectorAll('tr, .oa-item, .list-row'));
+        const hit = rows.find((r) => (r.textContent || '').includes(key));
+        if (hit) {
+          return /已结束|已办结|已通过|审批完结/.test(hit.textContent || '');
+        }
+        return /已办结|已通过|审批完结/.test(document.body?.innerText || '');
+      }, titleKey)
+      .catch(() => false);
+    if (hitApproved) {
+      approved = true;
+      break;
+    }
+  }
 
   if (!approved) {
-    return { approved: false, message: '致远 OA 尚在领导审批中' };
+    return { approved: false, message: '致远 OA 尚在领导审批中（待办人尚未显示「已结束」）' };
   }
 
-  // 打开打印弹窗（兼容 window.open 独立弹窗或当前页打印视图）并静默 CDP 导 PDF
-  const popupPromise = page.context().waitForEvent('page', { timeout: 3000 }).catch(() => null);
-  await ctx.agent.clickByTexts(page, ['打印', '打印表单', '查看详情']);
-  const printPage = (await popupPromise) || page;
+  // 3. 打开审批完结详情/打印弹窗（自动识别 window.open 新弹窗）并静默 CDP 导 PDF
+  let printPage =
+    (await ctx.session.findBestWindow({
+      urlPatterns: ['printForm.jsp', 'oa-print', 'print'],
+      contentKeywords: ['校内请示报告文件传阅单', '请示'],
+    })) ||
+    (await ctx.session.clickAndCaptureTargetWindow(
+      oaMain,
+      ['打印表单', '打印', '查看详情', titleKey],
+      { urlPatterns: ['printForm.jsp', 'oa-print', 'collaboration.do'], contentKeywords: ['请示'] },
+      5000
+    )) ||
+    oaMain;
+
+  // 若点进去的是详情弹窗而非打印页，再在详情弹窗里点「打印」捕获 printForm.jsp
+  if (printPage !== oaMain && !/print/i.test(printPage.url())) {
+    const innerPrint = await ctx.session.clickAndCaptureTargetWindow(
+      printPage,
+      ['打印', '打印表单'],
+      { urlPatterns: ['printForm.jsp', 'print'], contentKeywords: ['请示'] },
+      4000
+    );
+    if (innerPrint) printPage = innerPrint;
+  }
+
   await printPage.waitForLoadState('domcontentloaded').catch(() => {});
   const pdfBuf = await ctx.session.printPageToPdf(printPage);
-  if (printPage !== page) await printPage.close().catch(() => {});
+  if (printPage !== oaMain) await printPage.close().catch(() => {});
 
   const attachment = await ctx.archive.saveBufferToArchive(ctx.caseData, 'oa_approval_pdf', pdfBuf, {
     replaceExistingOfKind: true,
-    note: '致远 OA 审批完结后由机器人通过 CDP 静默导出并归档',
+    note: '致远 OA 审批已结束，由机器人自动捕获打印弹窗并通过 CDP 静默导出归档',
   });
-  return { approved: true, attachment, message: `致远 OA 已审批完结，静默导出归档：${attachment.fileName}（${attachment.pageCount}页）` };
+  return {
+    approved: true,
+    attachment,
+    message: `致远 OA 已审批完结，静默导出归档：${attachment.fileName}（${attachment.pageCount}页）`,
+  };
 }
 
 /**
  * 环节二：采购管理系统（5 步向导，支持 1 万以下直购及已沉淀的 1 万以上扩展入口）
  */
 export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNow = false): Promise<PlaybookStageResult> {
-  const openRes = await ctx.session.openSystem('procurement');
-  if (!openRes.ok || !openRes.page) {
-    return {
-      outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error',
-      message: openRes.message,
-    };
+  const procCriteria = {
+    urlPatterns: ['purchase', 'procurement', 'cg'],
+    contentKeywords: ['项目名称', '经费来源', '申购理由', '采购管理系统', '直购备案'],
+    requiredFieldLabels: ['项目名称', '经费来源'],
+    buttonKeywords: ['提交申请', '下一步', '保存'],
+  };
+  let page = await ctx.session.findBestWindow(procCriteria);
+  if (!page) {
+    const openRes = await ctx.session.openSystem('procurement');
+    if (!openRes.ok || !openRes.page) {
+      return {
+        outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error',
+        message: openRes.message,
+      };
+    }
+    page = openRes.page;
+  } else {
+    ctx.log('info', 'script', '已自动识别并切换到采购管理系统填报窗口');
   }
-  const page = openRes.page;
   const fillLogs: FieldFillLog[] = [];
   const warnings: string[] = [];
 
@@ -265,8 +586,14 @@ export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNo
     warnings.push(...excelRes.issues.filter((i) => i.severity === 'error').map((i) => i.message));
   }
 
-  // Step 1：按规划的采购入口进入（支持 1万以下直购备案 或 新规则沉淀的 1万以上入口）
-  await ctx.agent.clickByTexts(page, [ctx.plan.procurementEntryLabel, '发起采购', '新建采购', '直购备案']).catch(() => false);
+  // Step 1：按规划的采购入口进入（兼容弹出新窗口/标签页）
+  const nextPage = await ctx.session.clickAndCaptureTargetWindow(
+    page,
+    [ctx.plan.procurementEntryLabel, '发起采购', '新建采购', '直购备案'],
+    procCriteria,
+    3000
+  );
+  if (nextPage) page = nextPage;
   await page.waitForTimeout(300);
 
   // 反向采集系统自动带出的申购单位和联系人（含电话）
@@ -524,11 +851,20 @@ export async function runAssetPlaybook(ctx: PlaybookContext, forceSubmitNow = fa
     };
   }
 
-  const openRes = await ctx.session.openSystem('asset');
-  if (!openRes.ok || !openRes.page) {
-    return { outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error', message: openRes.message };
+  let page = await ctx.session.findBestWindow({
+    urlPatterns: ['asset', 'zcgl', 'pnd'],
+    contentKeywords: ['资产名称', '保修期限', '低值耐用品', '固定资产', '普诺迪'],
+    requiredFieldLabels: ['资产名称', '单价'],
+  });
+  if (!page) {
+    const openRes = await ctx.session.openSystem('asset');
+    if (!openRes.ok || !openRes.page) {
+      return { outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error', message: openRes.message };
+    }
+    page = openRes.page;
+  } else {
+    ctx.log('info', 'script', '已自动识别并切换到普诺迪资产系统登记窗口');
   }
-  const page = openRes.page;
   const fillLogs: FieldFillLog[] = [];
   const inv = ctx.caseData.invoices[0];
   const allGoods = [
@@ -691,14 +1027,29 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
   }
 
   const reportToUpload = ctx.plan.needFastAcceptanceDoc ? signedAcc : assetReceiptPdf || signedAcc;
-  const openRes = await ctx.session.openSystem('procurement');
-  if (!openRes.ok || !openRes.page) {
-    return { outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error', message: openRes.message };
+  let page = await ctx.session.findBestWindow({
+    urlPatterns: ['purchase', 'procurement', 'accept'],
+    contentKeywords: ['采购验收入库', '验收时间', '验收报告'],
+    requiredFieldLabels: ['验收时间'],
+  });
+  if (!page) {
+    const openRes = await ctx.session.openSystem('procurement');
+    if (!openRes.ok || !openRes.page) {
+      return { outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error', message: openRes.message };
+    }
+    page = openRes.page;
+  } else {
+    ctx.log('info', 'script', '已自动识别并切换到采购验收入库窗口');
   }
-  const page = openRes.page;
   const fillLogs: FieldFillLog[] = [];
 
-  await ctx.agent.clickByTexts(page, ['采购验收入库', '验收入库', '发起验收', '快速验收']).catch(() => false);
+  const accPopup = await ctx.session.clickAndCaptureTargetWindow(
+    page,
+    ['采购验收入库', '验收入库', '发起验收', '快速验收'],
+    { contentKeywords: ['验收时间', '验收报告'], requiredFieldLabels: ['验收时间'] },
+    3000
+  );
+  if (accPopup) page = accPopup;
   await page.waitForTimeout(300);
 
   const accDate = ctx.caseData.acceptanceDate || formatBeijingDate();
@@ -827,16 +1178,31 @@ export async function runFinancePlaybook(ctx: PlaybookContext, forceSubmitNow = 
     };
   }
 
-  const openRes = await ctx.session.openSystem('finance');
-  if (!openRes.ok || !openRes.page) {
-    return { outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error', message: openRes.message };
+  let page = await ctx.session.findBestWindow({
+    urlPatterns: ['finance', 'wf', 'cw', 'baoxiao'],
+    contentKeywords: ['日常报销', '资产报销', '发票号码', '委托业务费', '网上自助报账'],
+    requiredFieldLabels: ['发票号码'],
+  });
+  if (!page) {
+    const openRes = await ctx.session.openSystem('finance');
+    if (!openRes.ok || !openRes.page) {
+      return { outcome: openRes.needsCaptcha ? 'needs_captcha' : 'error', message: openRes.message };
+    }
+    page = openRes.page;
+  } else {
+    ctx.log('info', 'script', '已自动识别并切换到神州浩天网上报账窗口');
   }
-  const page = openRes.page;
   const fillLogs: FieldFillLog[] = [];
   const warnings: string[] = [];
 
-  // 自动按分支进入「资产报销」或「日常报销」
-  await ctx.agent.clickByTexts(page, [ctx.plan.financeEntry, '我要报销', '新建报销']).catch(() => false);
+  // 自动按分支进入「资产报销」或「日常报销」（兼容新弹窗）
+  const finPopup = await ctx.session.clickAndCaptureTargetWindow(
+    page,
+    [ctx.plan.financeEntry, '我要报销', '新建报销'],
+    { contentKeywords: ['发票号码', '委托业务费', ctx.plan.financeEntry], requiredFieldLabels: ['发票号码'] },
+    3000
+  );
+  if (finPopup) page = finPopup;
   await page.waitForTimeout(300);
 
   // 采集报销业务编号 YB...

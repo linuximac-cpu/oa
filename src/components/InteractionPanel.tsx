@@ -13,14 +13,26 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { PendingInteraction, RuleConfirmationInput } from '../../packages/core';
+import {
+  createDefaultOaFlow,
+  OaApprovalFlowConfig,
+  PendingInteraction,
+  RuleConfirmationInput,
+} from '../../packages/core';
+import { OaFlowEditor } from './OaFlowEditor';
+
+export interface OaSubmitEditsPayload {
+  oaTitle?: string;
+  oaBody?: string;
+  oaFlow?: OaApprovalFlowConfig;
+}
 
 interface InteractionPanelProps {
   interaction: PendingInteraction;
   busy: boolean;
   onResolveRule: (confirmation: RuleConfirmationInput) => Promise<void>;
   onResolveFields: (answers: Record<string, string>) => Promise<void>;
-  onConfirmSubmit: () => Promise<void>;
+  onConfirmSubmit: (oaSubmitEdits?: OaSubmitEditsPayload) => Promise<void>;
   onUploadFiles: (explicitKind?: string) => Promise<void>;
   onDropFiles: (filePaths: string[], explicitKind?: string) => Promise<void>;
   onOpenPath: (p: string) => Promise<void>;
@@ -63,6 +75,9 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   const [saveToRuleBook, setSaveToRuleBook] = useState(true);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [dragOver, setDragOver] = useState(false);
+  const [oaTitleEdit, setOaTitleEdit] = useState('');
+  const [oaBodyEdit, setOaBodyEdit] = useState('');
+  const [oaFlowEdit, setOaFlowEdit] = useState<OaApprovalFlowConfig>(() => createDefaultOaFlow());
 
   useEffect(() => {
     if (interaction.kind === 'rule_proposal' && interaction.ruleGap) {
@@ -81,6 +96,11 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
         init[q.fieldKey] = q.defaultValue || '';
       }
       setAnswers(init);
+    }
+    if (interaction.kind === 'submit_confirm' && interaction.submitSummary) {
+      setOaTitleEdit(interaction.submitSummary.oaFullTitle || '');
+      setOaBodyEdit(interaction.submitSummary.oaFullBody || '');
+      setOaFlowEdit(createDefaultOaFlow(interaction.submitSummary.oaFlow));
     }
   }, [interaction.id]);
 
@@ -294,9 +314,14 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   // 4. L2/L3 提交前核对闸门卡
   if (interaction.kind === 'submit_confirm' && interaction.submitSummary) {
     const sum = interaction.submitSummary;
+    const isOaConfirm = sum.oaFullBody !== undefined || interaction.stage === 'oa';
+    const summaryRows = isOaConfirm
+      ? sum.keyFields.filter((kf) => kf.label !== '文件标题' && kf.label !== '请示正文全文')
+      : sum.keyFields;
+
     return (
       <div className="interaction-banner confirm" id="interaction-anchor">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
           <ShieldCheck size={19} color="#2563eb" />
           <strong style={{ fontSize: 15, color: '#1e3a8a' }}>{interaction.title}</strong>
           <span className="badge badge-blue">{sum.stageLabel}</span>
@@ -325,10 +350,16 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
 
         <table className="kv-table" style={{ background: '#fff', borderRadius: 8, overflow: 'hidden', marginBottom: 12 }}>
           <tbody>
-            {sum.keyFields.map((kf, i) => (
+            {summaryRows.map((kf, i) => (
               <tr key={i}>
                 <th style={{ width: 170 }}>{kf.label}</th>
-                <td>{kf.value}</td>
+                <td>
+                  {kf.multiline ? (
+                    <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.65 }}>{kf.value}</div>
+                  ) : (
+                    kf.value
+                  )}
+                </td>
               </tr>
             ))}
             <tr>
@@ -337,6 +368,48 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
             </tr>
           </tbody>
         </table>
+
+        {isOaConfirm && (
+          <div
+            style={{
+              background: '#fff',
+              border: '1px solid #bfdbfe',
+              borderRadius: 10,
+              padding: 14,
+              marginBottom: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+            }}
+          >
+            <div className="field">
+              <label>致远 OA 文件标题（核对或直接修改，提交时同步覆盖填入弹窗）</label>
+              <input
+                className="input"
+                value={oaTitleEdit}
+                onChange={(e) => setOaTitleEdit(e.target.value)}
+                placeholder="请输入文件标题"
+              />
+            </div>
+
+            <div className="field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label>致远 OA 请示正文全文（完整显示 · 不截断，可直接修改）</label>
+                <span className="badge badge-blue">共 {oaBodyEdit.length} 字</span>
+              </div>
+              <textarea
+                className="textarea"
+                rows={8}
+                style={{ minHeight: 170, lineHeight: 1.65, whiteSpace: 'pre-wrap' }}
+                value={oaBodyEdit}
+                onChange={(e) => setOaBodyEdit(e.target.value)}
+                placeholder="请示正文全文"
+              />
+            </div>
+
+            <OaFlowEditor value={oaFlowEdit} onChange={setOaFlowEdit} compact />
+          </div>
+        )}
 
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -349,7 +422,21 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
               </button>
             )}
           </div>
-          <button className="btn btn-success" disabled={busy} onClick={() => void onConfirmSubmit()}>
+          <button
+            className="btn btn-success"
+            disabled={busy}
+            onClick={() =>
+              void onConfirmSubmit(
+                isOaConfirm
+                  ? {
+                      oaTitle: oaTitleEdit,
+                      oaBody: oaBodyEdit,
+                      oaFlow: oaFlowEdit,
+                    }
+                  : undefined
+              )
+            }
+          >
             <CheckCircle2 size={16} /> 核对无误，由机器人正式提交
           </button>
         </div>

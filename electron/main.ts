@@ -200,8 +200,19 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'case:advance',
-    (_e, caseId: string, options?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }) =>
-      orchestrator.advanceCase(caseId, options)
+    (
+      _e,
+      caseId: string,
+      options?: {
+        forceSubmitCurrentStage?: boolean;
+        targetStage?: WorkflowStageId;
+        oaSubmitEdits?: {
+          oaTitle?: string;
+          oaBody?: string;
+          oaFlow?: import('../packages/core').OaApprovalFlowConfig;
+        };
+      }
+    ) => orchestrator.advanceCase(caseId, options)
   );
 
   ipcMain.handle('case:poll-approvals', () => orchestrator.pollAllWaitingApprovals());

@@ -500,4 +500,252 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
       fs.rmSync(spaDir, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('真实致远 OA 多弹窗全链路：我的模板打开独立弹窗 → 上传工作簿附件 → 正文全文无截断 L3 核对微调 → 切回主窗口仍能自动识别并切回弹窗发送 → 自动选审批人分支 → 巡检已结束并捕获 printForm.jsp 导出 PDF', async () => {
+    let sentPayload: { title: string; body: string; attachments: string[]; approver: string } | null = null;
+    const seeyonServer = http.createServer((req, res) => {
+      const reqUrl = req.url || '/';
+
+      if (reqUrl === '/login') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>统一身份认证</title></head><body>
+          <form method="POST" action="/do-login">
+            <input name="username" placeholder="请输入学号/工号" />
+            <input type="password" name="password" placeholder="请输入密码" />
+            <button type="submit">登 录</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl === '/do-login') {
+        res.writeHead(302, { Location: '/portal' });
+        res.end();
+        return;
+      }
+
+      if (reqUrl === '/portal') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>信息门户</title></head><body>
+          <a href="/seeyon/main.do?method=main" target="_blank">协同办公</a>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl.startsWith('/seeyon/main.do')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>致远OA协同办公</title></head><body>
+          <nav><span>协同工作</span> <a href="#" onclick="document.getElementById('sent_iframe').src='/seeyon/sent-list'">已发事项</a> <span>待办工作</span></nav>
+          <section class="my-templates">
+            <h3>我的模板</h3>
+            <ul>
+              <li><span onclick="window.open('/seeyon/collaboration/collaboration.do?method=newColl&from=templateNewColl&templateId=-813867643720654668', '_blank')">请示报告文件传阅单</span></li>
+            </ul>
+          </section>
+          <iframe id="sent_iframe" src="/seeyon/sent-list" style="width:100%;height:260px;"></iframe>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl === '/seeyon/sent-list') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        const rowHtml = sentPayload
+          ? `<tr><td><a href="#" onclick="window.open('/seeyon/collaboration/collaboration.do?method=detail', '_blank')">${sentPayload.title}</a></td><td>已结束</td></tr>`
+          : '';
+        res.end(`<!doctype html><html><body>
+          <h4>已发事项</h4>
+          <table><thead><tr><th>标题</th><th>当前待办人</th></tr></thead><tbody>${rowHtml}</tbody></table>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl.startsWith('/seeyon/collaboration/collaboration.do?method=newColl')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>请示报告文件传阅单</title></head><body>
+          <div class="toolbar">
+            <button id="btn_send" type="button" onclick="document.getElementById('branch_dialog').style.display='block'">发送</button>
+            <button type="button">保存待发</button>
+            <button type="button" onclick="document.getElementById('hidden_att_input').click()">上传附件(最大100M)</button>
+            <input id="hidden_att_input" type="file" multiple style="display:none" onchange="
+              window._uploaded = window._uploaded || [];
+              for (const f of this.files) { window._uploaded.push(f.name); }
+              document.getElementById('att_list').innerText = window._uploaded.join('、');
+            " />
+          </div>
+          <h2>校内请示报告文件传阅单</h2>
+          <table>
+            <tr><td>拟稿人</td><td>陈老师</td><td>拟稿部门</td><td>信息工程学院</td></tr>
+            <tr><td>文件标题</td><td colspan="3"><input id="oa_title" /></td></tr>
+            <tr><td>正文</td><td colspan="3"><textarea id="oa_body"></textarea></td></tr>
+            <tr><td>附件</td><td colspan="3"><div id="att_list"></div></td></tr>
+          </table>
+          <div id="branch_dialog" role="dialog" style="display:none; border:1px solid #333; padding:12px;">
+            <h4>请选择下一环节审批人员</h4>
+            <label><input type="radio" name="approver" value="丁仁杰" /> 丁仁杰（部门主管副职）</label>
+            <label><input type="radio" name="approver" value="空节点" /> 空节点</label>
+            <button id="confirm_branch" type="button" onclick="
+              const checked = document.querySelector('input[name=approver]:checked');
+              fetch('/api/seeyon-send', {
+                method: 'POST',
+                body: JSON.stringify({
+                  title: document.getElementById('oa_title').value,
+                  body: document.getElementById('oa_body').value,
+                  attachments: window._uploaded || [],
+                  approver: checked ? checked.value : ''
+                })
+              }).then(() => {
+                document.getElementById('branch_dialog').style.display = 'none';
+                document.getElementById('send_ok').textContent = '已发送';
+              });
+            ">确定</button>
+          </div>
+          <div id="send_ok"></div>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl === '/api/seeyon-send') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          sentPayload = JSON.parse(body || '{}');
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+
+      if (reqUrl.startsWith('/seeyon/collaboration/collaboration.do?method=detail')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>事项详情</title></head><body>
+          <h2>校内请示报告文件传阅单</h2>
+          <p>${sentPayload?.title || ''}</p>
+          <button type="button" onclick="window.open('/seeyon/printForm.jsp', '_blank')">打印</button>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl === '/seeyon/printForm.jsp') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>printForm.jsp</title></head><body>
+          <h2>校内请示报告文件传阅单（已结束）</h2>
+          <p>标题：${sentPayload?.title || ''}</p>
+          <p>审批人：${sentPayload?.approver || ''} 同意</p>
+        </body></html>`);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>((resolve) => seeyonServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = seeyonServer.address();
+    const sUrl = addr && typeof addr === 'object' ? `http://127.0.0.1:${addr.port}` : '';
+
+    const sDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-seeyon-popup-'));
+    const sDb = new LocalDb(sDir, path.join(sDir, '归档'));
+    const sSecrets = new SecretStore(sDir);
+    sDb.updateSettings({
+      ssoLoginUrl: `${sUrl}/login`,
+      ssoUsername: '2026008',
+      headlessMode: true,
+    });
+    sSecrets.setSecret('ssoPassword', 'pass123');
+
+    const sArchive = new ArchiveManager(sDb, {
+      templatesDir: path.resolve('packages/core/templates'),
+      pdfJsDir: path.resolve('public/pdfjs'),
+    });
+    const sQwen = new QwenClient(() => ({ llm: sDb.getSettings().llm, apiKey: '' }));
+    const sSession = new SessionManager(sDb, sSecrets);
+    const sAgent = new PageAgent(sDb, sQwen);
+    const sOrch = new WorkflowOrchestrator(sDb, sArchive, sQwen, sSession, sAgent);
+
+    const longBody =
+      '各位领导：\n为保障信息工程学院本学期网络安全实训课程顺利开展，现拟购置实训室交换机及相关布线耗材一批。本次采购明细已随附《采购明细表》，合计预算 4400.00 元，拟从学校实验实训中心实训条件建设经费中列支。请示事项经学院讨论通过，特此呈报，妥否，请批示。';
+    expect(longBody.length).toBeGreaterThan(120);
+
+    // 生成一份真实的 CSV 采购工作簿作为前置附件导入
+    const csvPath = path.join(sDir, '工作簿.csv');
+    fs.writeFileSync(
+      csvPath,
+      '物品名称,品牌,规格型号,技术参数,单位,数量,单价\n核心交换机,华为,S5735,24口千兆,台,2,1600\n机柜布线服务,本地,标准施工,含标签整理,项,1,1200\n',
+      'utf8'
+    );
+
+    try {
+      const created = await sOrch.createCaseFromIntake({
+        userRequest: '给网络实训室买交换机并做布线服务',
+        fundingChannelText: '学校实验实训中心实训条件建设经费',
+        isOwnDeptFunding: false,
+        attachmentPaths: [csvPath],
+        polishedProjectName: '信息工程学院网络实训室设备采购',
+        polishedShortName: '网络实训室设备采购',
+        polishedOaTitle: '信息工程学院关于网络实训室设备采购的请示报告',
+        polishedOaBody: longBody,
+        oaFlow: {
+          deputyLeaderName: '丁仁杰',
+          skipDeputyLeader: false,
+          deptHeadName: '王院长',
+          countersignName: '',
+          skipCountersign: true,
+          vicePresidentName: '张兰英',
+          needPresidentApproval: false,
+          needSecretaryApproval: false,
+        },
+      });
+      const cid = created.caseData.id;
+      expect(created.caseData.oaFlow?.deputyLeaderName).toBe('丁仁杰');
+
+      // 1. 首次推进 OA：默认 L3_confirm，应自动点击「我的模板 → 请示报告文件传阅单」打开弹窗、填表、通过按钮上传附件，并停在全文核对卡！
+      const step1 = await sOrch.advanceCase(cid);
+      expect(step1.result.outcome).toBe('needs_submit_confirm');
+      expect(sentPayload).toBeNull(); // 核对前绝未发送！
+      const sum = step1.caseData.pendingInteraction?.submitSummary;
+      expect(sum?.oaFullBody).toBe(longBody); // 正文全文完整无截断！
+      expect(sum?.oaFlow?.deputyLeaderName).toBe('丁仁杰');
+      expect(sum?.attachments.some((n) => n.includes('采购明细表'))).toBe(true);
+
+      // 2. 模拟焦点切回 OA 主窗口（而非弹窗），且经办人在核对卡微调正文后正式提交
+      const mainWindow = await sSession.findBestWindow({ urlPatterns: ['seeyon/main.do'] });
+      expect(mainWindow).not.toBeNull();
+      await mainWindow!.bringToFront();
+
+      const editedBody = longBody + '\n（补充：急需下周一投入教学使用。）';
+      const step2 = await sOrch.advanceCase(cid, {
+        forceSubmitCurrentStage: true,
+        oaSubmitEdits: {
+          oaBody: editedBody,
+          oaFlow: {
+            deputyLeaderName: '丁仁杰',
+            skipDeputyLeader: false,
+            deptHeadName: '王院长',
+            countersignName: '',
+            skipCountersign: true,
+            vicePresidentName: '张兰英',
+            needPresidentApproval: false,
+            needSecretaryApproval: false,
+          },
+        },
+      });
+      expect(step2.result.outcome).toBe('submitted_awaiting_approval');
+      expect(sentPayload).not.toBeNull();
+      expect(sentPayload!.body).toBe(editedBody);
+      expect(sentPayload!.approver).toBe('丁仁杰');
+      expect(sentPayload!.attachments.length).toBe(1); // 不重复上传！
+      expect(sentPayload!.attachments[0]).toContain('采购明细表');
+
+      // 3. 巡检已发事项（iframe 中显示「已结束」）→ 捕获详情与 printForm.jsp 弹窗并导出 PDF
+      const poll = await sOrch.pollAllWaitingApprovals();
+      expect(poll.advanced).toContain(cid);
+      const oaPdf = sDb.listAttachments(cid).find((a) => a.kind === 'oa_approval_pdf');
+      expect(oaPdf).toBeDefined();
+      expect(fs.existsSync(oaPdf!.localPath)).toBe(true);
+    } finally {
+      await sSession.close();
+      await new Promise<void>((resolve) => seeyonServer.close(() => resolve()));
+      fs.rmSync(sDir, { recursive: true, force: true });
+    }
+  }, 45000);
 });

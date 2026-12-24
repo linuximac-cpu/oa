@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { FileUp, Image as ImageIcon, Sparkles, Wand2, X } from 'lucide-react';
-import { UserMemoryProfile } from '../../packages/core';
+import React, { useEffect, useState } from 'react';
+import { FileUp, Image as ImageIcon, Sparkles, Users, Wand2, X } from 'lucide-react';
+import { createDefaultOaFlow, OaApprovalFlowConfig, UserMemoryProfile } from '../../packages/core';
+import { OaFlowEditor } from '../components/OaFlowEditor';
 import { PolishDraftResponse } from '../types/bridge';
 
 interface NewCasePageProps {
@@ -28,6 +29,7 @@ interface NewCasePageProps {
     polishedOaTitle?: string;
     polishedOaBody?: string;
     polishedApplyReason?: string;
+    oaFlow?: OaApprovalFlowConfig;
   }) => Promise<void>;
 }
 
@@ -77,6 +79,19 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
   const [imagePaths, setImagePaths] = useState<string[]>([]);
   const [attachmentPaths, setAttachmentPaths] = useState<string[]>([]);
   const [dragOverBox, setDragOverBox] = useState(false);
+
+  // 致远 OA 审批流程人员预选（记住到 memoryProfile.defaultOaFlow）
+  const [oaFlow, setOaFlow] = useState<OaApprovalFlowConfig>(() =>
+    createDefaultOaFlow(memoryProfile.defaultOaFlow)
+  );
+  const [oaFlowTouched, setOaFlowTouched] = useState(false);
+  const [expandOaFlowForOwnDept, setExpandOaFlowForOwnDept] = useState(false);
+
+  useEffect(() => {
+    if (!oaFlowTouched && memoryProfile.defaultOaFlow) {
+      setOaFlow(createDefaultOaFlow(memoryProfile.defaultOaFlow));
+    }
+  }, [memoryProfile.defaultOaFlow, oaFlowTouched]);
 
   // 大模型润色结果（可编辑）
   const [polishing, setPolishing] = useState(false);
@@ -405,6 +420,61 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
         </div>
       </div>
 
+      {/* ④ 致远 OA 审批流程人员预选（非本部门经费自动展开；本部门经费如满1万可手动展开） */}
+      {!isOwnDeptFunding || expandOaFlowForOwnDept ? (
+        <div className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <div className="card-title" style={{ margin: 0 }}>
+              <Users size={17} color="#2563eb" /> ④ 致远 OA 审批流程人员预选（发起前填好，下次自动记住）
+            </div>
+            {isOwnDeptFunding && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '4px 10px', fontSize: 12 }}
+                onClick={() => setExpandOaFlowForOwnDept(false)}
+              >
+                收起
+              </button>
+            )}
+          </div>
+          <OaFlowEditor
+            value={oaFlow}
+            onChange={(next) => {
+              setOaFlow(next);
+              setOaFlowTouched(true);
+            }}
+          />
+        </div>
+      ) : (
+        <div
+          style={{
+            marginBottom: 16,
+            padding: '10px 14px',
+            borderRadius: 10,
+            background: '#f8fafc',
+            border: '1px dashed #cbd5e1',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            fontSize: 13,
+            color: '#475569',
+          }}
+        >
+          <span>当前选择了「本部门经费」（1万以下默认免 OA）。若本项目满 1 万元或需先走致远 OA，可提前预选审批人员：</span>
+          <button
+            type="button"
+            className="btn"
+            style={{ padding: '5px 12px', fontSize: 12 }}
+            onClick={() => setExpandOaFlowForOwnDept(true)}
+          >
+            <Users size={14} /> 预先配置致远 OA 审批人员
+          </button>
+        </div>
+      )}
+
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
         <button
           className="btn btn-primary btn-lg"
@@ -430,6 +500,7 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
               polishedOaTitle: showPolishedBox ? polishedOaTitle : undefined,
               polishedOaBody: showPolishedBox ? polishedOaBody : undefined,
               polishedApplyReason: showPolishedBox ? polishedApplyReason : undefined,
+              oaFlow: !isOwnDeptFunding || oaFlowTouched || expandOaFlowForOwnDept ? oaFlow : undefined,
             })
           }
         >

@@ -265,54 +265,105 @@ export class PageAgent {
   }
 
   /**
-   * 跨 Frame 原生文件上传（直接使用 Playwright setInputFiles，突破拖拽与弹窗限制）
+   * 跨 Frame 原生文件上传（兼容 3 种校内系统上传形态）：
+   * 1) 页面/iframe 中已有 `<input type="file">` 直接注入；
+   * 2) 点击触发按钮（如致远 OA「上传附件(最大100M)」）触发浏览器原生 filechooser；
+   * 3) 点击触发按钮后弹出文件上传弹窗或 iframe 对话框（如致远 OA 文件上传框），注入文件后自动点确定。
    */
   async uploadFiles(
     page: Page,
     filePaths: string[],
-    labelHint?: string
+    labelHint?: string,
+    triggerTexts?: string[]
   ): Promise<{ ok: boolean; reason?: string }> {
     if (filePaths.length === 0) return { ok: false, reason: '文件列表为空' };
-    for (const frame of this.getActiveFrames(page)) {
-      const inputs = frame.locator('input[type="file"]');
-      const count = await inputs.count().catch(() => 0);
-      if (count === 0) continue;
 
-      let chosenIdx = 0;
-      if (labelHint && count > 1) {
-        const matchedIdx = await frame
-          .evaluate((hint: string) => {
-            const list = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]'));
-            return list.findIndex((el) => {
-              const ctx = `${el.name} ${el.id} ${el.accept} ${el.closest('td,div,tr,.upload-box')?.textContent || ''}`;
-              return ctx.includes(hint);
-            });
-          }, labelHint)
-          .catch(() => -1);
-        if (matchedIdx >= 0) chosenIdx = matchedIdx;
-      }
+    const tryInjectDirect = async (targetPage: Page): Promise<boolean> => {
+      for (const frame of this.getActiveFrames(targetPage)) {
+        const inputs = frame.locator('input[type="file"]');
+        const count = await inputs.count().catch(() => 0);
+        if (count === 0) continue;
 
-      try {
-        const target = inputs.nth(chosenIdx);
-        const multiple = await target.getAttribute('multiple');
-        if (multiple !== null || filePaths.length === 1) {
-          await target.setInputFiles(filePaths);
-        } else {
-          for (const fp of filePaths) {
-            await target.setInputFiles(fp);
-            await page.waitForTimeout(250);
-          }
+        let chosenIdx = 0;
+        if (labelHint && count > 1) {
+          const matchedIdx = await frame
+            .evaluate((hint: string) => {
+              const list = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]'));
+              return list.findIndex((el) => {
+                const ctx = `${el.name} ${el.id} ${el.accept} ${el.closest('td,div,tr,.upload-box')?.textContent || ''}`;
+                return ctx.includes(hint);
+              });
+            }, labelHint)
+            .catch(() => -1);
+          if (matchedIdx >= 0) chosenIdx = matchedIdx;
         }
+
+        try {
+          const target = inputs.nth(chosenIdx);
+          const multiple = await target.getAttribute('multiple');
+          if (multiple !== null || filePaths.length === 1) {
+            await target.setInputFiles(filePaths);
+          } else {
+            for (const fp of filePaths) {
+              await target.setInputFiles(fp);
+              await targetPage.waitForTimeout(250);
+            }
+          }
+          return true;
+        } catch {
+          // continue trying other frames
+        }
+      }
+      return false;
+    };
+
+    // 路径 1：页面直接存在 <input type="file">
+    if (await tryInjectDirect(page)) {
+      return { ok: true };
+    }
+
+    // 路径 2 & 3：点击上传按钮（如致远 OA「上传附件(最大100M)」），同时监听 filechooser、新弹窗与新模态框
+    const buttonsToClick = triggerTexts && triggerTexts.length > 0
+      ? triggerTexts
+      : ['上传附件', '上传附件(最大100M)', '添加附件', '选择文件', '批量导入', '上传'];
+
+    const chooserPromise = page.waitForEvent('filechooser', { timeout: 3500 }).catch(() => null);
+    const popupPromise = page.context().waitForEvent('page', { timeout: 3500 }).catch(() => null);
+
+    const clickedTrigger = await this.clickByTexts(page, buttonsToClick);
+    if (!clickedTrigger) {
+      return { ok: false, reason: `未在页面找到文件上传控件或「${buttonsToClick[0]}」按钮` };
+    }
+
+    const chooser = await chooserPromise;
+    if (chooser) {
+      try {
+        await chooser.setFiles(chooser.isMultiple() ? filePaths : [filePaths[0]]);
+        await page.waitForTimeout(500);
         return { ok: true };
       } catch (err) {
-        return { ok: false, reason: String(err) };
+        return { ok: false, reason: `filechooser 上传失败：${String(err)}` };
       }
     }
-    return { ok: false, reason: `未在页面找到文件上传控件${labelHint ? `（${labelHint}）` : ''}` };
+
+    const uploadPopup = await popupPromise;
+    const hostPage = uploadPopup || page;
+    await hostPage.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+    await hostPage.waitForTimeout(500);
+
+    if (await tryInjectDirect(hostPage)) {
+      await hostPage.waitForTimeout(700);
+      // 若打开了模态上传框/独立弹窗，尝试点击「确定/完成/上传」确认保存
+      await this.clickByTexts(hostPage, ['确定', '确 定', '完成', '开始上传']).catch(() => false);
+      await hostPage.waitForTimeout(400);
+      return { ok: true };
+    }
+
+    return { ok: false, reason: `已点击上传按钮但未找到文件选择输入框${labelHint ? `（${labelHint}）` : ''}` };
   }
 
   /**
-   * 跨 Frame 点击文本匹配的按钮/链接
+   * 跨 Frame 点击文本匹配的按钮/链接/菜单项（兼容 span / div / li 菜单与图标按钮）
    */
   async clickByTexts(page: Page, texts: string[]): Promise<boolean> {
     for (const frame of this.getActiveFrames(page)) {
@@ -325,22 +376,27 @@ export class PageAgent {
           };
           const els = Array.from(
             document.querySelectorAll<HTMLElement>(
-              'button, input[type="button"], input[type="submit"], a, [role="button"], .el-button'
+              'button, input[type="button"], input[type="submit"], a, [role="button"], .el-button, span, li, div[onclick]'
             )
           ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
 
           for (const txt of candidates) {
             const clean = txt.replace(/\s+/g, '');
-            const hit =
-              els.find(
-                (el) =>
-                  ((el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === clean)
-              ) ||
-              els.find((el) =>
-                (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '').includes(clean)
-              );
-            if (hit) {
-              hit.click();
+            const exact = els.filter(
+              (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === clean
+            );
+            if (exact.length > 0) {
+              exact.sort((a, b) => a.children.length - b.children.length);
+              exact[0].click();
+              return true;
+            }
+            const fuzzy = els.filter((el) => {
+              const t = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
+              return t.includes(clean) && t.length <= clean.length + 14;
+            });
+            if (fuzzy.length > 0) {
+              fuzzy.sort((a, b) => a.children.length - b.children.length);
+              fuzzy[0].click();
               return true;
             }
           }
@@ -350,6 +406,115 @@ export class PageAgent {
       if (clicked) return true;
     }
     return false;
+  }
+
+  /**
+   * 致远 OA 分支/选人弹窗自动识别与点选器：
+   * 检测发送或「流程回到发起人」时弹出的分支选择/选人模态框或独立弹窗，
+   * 根据预填的「部门副职 / 部门主管 / 会签岗 / 分管校领导 / 院长 / 书记 / 空节点」自动点选并确认。
+   */
+  async handleSeeyonBranchOrPersonDialog(
+    page: Page,
+    preferredNames: string[],
+    allowEmptyNode: boolean
+  ): Promise<{ dialogFound: boolean; resolved: boolean; dialogText?: string }> {
+    const candidatePages = [
+      ...page.context().pages().filter((p) => !p.isClosed() && p !== page),
+      page,
+    ];
+
+    for (const p of candidatePages) {
+      for (const frame of this.getActiveFrames(p)) {
+        const res = await frame
+          .evaluate(
+            ({ names, allowEmpty }) => {
+              const isVis = (el: HTMLElement) => {
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+              };
+
+              // 优先锁定页面上当前可见的模态弹窗容器，避免误点背景表单工具栏上的「发送」按钮
+              const modalSelectors =
+                '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog';
+              const visibleModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
+              const modalPattern =
+                /选择分支|分支选择|选择人员|审批人员|选择节点|空节点|下一节点|部门主管|会签岗|流程分支/;
+
+              const matchedModal = visibleModals.find((m) => modalPattern.test(m.innerText || ''));
+              const scopeRoot: HTMLElement | Document = matchedModal || document;
+              const scopeTxt = (
+                matchedModal ? matchedModal.innerText : document.body?.innerText || ''
+              ).slice(0, 2000);
+
+              // 若没有显式模态框，仅在独立弹窗/iframe 自身文本明显属于分支选人页时触发
+              const looksLikeWorkflowModal = Boolean(matchedModal) || modalPattern.test(scopeTxt);
+              if (!looksLikeWorkflowModal) return { dialogFound: false, resolved: false };
+
+              const targets = [...names.filter(Boolean), ...(allowEmpty ? ['空节点'] : [])];
+              let picked = false;
+
+              // 1. 尝试勾选单选/复选分支或节点名称（优先最内层精确节点）
+              const labels = Array.from(scopeRoot.querySelectorAll<HTMLElement>('label, li, tr, div, span')).filter(isVis);
+              for (const target of targets) {
+                const hits = labels.filter((el) => {
+                  const t = (el.innerText || '').replace(/\s+/g, '');
+                  return t.includes(target) && t.length <= 45;
+                });
+                hits.sort((a, b) => a.children.length - b.children.length);
+                const hit = hits[0];
+                if (hit) {
+                  const input =
+                    hit.querySelector<HTMLInputElement>('input[type="radio"], input[type="checkbox"]') ||
+                    hit.closest('label,tr,li,div')?.querySelector<HTMLInputElement>('input[type="radio"], input[type="checkbox"]');
+                  if (input) input.click();
+                  else hit.click();
+                  picked = true;
+                  break;
+                }
+              }
+
+              // 2. 若有选人搜索框，填入目标人名
+              if (!picked && names[0]) {
+                const searchInput = Array.from(scopeRoot.querySelectorAll<HTMLInputElement>('input[type="text"]')).find(
+                  (el) => isVis(el) && /搜索|姓名|人员|查找/.test(`${el.placeholder} ${el.name} ${el.id}`)
+                );
+                if (searchInput) {
+                  searchInput.value = names[0];
+                  searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+                  picked = true;
+                }
+              }
+
+              if (picked) {
+                // 严格按优先级点击弹窗确认按钮：确定 > 确认 > 提交 > 发送，杜绝误点背景栏「发送」
+                const btnPool = Array.from(
+                  scopeRoot.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a')
+                ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
+                const priorityLabels = ['确定', '确认', '提交', '发送'];
+                let confirmBtn: HTMLElement | undefined;
+                for (const lbl of priorityLabels) {
+                  confirmBtn = btnPool.find(
+                    (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === lbl
+                  );
+                  if (confirmBtn) break;
+                }
+                if (confirmBtn) confirmBtn.click();
+              }
+
+              return { dialogFound: true, resolved: picked, dialogText: scopeTxt.slice(0, 300) };
+            },
+            { names: preferredNames, allowEmpty: allowEmptyNode }
+          )
+          .catch(() => ({ dialogFound: false, resolved: false }));
+
+        if (res.dialogFound) {
+          await p.bringToFront().catch(() => {});
+          return res;
+        }
+      }
+    }
+    return { dialogFound: false, resolved: false };
   }
 
   /**

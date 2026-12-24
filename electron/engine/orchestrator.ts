@@ -211,6 +211,7 @@ export class WorkflowOrchestrator {
       polishedOaTitle?: string;
       polishedOaBody?: string;
       polishedApplyReason?: string;
+      oaFlow?: import('../../packages/core').OaApprovalFlowConfig;
     }
   ): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan; intake: IntakeParseResult }> {
     const memory = this.db.getMemoryProfile();
@@ -236,6 +237,24 @@ export class WorkflowOrchestrator {
     const oaTitle = input.polishedOaTitle?.trim() || intake.oaTitle;
     const oaBody = input.polishedOaBody?.trim() || intake.oaBody;
     const applyReason = input.polishedApplyReason?.trim() || intake.applyReason;
+    const mergedOaFlow = {
+      ...(memory.defaultOaFlow || {
+        deputyLeaderName: '',
+        skipDeputyLeader: false,
+        deptHeadName: '',
+        countersignName: '',
+        skipCountersign: false,
+        vicePresidentName: '',
+        needPresidentApproval: false,
+        needSecretaryApproval: false,
+      }),
+      ...(input.oaFlow || {}),
+    };
+
+    // 将用户填写的部门副职、部门主管、分管校领导沉淀为默认记忆，下次不用重复填
+    if (mergedOaFlow.deputyLeaderName || mergedOaFlow.deptHeadName || mergedOaFlow.vicePresidentName) {
+      this.db.updateMemoryProfile({ defaultOaFlow: mergedOaFlow });
+    }
 
     const total = intake.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
     const created = createEmptyCase({
@@ -252,10 +271,11 @@ export class WorkflowOrchestrator {
       applicantDept: memory.applicantDept,
       oaTitle,
       oaBody,
+      oaFlow: mergedOaFlow,
       supplierName: intake.supplierName,
       supplierContact: intake.supplierContact,
       supplierPhone: intake.supplierPhone,
-      reviewerName: memory.reviewers[0] || '',
+      reviewerName: mergedOaFlow.deputyLeaderName || memory.reviewers[0] || '',
       items: intake.items,
       budgetTier: inferBudgetTier(total),
     });
@@ -490,7 +510,15 @@ export class WorkflowOrchestrator {
 
   async advanceCase(
     caseId: string,
-    options?: { forceSubmitCurrentStage?: boolean; targetStage?: WorkflowStageId }
+    options?: {
+      forceSubmitCurrentStage?: boolean;
+      targetStage?: WorkflowStageId;
+      oaSubmitEdits?: {
+        oaTitle?: string;
+        oaBody?: string;
+        oaFlow?: import('../../packages/core').OaApprovalFlowConfig;
+      };
+    }
   ): Promise<{
     caseData: CaseData;
     result: PlaybookStageResult;
@@ -500,6 +528,17 @@ export class WorkflowOrchestrator {
     }
     const current = this.db.getCase(caseId);
     if (!current) throw new Error(`未找到事项：${caseId}`);
+
+    // 若用户在 OA 核对卡上微调了标题、正文全文或各级审批人员，先落盘再执行填报与发送
+    if (options?.oaSubmitEdits) {
+      if (options.oaSubmitEdits.oaTitle !== undefined) current.oaTitle = options.oaSubmitEdits.oaTitle;
+      if (options.oaSubmitEdits.oaBody !== undefined) current.oaBody = options.oaSubmitEdits.oaBody;
+      if (options.oaSubmitEdits.oaFlow) {
+        current.oaFlow = options.oaSubmitEdits.oaFlow;
+        this.db.updateMemoryProfile({ defaultOaFlow: options.oaSubmitEdits.oaFlow });
+      }
+      this.db.upsertCase(current);
+    }
 
     const plan = this.getCasePlan(current);
     this.syncStageSkeleton(current, plan);
@@ -655,7 +694,11 @@ export class WorkflowOrchestrator {
 
       if (waitingStage === 'oa') {
         const res = await pollOaApprovalAndExport(ctx);
-        if (res.approved) {
+        if (res.routedNextNode) {
+          this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'info', track: 'script', message: res.message });
+          this.emit({ type: 'notification', caseId: c.id, message: res.message });
+          this.emit({ type: 'case_updated', caseId: c.id });
+        } else if (res.approved) {
           c.stageStatus.oa = 'done';
           this.db.upsertCase(c);
           this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
