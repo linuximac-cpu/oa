@@ -52,7 +52,12 @@ function buildStageErrorInteraction(
   stage: WorkflowStageId,
   message: string,
   ssoLoginUrl: string,
-  screenshotPath?: string
+  screenshotPath?: string,
+  teachContext?: {
+    system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+    intentKey: string;
+    intentLabel: string;
+  }
 ): PendingInteraction {
   const stageLabel = STAGE_LABELS[stage];
   const isLoginIssue = /登录|认证|密码|工号|账号|校验码|门户|图标|WebVPN/i.test(message);
@@ -86,7 +91,8 @@ function buildStageErrorInteraction(
     recommendedAction = 'open_browser';
     solutions = [
       '点击下方「打开浏览器现场」查看目标校内系统当前停留在哪一步、是否有表单校验提示或弹窗',
-      '如需人工微调，可直接在浏览器页面补填或点选后，回到本软件点击「重新尝试当前环节」继续推进',
+      '也可点击「我来示范点一次（教会机器人）」，在网页亲手点一下正确按钮并沉淀进站点经验库，以后同场景自动照办',
+      '处理完成后点击「重新尝试当前环节」即可继续推进',
     ];
   }
 
@@ -104,6 +110,15 @@ function buildStageErrorInteraction(
       recommendedAction,
       targetUrl: isLoginIssue ? ssoLoginUrl : undefined,
       screenshotPath,
+      teachContext:
+        teachContext ||
+        (!isLoginIssue && !isLlmIssue && !isBrowserMissing
+          ? {
+              system: stage,
+              intentKey: `${stage}.manual_rescue`,
+              intentLabel: `${stageLabel} 受阻步骤示范`,
+            }
+          : undefined),
     },
     createdAt: new Date().toISOString(),
   };
@@ -914,7 +929,8 @@ export class WorkflowOrchestrator {
           nextStage,
           res.message,
           settings.ssoLoginUrl,
-          res.screenshotPath
+          res.screenshotPath,
+          res.teachContext
         );
         this.db.appendLog({
           caseId,
@@ -1046,5 +1062,52 @@ export class WorkflowOrchestrator {
     } finally {
       this.isPolling = false;
     }
+  }
+
+  /**
+   * 人工示范一次（Teach-by-Demo）：聚焦当前目标系统浏览器窗口，录制用户点击的正确控件并沉淀进「站点交互经验库」
+   */
+  async teachUiAction(params: {
+    caseId?: string;
+    system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+    intentKey: string;
+    intentLabel: string;
+  }): Promise<{ ok: boolean; message: string }> {
+    if (!this.session.getSessionSummary().browserOpen) {
+      return { ok: false, message: '自动化浏览器尚未打开，请先打开目标系统网页后再点击「我来示范点一次」' };
+    }
+    const browserCtx = await this.session.ensureBrowser();
+    const pages = browserCtx.pages().filter((p) => !p.isClosed() && !/\/(login|sso\/login)/i.test(p.url()));
+    if (pages.length === 0) {
+      return { ok: false, message: '未找到可用的校内业务网页窗口，请先打开对应页面后再示范' };
+    }
+    const hintMap: Record<typeof params.system, string> = {
+      oa: 'seeyon',
+      procurement: 'purchase',
+      acceptance: 'purchase',
+      asset: 'asset',
+      finance: 'finance',
+    };
+    const hint = hintMap[params.system];
+    const targetPage =
+      [...pages].reverse().find((p) => p.url().toLowerCase().includes(hint)) || pages[pages.length - 1];
+
+    const res = await this.agent.visualRescue.recordUserDemonstration({
+      page: targetPage,
+      system: params.system,
+      intentKey: params.intentKey,
+      intentLabel: params.intentLabel,
+    });
+    if (res.ok && params.caseId) {
+      this.db.appendLog({
+        caseId: params.caseId,
+        stage: params.system,
+        level: 'success',
+        track: 'user',
+        message: `🎯 ${res.message}`,
+      });
+      this.emit({ type: 'case_updated', caseId: params.caseId });
+    }
+    return { ok: res.ok, message: res.message };
   }
 }

@@ -9,6 +9,7 @@ import {
   ItemKind,
   LearnedBusinessRule,
   LearnedFieldMapping,
+  LearnedUiAction,
   OaApprovalFlowConfig,
   RuleConfirmationInput,
   UserMemoryProfile,
@@ -34,6 +35,7 @@ export default function App() {
   const [selectedDetail, setSelectedDetail] = useState<CaseDetailResponse | null>(null);
   const [learnedRules, setLearnedRules] = useState<LearnedBusinessRule[]>([]);
   const [learnedMappings, setLearnedMappings] = useState<LearnedFieldMapping[]>([]);
+  const [learnedUiActions, setLearnedUiActions] = useState<LearnedUiAction[]>([]);
   const [portalOnline, setPortalOnline] = useState(false);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
@@ -81,6 +83,7 @@ export default function App() {
       setCases(boot.cases);
       setLearnedRules(boot.learnedRules);
       setLearnedMappings(boot.learnedMappings);
+      setLearnedUiActions(boot.learnedUiActions || []);
       setPortalOnline(boot.sessionSummary.portalOnline);
 
       const candidateId =
@@ -453,6 +456,18 @@ export default function App() {
               if (res?.message) showToast(res.message);
             }}
             onGoToSettings={() => navigateTo('settings')}
+            onTeachUiAction={async (caseId, teachCtx) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              showToast('已切到浏览器，请在 30 秒内亲手点击正确按钮完成一次示范...');
+              try {
+                const res = await window.oaApi.teachUiAction({ caseId, ...teachCtx });
+                await refreshAll(caseId);
+                showToast(res.message);
+              } finally {
+                setBusy(false);
+              }
+            }}
           />
         )}
 
@@ -460,6 +475,7 @@ export default function App() {
           <RuleBookPage
             learnedRules={learnedRules}
             learnedMappings={learnedMappings}
+            learnedUiActions={learnedUiActions}
             busy={busy}
             canGoBack={canGoBack}
             onGoBack={goBack}
@@ -483,6 +499,20 @@ export default function App() {
               await refreshAll();
               showToast('已删除规则');
             }}
+            onToggleUiAction={async (id, enabled) => {
+              await window.oaApi?.toggleUiAction(id, enabled);
+              await refreshAll();
+            }}
+            onDeleteUiAction={async (id) => {
+              await window.oaApi?.deleteUiAction(id);
+              await refreshAll();
+              showToast('已删除该条站点交互经验');
+            }}
+            onDeleteMapping={async (id) => {
+              await window.oaApi?.deleteMapping(id);
+              await refreshAll();
+              showToast('已删除该条字段经验');
+            }}
             onExportRuleBook={async () => {
               const res = await window.oaApi?.exportRuleBook();
               if (res && !res.canceled) showToast(`规则包已导出：${res.filePath}`);
@@ -491,7 +521,9 @@ export default function App() {
               const res = await window.oaApi?.importRuleBook();
               if (res && !res.canceled) {
                 await refreshAll();
-                showToast(`已导入 ${res.addedRules || 0} 条业务规则与 ${res.addedMappings || 0} 条页面经验`);
+                showToast(
+                  `已导入 ${res.addedRules || 0} 条业务规则、${res.addedMappings || 0} 条字段经验与 ${res.addedUiActions || 0} 条视觉交互经验`
+                );
               }
             }}
           />

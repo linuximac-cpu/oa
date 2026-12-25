@@ -56,11 +56,21 @@ const oaApi = {
     ipcRenderer.invoke('case:import-files', caseId, filePaths, explicitKind),
   generateFastAcceptance: (caseId: string) => ipcRenderer.invoke('case:gen-fast-acceptance', caseId),
 
-  // 动态自学习业务规则库
+  // 动态自学习业务规则库 & 站点交互经验库
   listRules: () => ipcRenderer.invoke('rules:list'),
   addNaturalRule: (naturalText: string) => ipcRenderer.invoke('rules:add-natural', naturalText),
   toggleRule: (ruleId: string, enabled: boolean) => ipcRenderer.invoke('rules:toggle', ruleId, enabled),
   deleteRule: (ruleId: string) => ipcRenderer.invoke('rules:delete', ruleId),
+  toggleUiAction: (actionId: string, enabled: boolean) =>
+    ipcRenderer.invoke('ui-actions:toggle', actionId, enabled),
+  deleteUiAction: (actionId: string) => ipcRenderer.invoke('ui-actions:delete', actionId),
+  deleteMapping: (mappingId: string) => ipcRenderer.invoke('mappings:delete', mappingId),
+  teachUiAction: (payload: {
+    caseId?: string;
+    system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+    intentKey: string;
+    intentLabel: string;
+  }) => ipcRenderer.invoke('ui-actions:teach', payload),
   exportRuleBook: () => ipcRenderer.invoke('rules:export'),
   importRuleBook: () => ipcRenderer.invoke('rules:import'),
 

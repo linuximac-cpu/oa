@@ -47,6 +47,11 @@ interface InteractionPanelProps {
   onMarkAwaitingApproval?: (stage: 'oa' | 'procurement') => Promise<void>;
   onEditCase?: () => void;
   onRemoveHistoryItem?: (bucket: HistoryRemoveBucket, value: string) => Promise<void>;
+  onTeachUiAction?: (ctx: {
+    system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+    intentKey: string;
+    intentLabel: string;
+  }) => Promise<void>;
 }
 
 function extractDroppedPaths(files: FileList): string[] {
@@ -76,6 +81,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   onMarkAwaitingApproval,
   onEditCase,
   onRemoveHistoryItem,
+  onTeachUiAction,
 }) => {
   const [ruleName, setRuleName] = useState('');
   const [requireOa, setRequireOa] = useState<'yes' | 'default'>('default');
@@ -159,6 +165,16 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
           >
             <ExternalLink size={15} /> 打开目标系统网页 / 查看浏览器现场
           </button>
+          {err.teachContext && onTeachUiAction && (
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => void onTeachUiAction(err.teachContext!)}
+              title="点击后切到浏览器亲手点一次正确按钮，机器人会自动记住并沉淀进站点经验库"
+            >
+              <Sparkles size={15} /> 我来示范点一次（教会机器人）
+            </button>
+          )}
           {err.screenshotPath && (
             <button className="btn" onClick={() => void onOpenPath(err.screenshotPath!)}>
               <FileText size={15} /> 查看受阻截图
@@ -658,6 +674,22 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
           {onEditCase && (
             <button className="btn" onClick={onEditCase}>
               返回修改预填审批人名单
+            </button>
+          )}
+          {onTeachUiAction && (
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() =>
+                void onTeachUiAction({
+                  system: 'oa',
+                  intentKey: 'oa.branch_and_person_select',
+                  intentLabel: '致远 OA 选择节点执行人并确认推送',
+                })
+              }
+              title="点击后切到 OA 弹窗亲手点一下正确按钮，机器人会自动记住并沉淀进站点经验库"
+            >
+              <Sparkles size={15} /> 我来示范点一次（教会机器人）
             </button>
           )}
           <button className="btn" disabled={busy} onClick={() => void onRetryStage()}>

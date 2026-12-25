@@ -73,6 +73,14 @@ interface CasesBoardPageProps {
   onFocusBrowser: () => Promise<void>;
   onOpenSystemUrl: (url?: string) => Promise<void>;
   onGoToSettings: () => void;
+  onTeachUiAction?: (
+    caseId: string,
+    ctx: {
+      system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+      intentKey: string;
+      intentLabel: string;
+    }
+  ) => Promise<void>;
 }
 
 const STATE_LABEL: Record<StageRunState, { text: string; cls: string }> = {
@@ -125,6 +133,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   onFocusBrowser,
   onOpenSystemUrl,
   onGoToSettings,
+  onTeachUiAction,
 }) => {
   const [attDragOver, setAttDragOver] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -328,6 +337,11 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     onMarkAwaitingApproval={(st) => onMarkAwaitingApproval(detail.caseData.id, st)}
                     onEditCase={() => onEditCase(detail.caseData.id)}
                     onRemoveHistoryItem={onRemoveHistoryItem}
+                    onTeachUiAction={
+                      onTeachUiAction
+                        ? (teachCtx) => onTeachUiAction(detail.caseData.id, teachCtx)
+                        : undefined
+                    }
                   />
                 )}
 

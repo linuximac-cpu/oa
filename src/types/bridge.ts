@@ -9,6 +9,7 @@ import {
   ItemKind,
   LearnedBusinessRule,
   LearnedFieldMapping,
+  LearnedUiAction,
   RuleConfirmationInput,
   UserMemoryProfile,
   WorkflowStageId,
@@ -33,6 +34,7 @@ export interface BootstrapResponse {
   cases: CaseListSummary[];
   learnedRules: LearnedBusinessRule[];
   learnedMappings: LearnedFieldMapping[];
+  learnedUiActions: LearnedUiAction[];
   sessionSummary: {
     browserOpen: boolean;
     portalOnline: boolean;
@@ -164,12 +166,30 @@ export interface OaDesktopBridge {
   ): Promise<{ attachment: AttachmentMeta; detectedCategoryLabel: string; warnings: string[] }[]>;
   generateFastAcceptance(caseId: string): Promise<AttachmentMeta>;
 
-  listRules(): Promise<{ learnedRules: LearnedBusinessRule[]; learnedMappings: LearnedFieldMapping[] }>;
+  listRules(): Promise<{
+    learnedRules: LearnedBusinessRule[];
+    learnedMappings: LearnedFieldMapping[];
+    learnedUiActions: LearnedUiAction[];
+  }>;
   addNaturalRule(naturalText: string): Promise<LearnedBusinessRule>;
   toggleRule(ruleId: string, enabled: boolean): Promise<LearnedBusinessRule | null>;
   deleteRule(ruleId: string): Promise<{ ok: boolean }>;
+  toggleUiAction(actionId: string, enabled: boolean): Promise<{ ok: boolean }>;
+  deleteUiAction(actionId: string): Promise<{ ok: boolean }>;
+  deleteMapping(mappingId: string): Promise<{ ok: boolean }>;
+  teachUiAction(payload: {
+    caseId?: string;
+    system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+    intentKey: string;
+    intentLabel: string;
+  }): Promise<{ ok: boolean; message: string }>;
   exportRuleBook(): Promise<{ canceled: boolean; filePath?: string }>;
-  importRuleBook(): Promise<{ canceled: boolean; addedRules?: number; addedMappings?: number }>;
+  importRuleBook(): Promise<{
+    canceled: boolean;
+    addedRules?: number;
+    addedMappings?: number;
+    addedUiActions?: number;
+  }>;
 
   savePastedImage(base64Data: string, ext?: string): Promise<string>;
   pickFiles(options?: {

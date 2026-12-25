@@ -17,6 +17,7 @@ import {
 } from '../../packages/core';
 import { PageFormSnapshot, QwenClient, ScrapedFormField } from '../llm/qwenClient';
 import { LocalDb } from '../store/localDb';
+import { VisualRescueAgent, VisualRescueRequest, VisualRescueResult } from './visualRescueAgent';
 
 export interface FieldFillLog {
   label: string;
@@ -36,13 +37,24 @@ export interface FindFieldOptions {
  * 双轨页面执行器（PageAgent）：
  * - 全 Frame 穿透（主文档 + 嵌套 iframe + 弹窗内表单）；
  * - Track 1：高精度确定性标签定位、自动补全下拉、动态等待（如数电票 *价税合计）、原生文件注入；
- * - Track 2：页面结构自采集 + 站点经验库命中 + 通义千问决策补位，并将高置信度映射沉淀到本地经验库。
+ * - Track 2：页面结构自采集 + 站点经验库（字段经验 + 视觉交互动作经验）+ 通义千问视觉读屏自愈与纠偏沉淀。
  */
 export class PageAgent {
+  public readonly visualRescue: VisualRescueAgent;
+
   constructor(
     private readonly db: LocalDb,
     private readonly qwen: QwenClient
-  ) {}
+  ) {
+    this.visualRescue = new VisualRescueAgent(db, qwen);
+  }
+
+  /**
+   * 当确定性交互脚本受阻时，统一调度「站点交互经验 0 Token 回放 → 通义千问 qwen-vl-max 标号读屏自愈 → 覆写沉淀经验库」
+   */
+  async rescueOrReplayUi(req: VisualRescueRequest): Promise<VisualRescueResult> {
+    return this.visualRescue.rescueOrReplay(req);
+  }
 
   private getActiveFrames(page: Page): Frame[] {
     return page.frames().filter((f) => !f.isDetached());
@@ -2554,9 +2566,14 @@ export class PageAgent {
       return { logs, questionsForUser: [] };
     }
 
-    // 2. 唤醒通义千问页面自感知决策
+    // 2. 唤醒通义千问页面自感知决策（已配置 API Key 且开启视觉自愈时，默认附带整页截图走 qwen-vl-max 看图补位！）
     let screenshotBase64: string | undefined;
-    if (params.includeScreenshot) {
+    const shouldCaptureVisual =
+      params.includeScreenshot ??
+      (this.qwen.isConfigured() &&
+        this.db.getSettings().visualRescueEnabled !== false &&
+        !/\/(login|cas\/login|sso\/login)/i.test(params.page.url()));
+    if (shouldCaptureVisual && !params.page.isClosed()) {
       const buf = await params.page.screenshot({ type: 'png' }).catch(() => null);
       if (buf) screenshotBase64 = buf.toString('base64');
     }

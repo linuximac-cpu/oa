@@ -11,6 +11,7 @@ import {
   ExecutionLogEntry,
   LearnedBusinessRule,
   LearnedFieldMapping,
+  LearnedUiAction,
   normalizeOaFlow,
   OaApprovalFlowConfig,
   OaPersonHistory,
@@ -27,6 +28,7 @@ export interface DatabaseSnapshot {
   attachments: AttachmentMeta[];
   learnedRules: LearnedBusinessRule[];
   learnedMappings: LearnedFieldMapping[];
+  learnedUiActions: LearnedUiAction[];
   logs: ExecutionLogEntry[];
 }
 
@@ -36,6 +38,7 @@ export interface RuleBookExportBundle {
   source: 'fvti-oa-agent';
   learnedRules: LearnedBusinessRule[];
   learnedMappings: LearnedFieldMapping[];
+  learnedUiActions?: LearnedUiAction[];
 }
 
 /**
@@ -72,6 +75,7 @@ export class LocalDb {
       attachments: [],
       learnedRules: [],
       learnedMappings: [],
+      learnedUiActions: [],
       logs: [],
     };
   }
@@ -148,6 +152,7 @@ export class LocalDb {
             ...(parsed.settings || {}),
             pollApprovalMinutes: pollMins,
             autoPollEnabled: autoPoll,
+            visualRescueEnabled: parsed.settings?.visualRescueEnabled !== false,
             llm: { ...defaults.llm, ...(parsed.settings?.llm || {}) },
             stageSubmitPolicy: mergedPolicy,
             portalSystems:
@@ -171,6 +176,7 @@ export class LocalDb {
           attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
           learnedRules: Array.isArray(parsed.learnedRules) ? parsed.learnedRules : [],
           learnedMappings: Array.isArray(parsed.learnedMappings) ? parsed.learnedMappings : [],
+          learnedUiActions: Array.isArray(parsed.learnedUiActions) ? parsed.learnedUiActions : [],
           logs: Array.isArray(parsed.logs) ? parsed.logs : [],
         };
         if (needPersistMigration) {
@@ -503,6 +509,95 @@ export class LocalDb {
     return structuredClone(created);
   }
 
+  deleteLearnedMapping(mappingId: string): void {
+    this.state.learnedMappings = this.state.learnedMappings.filter((m) => m.id !== mappingId);
+    this.persist();
+  }
+
+  // ---- Learned UI Interaction Actions (Visual Self-Healing & Teach-by-Demo Experience) ----
+  listLearnedUiActions(system?: LearnedUiAction['system'], intentKey?: string): LearnedUiAction[] {
+    let all = this.state.learnedUiActions;
+    if (system) all = all.filter((a) => a.system === system);
+    if (intentKey) all = all.filter((a) => a.intentKey === intentKey);
+    return structuredClone(all).sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  }
+
+  /**
+   * 沉淀或覆写一条「站点交互动作经验」：
+   * 若同 (system, intentKey, pageSignature) 已存在旧经验（含已失效的错误预判），
+   * 直接以本次验证通过的新动作序列覆写修正，清零 failCount 并重新启用！
+   */
+  recordLearnedUiAction(
+    input: Omit<LearnedUiAction, 'id' | 'hitCount' | 'failCount' | 'enabled' | 'updatedAt'>
+  ): LearnedUiAction {
+    const now = new Date().toISOString();
+    const existing = this.state.learnedUiActions.find(
+      (a) =>
+        a.system === input.system &&
+        a.intentKey === input.intentKey &&
+        a.pageSignature === input.pageSignature
+    );
+    if (existing) {
+      existing.intentLabel = input.intentLabel || existing.intentLabel;
+      existing.steps = structuredClone(input.steps);
+      existing.verifyHint = input.verifyHint ? structuredClone(input.verifyHint) : existing.verifyHint;
+      existing.source = input.source;
+      existing.lastCorrectionNote = input.lastCorrectionNote || existing.lastCorrectionNote;
+      existing.hitCount += 1;
+      existing.failCount = 0;
+      existing.enabled = true;
+      existing.updatedAt = now;
+      this.persist();
+      return structuredClone(existing);
+    }
+    const created: LearnedUiAction = {
+      ...structuredClone(input),
+      id: `uiact_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      hitCount: 1,
+      failCount: 0,
+      enabled: true,
+      updatedAt: now,
+    };
+    this.state.learnedUiActions.push(created);
+    this.persist();
+    return structuredClone(created);
+  }
+
+  /**
+   * 记录一次经验回放的成败：成功则累计命中并清零失败；连续失败 ≥2 次自动降级停用，
+   * 下次直接跳过旧经验唤醒通义千问视觉自愈重新修正！
+   */
+  markUiActionOutcome(actionId: string, success: boolean): void {
+    const item = this.state.learnedUiActions.find((a) => a.id === actionId);
+    if (!item) return;
+    if (success) {
+      item.hitCount += 1;
+      item.failCount = 0;
+      item.enabled = true;
+    } else {
+      item.failCount += 1;
+      if (item.failCount >= 2) {
+        item.enabled = false;
+      }
+    }
+    item.updatedAt = new Date().toISOString();
+    this.persist();
+  }
+
+  toggleLearnedUiAction(actionId: string, enabled: boolean): void {
+    const item = this.state.learnedUiActions.find((a) => a.id === actionId);
+    if (!item) return;
+    item.enabled = enabled;
+    if (enabled) item.failCount = 0;
+    item.updatedAt = new Date().toISOString();
+    this.persist();
+  }
+
+  deleteLearnedUiAction(actionId: string): void {
+    this.state.learnedUiActions = this.state.learnedUiActions.filter((a) => a.id !== actionId);
+    this.persist();
+  }
+
   // ---- RuleBook Share (Export / Import for Colleagues) ----
   exportRuleBook(): RuleBookExportBundle {
     return {
@@ -511,12 +606,16 @@ export class LocalDb {
       source: 'fvti-oa-agent',
       learnedRules: this.listLearnedRules(),
       learnedMappings: this.listLearnedMappings(),
+      learnedUiActions: this.listLearnedUiActions(),
     };
   }
 
-  importRuleBook(bundle: RuleBookExportBundle): { addedRules: number; addedMappings: number } {
+  importRuleBook(
+    bundle: RuleBookExportBundle
+  ): { addedRules: number; addedMappings: number; addedUiActions: number } {
     let addedRules = 0;
     let addedMappings = 0;
+    let addedUiActions = 0;
     for (const rule of bundle.learnedRules || []) {
       const exists = this.state.learnedRules.some((r) => r.id === rule.id || r.name === rule.name);
       if (!exists) {
@@ -537,8 +636,26 @@ export class LocalDb {
         addedMappings++;
       }
     }
-    if (addedRules > 0 || addedMappings > 0) this.persist();
-    return { addedRules, addedMappings };
+    for (const act of bundle.learnedUiActions || []) {
+      const exists = this.state.learnedUiActions.some(
+        (a) =>
+          a.system === act.system &&
+          a.intentKey === act.intentKey &&
+          a.pageSignature === act.pageSignature
+      );
+      if (!exists) {
+        this.state.learnedUiActions.push({
+          ...structuredClone(act),
+          source: 'imported',
+          enabled: true,
+          failCount: 0,
+          updatedAt: new Date().toISOString(),
+        });
+        addedUiActions++;
+      }
+    }
+    if (addedRules > 0 || addedMappings > 0 || addedUiActions > 0) this.persist();
+    return { addedRules, addedMappings, addedUiActions };
   }
 
   // ---- Execution Logs ----

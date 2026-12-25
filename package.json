@@ -1,6 +1,6 @@
 {
   "name": "fvti-oa-agent",
-  "version": "1.0.7",
+  "version": "1.1.0",
   "private": true,
   "description": "校内事项全流程代办机器人（桌面端 AI + RPA）：WebVPN统一登录保活、通义千问智能解析、可自学习业务规则、致远OA/采购/验收/资产/财务全自动办理",
   "main": "dist-electron/main.cjs",

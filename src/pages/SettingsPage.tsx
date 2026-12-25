@@ -258,6 +258,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               onChange={(e) => setForm({ ...form, llm: { ...form.llm, baseUrl: e.target.value } })}
             />
           </div>
+          <div className="field full">
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={form.visualRescueEnabled !== false}
+                onChange={(e) => setForm({ ...form, visualRescueEnabled: e.target.checked })}
+              />
+              <span>
+                <strong>开启通义千问视觉读屏自愈（推荐默认开启）</strong>：脚本卡壳或遇未知弹窗时自动用 <code>{form.llm.visionModel || 'qwen-vl-max'}</code> 看图纠偏，并将正确做法覆写沉淀到「站点经验库」（下次 0 Token 秒过）
+              </span>
+            </label>
+          </div>
           <div className="field">
             <label>文本理解模型（需求解析 / DOM 页面理解）</label>
             <input

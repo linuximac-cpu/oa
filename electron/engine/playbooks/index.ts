@@ -48,6 +48,11 @@ export interface PlaybookStageResult {
   pendingInteraction?: PendingInteraction;
   fillLogs?: FieldFillLog[];
   screenshotPath?: string;
+  teachContext?: {
+    system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+    intentKey: string;
+    intentLabel: string;
+  };
 }
 
 function shouldSilentSubmit(
@@ -67,6 +72,48 @@ function shouldSilentSubmit(
 }
 
 const safeSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+function buildPersonVars(names: string[], extra?: Record<string, string>): Record<string, string> {
+  const vars: Record<string, string> = { ...(extra || {}) };
+  names.forEach((n, idx) => {
+    if (n.trim()) vars[`person_${idx}`] = n.trim();
+  });
+  if (names.length > 0) vars.personsAll = names.join('、');
+  return vars;
+}
+
+function makeVisualLogger(ctx: PlaybookContext) {
+  return (level: 'info' | 'warn' | 'success' | 'error', msg: string) => {
+    ctx.log(level, 'ai', msg);
+  };
+}
+
+async function clickOrRescue(
+  ctx: PlaybookContext,
+  page: Page,
+  texts: string[],
+  rescueCfg: {
+    system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+    intentKey: string;
+    intentLabel: string;
+    goalDescription: string;
+    expectCloseOnSuccess?: boolean;
+  }
+): Promise<boolean> {
+  const ok = await ctx.agent.clickByTexts(page, texts).catch(() => false);
+  if (ok || page.isClosed()) return true;
+  const res = await ctx.agent.rescueOrReplayUi({
+    page,
+    system: rescueCfg.system,
+    intentKey: rescueCfg.intentKey,
+    intentLabel: rescueCfg.intentLabel,
+    goalDescription: rescueCfg.goalDescription,
+    failureContext: `常规脚本未找到匹配按钮（期望：${texts.join(' / ')}）`,
+    expectCloseOnSuccess: rescueCfg.expectCloseOnSuccess,
+    onLog: makeVisualLogger(ctx),
+  });
+  return res.ok || page.isClosed();
+}
 
 async function captureScreenshot(ctx: PlaybookContext, page: Page, stage: WorkflowStageId, label: string): Promise<string | undefined> {
   if (page.isClosed()) return undefined;
@@ -387,18 +434,58 @@ async function handleReturnedOaTodoPopup(
       `检测到流程已回流到您手中，准备按预设执行「加签」（${addSignNames.join('、')}，${addSignNames.length === 1 ? '串发+流程回到我' : '并发'}）...`
     );
     const addRes = await ctx.agent.handleSeeyonAddSignFlow(todoPopup, addSignNames);
-    if (!addRes.ok) {
+    let addSignSucceeded = addRes.ok;
+    let addSignPicked = addRes.pickedNames;
+    let addSignErrDetail = addRes.detail;
+
+    if (!addSignSucceeded && !todoPopup.isClosed()) {
+      const modeInstruction =
+        addSignNames.length === 1
+          ? `仅1人（${addSignNames[0]}）：选人确定后，在「加签」设置窗选择「串发」并勾选「流程回到我」，点确定，再点页面右侧蓝色「提交」`
+          : `共${addSignNames.length}人（${addSignNames.join('、')}）：全部选入右侧「已选${addSignNames.length}个」后点顶层确定，在「加签」设置窗选择「并发」（勿选与下一节点并发）并点确定，再点右侧「提交」`;
+      const rescue = await ctx.agent.rescueOrReplayUi({
+        page: todoPopup,
+        system: 'oa',
+        intentKey: 'oa.addsign_flow',
+        intentLabel: '致远 OA 回流待办加签选人与模式提交',
+        goalDescription: `在当前致远 OA 待办窗口中完成「加签」全流程：${modeInstruction}。`,
+        failureContext: addRes.detail,
+        variables: buildPersonVars(addSignNames),
+        expectCloseOnSuccess: true,
+        onLog: makeVisualLogger(ctx),
+      });
+      if (rescue.ok) {
+        addSignSucceeded = true;
+        addSignPicked = addSignNames;
+      } else if (rescue.reason) {
+        addSignErrDetail = `${addRes.detail}；${rescue.reason}`;
+      }
+    }
+
+    if (!addSignSucceeded) {
       return {
         handled: false,
         needsManual: true,
         affairId,
-        message: `已自动打开回流待办，但「加签」未完全自动完成（${addRes.detail}）。请在打开的 OA 窗口中完成加签并点击「提交」。`,
+        message: `已自动打开回流待办，但「加签」未完全自动完成（${addSignErrDetail}）。请在打开的 OA 窗口中完成加签并点击「提交」。`,
       };
     }
 
     // 加签配置确定后（流程图中已插入加签人与回流发起者节点），点击右侧蓝色「提交」按钮正式发给加签人！
     if (!todoPopup.isClosed()) {
-      await ctx.agent.clickByTexts(todoPopup, ['提交', '发 送', '发送']).catch(() => false);
+      const clickedSubmit = await ctx.agent.clickByTexts(todoPopup, ['提交', '发 送', '发送']).catch(() => false);
+      if (!clickedSubmit && !todoPopup.isClosed()) {
+        await ctx.agent.rescueOrReplayUi({
+          page: todoPopup,
+          system: 'oa',
+          intentKey: 'oa.todo_submit',
+          intentLabel: '致远 OA 待办弹窗点击「提交」',
+          goalDescription: '点击当前致远 OA 回流待办窗口右侧的蓝色「提交」按钮，将已加签流程正式发出。',
+          failureContext: '加签配置完成后未定位到「提交」按钮',
+          expectCloseOnSuccess: true,
+          onLog: makeVisualLogger(ctx),
+        });
+      }
       await safeSleep(900);
       // 若提交后弹出二次确认或选人框，尝试安全确认
       if (!todoPopup.isClosed()) {
@@ -408,7 +495,7 @@ async function handleReturnedOaTodoPopup(
     }
 
     const modeLabel = addRes.mode === 'serial' ? '串发·流程回到我' : '并发';
-    const approverStr = addRes.pickedNames.join('、');
+    const approverStr = (addSignPicked.length > 0 ? addSignPicked : addSignNames).join('、');
     return {
       handled: true,
       addSignDone: true,
@@ -420,7 +507,19 @@ async function handleReturnedOaTodoPopup(
   }
 
   // 分支 B：无需加签（或已完成加签二次回流）→ 直接点击右侧蓝色「提交」，自动勾选「会签岗 / 分管校领导 / 院长 / 书记」推送！
-  await ctx.agent.clickByTexts(todoPopup, ['提交', '同意', '发送']).catch(() => false);
+  const clickedPushSubmit = await ctx.agent.clickByTexts(todoPopup, ['提交', '同意', '发送']).catch(() => false);
+  if (!clickedPushSubmit && !todoPopup.isClosed()) {
+    await ctx.agent.rescueOrReplayUi({
+      page: todoPopup,
+      system: 'oa',
+      intentKey: 'oa.todo_submit',
+      intentLabel: '致远 OA 待办弹窗点击「提交」',
+      goalDescription: '点击当前致远 OA 回流待办窗口右侧的蓝色「提交」按钮，触发下一审批节点分支选择。',
+      failureContext: '未在待办处理窗中找到「提交」按钮',
+      expectCloseOnSuccess: true,
+      onLog: makeVisualLogger(ctx),
+    });
+  }
   await safeSleep(850);
 
   const nextPreferred = flow
@@ -459,6 +558,38 @@ async function handleReturnedOaTodoPopup(
       currentApprover: nextPreferred.slice(0, 3).join('、') || undefined,
       stageNote: `已自动推送至下一环节（${nextLabel}）`,
       message: `在「我的工作 → 待办工作」检测到流程已回流给您，机器人已按预设领导自动勾选并推送至下一节点（${nextLabel}）！`,
+    };
+  }
+
+  // 若确定性两级选人弹窗脚本受阻（如遇未知控件或弹出「系统提示」），自动唤醒通义千问视觉读屏自愈纠偏并沉淀经验库！
+  if (!todoPopup.isClosed()) {
+    const nextLabel = nextPreferred.slice(0, 3).join('、') || '下一审批节点';
+    const rescue = await ctx.agent.rescueOrReplayUi({
+      page: todoPopup,
+      system: 'oa',
+      intentKey: 'oa.branch_and_person_select',
+      intentLabel: '致远 OA 选择节点执行人并确认推送',
+      goalDescription: `在当前致远 OA 节点选人弹窗中，按预设选人完成推送（优先目标人员：${nextPreferred.join('、') || '空节点'}；若弹出「系统提示」告警先点掉，再确保最顶层选人窗选入全部目标人并点最顶层确定关闭，最后点外层弹窗确定提交）。`,
+      failureContext: branchRes.detail || '两级节点选人弹窗脚本未能自动完成推送',
+      variables: buildPersonVars(nextPreferred),
+      expectCloseOnSuccess: true,
+      onLog: makeVisualLogger(ctx),
+    });
+    if (rescue.ok || todoPopup.isClosed()) {
+      return {
+        handled: true,
+        addSignDone: ctx.caseData.oaAddSignDone || alreadySignedByAddSigners,
+        affairId,
+        currentApprover: nextPreferred.slice(0, 3).join('、') || undefined,
+        stageNote: `已通过${rescue.via === 'learned_experience' ? '站点经验库' : '视觉读屏自愈'}自动推送至下一环节（${nextLabel}）`,
+        message: `机器人已自动完成下一审批节点选人推送（${nextLabel}）${rescue.learnedAction ? '，并将正确操作方式沉淀至「站点经验库」' : ''}！`,
+      };
+    }
+    return {
+      handled: false,
+      needsManual: true,
+      affairId,
+      message: `${branchRes.detail || '未能自动完成节点人员选择'}${rescue.reason ? `（${rescue.reason}）` : ''}。请在浏览器弹窗中确认并提交。`,
     };
   }
 
@@ -659,6 +790,22 @@ export async function runOaPlaybook(
           6000
         );
       }
+
+      if (!formPage && !oaMainPage.isClosed()) {
+        const rescueOpen = await ctx.agent.rescueOrReplayUi({
+          page: oaMainPage,
+          system: 'oa',
+          intentKey: 'oa.open_template',
+          intentLabel: '致远 OA 打开「请示报告文件传阅单」模板',
+          goalDescription: '在致远 OA 主界面「我的模板」或协同入口中点击「请示报告文件传阅单」，打开新建请示报告表单弹窗。',
+          failureContext: '常规脚本未能在 OA 首页打开《请示报告文件传阅单》弹窗',
+          onLog: makeVisualLogger(ctx),
+        });
+        if (rescueOpen.ok) {
+          await safeSleep(900);
+          formPage = await ctx.session.findBestWindow(oaFormCriteria);
+        }
+      }
     }
   } else {
     ctx.log('info', 'script', '已自动识别并切换到打开中的《请示报告文件传阅单》独立弹窗');
@@ -684,7 +831,12 @@ export async function runOaPlaybook(
     return {
       outcome: 'error',
       message:
-        '未定位到致远 OA《请示报告文件传阅单》填报弹窗（在 OA 首页「我的模板」中未自动打开成功）。请点击「打开目标系统网页」，在 OA 首页左下角「我的模板」点开「请示报告文件传阅单」弹窗后，直接回到本软件点击「已处理，重新尝试当前环节」，机器人会自动识别并切换到该弹窗填报！',
+        '未定位到致远 OA《请示报告文件传阅单》填报弹窗（在 OA 首页「我的模板」中未自动打开成功）。请点击「打开目标系统网页」，在 OA 首页左下角「我的模板」点开「请示报告文件传阅单」弹窗后，直接回到本软件点击「已处理，重新尝试当前环节」，或点击「我来示范点一次」教会机器人！',
+      teachContext: {
+        system: 'oa',
+        intentKey: 'oa.open_template',
+        intentLabel: '致远 OA 打开「请示报告文件传阅单」模板',
+      },
     };
   }
 
@@ -916,14 +1068,32 @@ export async function runOaPlaybook(
   }
 
   // 点击「发送」并严格校验是否弹出两级「选择节点执行人」分支与多人选人弹窗
-  const clickedSend = await ctx.agent.clickByTexts(formPage, ['发送', '发 送', '提交审批', '提交']);
+  let clickedSend = await ctx.agent.clickByTexts(formPage, ['发送', '发 送', '提交审批', '提交']);
+  if (!clickedSend && !formPage.isClosed()) {
+    const rescueSend = await ctx.agent.rescueOrReplayUi({
+      page: formPage,
+      system: 'oa',
+      intentKey: 'oa.click_send',
+      intentLabel: '致远 OA 请示弹窗点击「发送」',
+      goalDescription: '在当前《校内请示报告文件传阅单》弹窗顶部工具栏找到并点击「发送」按钮。',
+      failureContext: '常规脚本未能在传阅单弹窗点击「发送」按钮',
+      expectCloseOnSuccess: true,
+      onLog: makeVisualLogger(ctx),
+    });
+    clickedSend = rescueSend.ok || formPage.isClosed();
+  }
   if (!clickedSend) {
     const errShot = await captureScreenshot(ctx, formPage, 'oa', 'oa_send_btn_missing');
     return {
       outcome: 'error',
-      message: '未能点击致远 OA 弹窗左上角的「发送」按钮，请切换到浏览器窗口检查是否已打开传阅单并点击发送。',
+      message: '未能点击致远 OA 弹窗左上角的「发送」按钮，请切换到浏览器窗口检查是否已打开传阅单并点击发送，或点「我来示范点一次」教会机器人。',
       fillLogs,
       screenshotPath: errShot,
+      teachContext: {
+        system: 'oa',
+        intentKey: 'oa.click_send',
+        intentLabel: '致远 OA 请示弹窗点击「发送」',
+      },
     };
   }
 
@@ -942,12 +1112,30 @@ export async function runOaPlaybook(
       Boolean(oaFlow?.skipDeputyLeader || preferredAtSend.length === 0)
     );
     if (branchRes.dialogFound && !branchRes.resolved && !formPage.isClosed()) {
-      const waitShot = await captureScreenshot(ctx, formPage, 'oa', 'oa_approver_manual');
-      return {
-        outcome: 'needs_manual_approver',
-        message: `${branchRes.detail || '致远 OA 弹出了「选择节点执行人」窗口，需您确认勾选审批人员'}。请在弹出的致远 OA 浏览器弹窗内点选审批人并点「确定」推送，完成后回到本软件点击「我已在 OA 选人并点确定发送，进入等审批」。`,
-        screenshotPath: waitShot,
-      };
+      const rescueBranch = await ctx.agent.rescueOrReplayUi({
+        page: formPage,
+        system: 'oa',
+        intentKey: 'oa.branch_and_person_select',
+        intentLabel: '致远 OA 选择节点执行人并确认推送',
+        goalDescription: `在致远 OA「选择节点执行人」弹窗中，按预设人员（${preferredAtSend.join('、') || '空节点'}）勾选对应分支并完成选人确认发送（若有系统提示告警先关闭，再确保最顶层选人窗选完并点最顶层确定关闭，最后点外层确定发出）。`,
+        failureContext: branchRes.detail || '两级节点选人弹窗脚本未能自动完成',
+        variables: buildPersonVars(preferredAtSend),
+        expectCloseOnSuccess: true,
+        onLog: makeVisualLogger(ctx),
+      });
+      if (!rescueBranch.ok && !formPage.isClosed()) {
+        const waitShot = await captureScreenshot(ctx, formPage, 'oa', 'oa_approver_manual');
+        return {
+          outcome: 'needs_manual_approver',
+          message: `${branchRes.detail || '致远 OA 弹出了「选择节点执行人」窗口，需您确认勾选审批人员'}${rescueBranch.reason ? `（${rescueBranch.reason}）` : ''}。请在弹出的致远 OA 浏览器弹窗内点选审批人并点「确定」推送，完成后回到本软件点击「我已在 OA 选人并点确定发送，进入等审批」。`,
+          screenshotPath: waitShot,
+          teachContext: {
+            system: 'oa',
+            intentKey: 'oa.branch_and_person_select',
+            intentLabel: '致远 OA 选择节点执行人并确认推送',
+          },
+        };
+      }
     }
     await safeSleep(700);
   }
@@ -1299,7 +1487,12 @@ export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNo
   }
 
   // Step 3：直接通过 Playwright setInputFiles 批量导入 7 列 Excel
-  await ctx.agent.clickByTexts(page, ['下一步', '采购明细']).catch(() => false);
+  await clickOrRescue(ctx, page, ['下一步', '采购明细'], {
+    system: 'procurement',
+    intentKey: 'procurement.next_step',
+    intentLabel: '采购系统进入「采购明细 / 下一步」',
+    goalDescription: '在当前采购申请页面点击「下一步」或「采购明细」标签，切换到可批量导入 7 列 Excel 明细的界面。',
+  });
   await page.waitForTimeout(250);
   const upExcel = await ctx.agent.uploadFiles(page, [excelRes.attachment.localPath], '导入');
   fillLogs.push({
@@ -1394,7 +1587,12 @@ export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNo
     };
   }
 
-  await ctx.agent.clickByTexts(page, ['提交申请', '确认提交', '提交']);
+  await clickOrRescue(ctx, page, ['提交申请', '确认提交', '提交'], {
+    system: 'procurement',
+    intentKey: 'procurement.submit',
+    intentLabel: '采购管理系统提交申请',
+    goalDescription: '点击当前采购申请表单的「提交申请 / 确认提交 / 提交」按钮完成提交（如弹出二次确认框一并点确定）。',
+  });
   await page.waitForTimeout(600);
   const trackingNo =
     (await page
@@ -1444,7 +1642,12 @@ export async function pollProcurementApprovalAndExport(
   if (!info.approved) return { approved: false, message: '采购申请尚在审批中' };
 
   const popupPromise = page.context().waitForEvent('page', { timeout: 2500 }).catch(() => null);
-  await ctx.agent.clickByTexts(page, ['打印申请表', '打印采购申请表', '打印单据', '打印']);
+  await clickOrRescue(ctx, page, ['打印申请表', '打印采购申请表', '打印单据', '打印'], {
+    system: 'procurement',
+    intentKey: 'procurement.print_form',
+    intentLabel: '采购系统打开打印《采购申请表》',
+    goalDescription: '点击当前已审批通过的采购记录对应的「打印申请表 / 打印单据 / 打印」按钮。',
+  });
   const printPage = (await popupPromise) || page;
   const pdfBuf = await ctx.session.printPageToPdf(printPage);
   if (printPage !== page) await printPage.close().catch(() => {});
@@ -1539,7 +1742,12 @@ export async function runAssetPlaybook(ctx: PlaybookContext, forceSubmitNow = fa
                 ? '图书和档案'
                 : '设备';
 
-    await ctx.agent.clickByTexts(page, [tabName, '资产登记', '新增']).catch(() => false);
+    await clickOrRescue(ctx, page, [tabName, '资产登记', '新增'], {
+      system: 'asset',
+      intentKey: `asset.open_tab_${bucket}`,
+      intentLabel: `普诺迪资产进入「${tabName}」登记`,
+      goalDescription: `在普诺迪资产系统中点击「${tabName}」或「资产登记 / 新增」按钮，打开新增资产登记表单。`,
+    });
     await page.waitForTimeout(250);
 
     const subtotal = Math.round(item.unitPrice * item.quantity * 100) / 100;
@@ -1609,7 +1817,12 @@ export async function runAssetPlaybook(ctx: PlaybookContext, forceSubmitNow = fa
     }
 
     if (forceSubmitNow || shouldSilentSubmit(ctx.submitPolicy, 'asset', ctx.plan, fillLogs, [])) {
-      await ctx.agent.clickByTexts(page, ['提交入库', '提交审核', '提交', '保存并提交']);
+      await clickOrRescue(ctx, page, ['提交入库', '提交审核', '提交', '保存并提交'], {
+        system: 'asset',
+        intentKey: 'asset.submit',
+        intentLabel: '普诺迪资产提交入库',
+        goalDescription: '点击普诺迪资产登记页的「提交入库 / 提交审核 / 保存并提交」按钮完成当前物资入库。',
+      });
       await page.waitForTimeout(400);
     }
 
@@ -1750,7 +1963,12 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
   }
 
   if (forceSubmitNow || shouldSilentSubmit(ctx.submitPolicy, 'acceptance', ctx.plan, fillLogs, [])) {
-    await ctx.agent.clickByTexts(page, ['提交验收', '确认提交', '提交']);
+    await clickOrRescue(ctx, page, ['提交验收', '确认提交', '提交'], {
+      system: 'acceptance',
+      intentKey: 'acceptance.submit',
+      intentLabel: '采购系统提交验收入库',
+      goalDescription: '点击当前采购验收入库表单的「提交验收 / 确认提交 / 提交」按钮完成验收提交。',
+    });
     await page.waitForTimeout(400);
   } else {
     return {
@@ -1782,7 +2000,12 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
 
   // 静默导出《办结通知书.pdf》
   const popupPromise = page.context().waitForEvent('page', { timeout: 2500 }).catch(() => null);
-  await ctx.agent.clickByTexts(page, ['打印办结通知书', '打印单据', '办结通知书']);
+  await clickOrRescue(ctx, page, ['打印办结通知书', '打印单据', '办结通知书'], {
+    system: 'acceptance',
+    intentKey: 'acceptance.print_notice',
+    intentLabel: '采购验收打开打印《办结通知书》',
+    goalDescription: '点击当前页面的「打印办结通知书 / 打印单据 / 办结通知书」按钮。',
+  });
   const printPage = (await popupPromise) || page;
   const pdfBuf = await ctx.session.printPageToPdf(printPage);
   if (printPage !== page) await printPage.close().catch(() => {});
@@ -1925,7 +2148,12 @@ export async function runFinancePlaybook(ctx: PlaybookContext, forceSubmitNow = 
     if (invoiceAtt) {
       await ctx.agent.uploadFiles(page, [invoiceAtt.localPath], '发票');
     }
-    await ctx.agent.clickByTexts(page, ['发票查验', '查验并绑定', '查验', '绑定']).catch(() => false);
+    await clickOrRescue(ctx, page, ['发票查验', '查验并绑定', '查验', '绑定'], {
+      system: 'finance',
+      intentKey: 'finance.verify_invoice',
+      intentLabel: '神州浩天发票查验与绑定',
+      goalDescription: '点击当前神州浩天报账页的「发票查验 / 查验并绑定 / 查验」按钮完成电子发票核验绑定。',
+    });
     await page.waitForTimeout(400);
 
     // 对公支付信息辅助填写
@@ -2011,7 +2239,12 @@ export async function runFinancePlaybook(ctx: PlaybookContext, forceSubmitNow = 
     };
   }
 
-  await ctx.agent.clickByTexts(page, ['正式提交', '提交审批', '提交报销', '提交']);
+  await clickOrRescue(ctx, page, ['正式提交', '提交审批', '提交报销', '提交'], {
+    system: 'finance',
+    intentKey: 'finance.submit',
+    intentLabel: '神州浩天报账正式提交',
+    goalDescription: '用户已完成 L3 财务核对确认，请点击神州浩天报账页面的「正式提交 / 提交审批 / 提交报销」按钮完成最终提交。',
+  });
   await page.waitForTimeout(500);
   const afterShot = await captureScreenshot(ctx, page, 'finance', 'finance_submitted');
   ctx.log('success', 'script', `财务报销已提交完成${bizNo ? `（编号：${bizNo}）` : ''}，事项全流程闭环！`, afterShot);

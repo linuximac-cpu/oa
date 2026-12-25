@@ -100,6 +100,7 @@ function registerIpcHandlers(): void {
       cases,
       learnedRules: db.listLearnedRules(),
       learnedMappings: db.listLearnedMappings(),
+      learnedUiActions: db.listLearnedUiActions(),
       sessionSummary: session.getSessionSummary(),
     };
   });
@@ -272,6 +273,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('rules:list', () => ({
     learnedRules: db.listLearnedRules(),
     learnedMappings: db.listLearnedMappings(),
+    learnedUiActions: db.listLearnedUiActions(),
   }));
 
   ipcMain.handle('rules:add-natural', async (_e, naturalText: string) => {
@@ -295,6 +297,34 @@ function registerIpcHandlers(): void {
     db.deleteLearnedRule(ruleId);
     return { ok: true };
   });
+
+  ipcMain.handle('ui-actions:toggle', (_e, actionId: string, enabled: boolean) => {
+    db.toggleLearnedUiAction(actionId, enabled);
+    return { ok: true };
+  });
+
+  ipcMain.handle('ui-actions:delete', (_e, actionId: string) => {
+    db.deleteLearnedUiAction(actionId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('mappings:delete', (_e, mappingId: string) => {
+    db.deleteLearnedMapping(mappingId);
+    return { ok: true };
+  });
+
+  ipcMain.handle(
+    'ui-actions:teach',
+    (
+      _e,
+      payload: {
+        caseId?: string;
+        system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+        intentKey: string;
+        intentLabel: string;
+      }
+    ) => orchestrator.teachUiAction(payload)
+  );
 
   ipcMain.handle('rules:export', async () => {
     const bundle = db.exportRuleBook();

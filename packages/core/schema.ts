@@ -378,6 +378,12 @@ export interface PendingInteraction {
     recommendedAction: 'open_settings_sso' | 'open_settings_llm' | 'open_browser' | 'retry';
     targetUrl?: string;
     screenshotPath?: string;
+    /** 若提供，允许用户点击「我来示范点一次」直接录制并沉淀到站点交互经验库 */
+    teachContext?: {
+      system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+      intentKey: string;
+      intentLabel: string;
+    };
   };
   createdAt: string;
 }
@@ -393,6 +399,65 @@ export interface LearnedFieldMapping {
   memoryKey?: string;
   confidence: 'high' | 'medium';
   hitCount: number;
+  updatedAt: string;
+}
+
+export type UiActionType = 'click' | 'fill' | 'select' | 'check' | 'press_key';
+
+export interface LearnedUiAnchor {
+  tagName?: string;
+  textExact?: string;
+  textContains?: string;
+  role?: string;
+  idHint?: string;
+  nameAttr?: string;
+  classHint?: string;
+  placeholder?: string;
+  titleAttr?: string;
+  ariaLabel?: string;
+  /** 所在 frame URL 的路径片段（兼容 WebVPN 动态前缀） */
+  frameUrlHint?: string;
+  /** 近似归一化坐标（0..1），在同类多按钮消歧时作次级加权 */
+  normX?: number;
+  normY?: number;
+}
+
+export interface LearnedUiStep {
+  action: UiActionType;
+  /** 人类可读的操作说明（如「点击左侧搜索放大镜」「勾选人员」「点击顶层确定」） */
+  purpose: string;
+  anchor: LearnedUiAnchor;
+  /** 填写/按键的值模板，支持 {{person_0}} / {{title}} 等占位变量，或固定值 */
+  valueTemplate?: string;
+}
+
+/**
+ * 站点交互动作经验（由通义千问 qwen-vl-max 视觉自愈成功或用户示范一次自动沉淀，
+ * 并可覆盖修正错误的脚本预判，下次同页面 0 Token 秒级回放！）
+ */
+export interface LearnedUiAction {
+  id: string;
+  system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+  /** 标准化意图键，如 'oa.branch_and_person_select' | 'oa.addsign_flow' | 'procurement.submit' */
+  intentKey: string;
+  /** 中文意图名称，展示在站点经验库中 */
+  intentLabel: string;
+  /** 目标页面签名（hostname + pathname） */
+  pageSignature: string;
+  /** 经过验证成功的原子交互步骤序列 */
+  steps: LearnedUiStep[];
+  /** 回放成功校验线索（若回放后未达成则自动记失效并重新唤醒视觉 AI 纠偏） */
+  verifyHint?: {
+    expectTextGone?: string[];
+    expectTextPresent?: string[];
+    expectPageClosed?: boolean;
+  };
+  source: 'qwen_vl_rescue' | 'user_teach' | 'imported';
+  /** 最近一次视觉自愈或人工纠偏的修正原因说明 */
+  lastCorrectionNote?: string;
+  hitCount: number;
+  failCount: number;
+  enabled: boolean;
   updatedAt: string;
 }
 
@@ -549,6 +614,8 @@ export interface AppSettings {
   pollApprovalMinutes: number;
   /** 是否启用后台不间断自动巡检审批进度与回流待办（默认 true） */
   autoPollEnabled?: boolean;
+  /** 脚本受阻或页面结构变化时是否自动唤醒通义千问视觉读屏自愈并沉淀站点经验库（默认 true） */
+  visualRescueEnabled?: boolean;
   /** false = 可视浏览器窗口（推荐观察/接管），true = 静默无头运行 */
   headlessMode: boolean;
   chromeExecutablePath: string;
@@ -625,6 +692,7 @@ export function createDefaultSettings(archiveRootDir = ''): AppSettings {
     keepAliveMinutes: 8,
     pollApprovalMinutes: 1,
     autoPollEnabled: true,
+    visualRescueEnabled: true,
     headlessMode: false,
     chromeExecutablePath: '',
     llm: {

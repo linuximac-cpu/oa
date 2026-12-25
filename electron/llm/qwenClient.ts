@@ -66,6 +66,48 @@ export interface PageFillPlan {
   detectedNewRuleHint?: string;
 }
 
+export interface VisualMarkElement {
+  markId: number;
+  tag: string;
+  type?: string;
+  role?: string;
+  text: string;
+  placeholder?: string;
+  title?: string;
+  ariaLabel?: string;
+  idHint?: string;
+  nameAttr?: string;
+  classHint?: string;
+  value?: string;
+  checked?: boolean;
+  frameUrlHint: string;
+  normX: number;
+  normY: number;
+}
+
+export interface VisualActionCommand {
+  action: 'click' | 'fill' | 'select' | 'check' | 'press_key' | 'wait';
+  markId?: number;
+  value?: string;
+  key?: string;
+  purpose: string;
+  valueTemplate?: string;
+}
+
+export interface VisualActionDecision {
+  usedLlm: boolean;
+  status: 'act' | 'done' | 'need_human';
+  observation: string;
+  reasoning: string;
+  actions?: VisualActionCommand[];
+  verifyHint?: {
+    expectTextGone?: string[];
+    expectTextPresent?: string[];
+    expectPageClosed?: boolean;
+  };
+  humanHint?: string;
+}
+
 export interface IntakeParseInput {
   userRequest: string;
   itemsRawText?: string;
@@ -236,6 +278,10 @@ export class QwenClient {
   private hasApiKey(): boolean {
     const { apiKey } = this.getConfig();
     return Boolean(apiKey && apiKey.trim().length > 0);
+  }
+
+  isConfigured(): boolean {
+    return this.hasApiKey();
   }
 
   async testConnection(): Promise<{ ok: boolean; model: string; message: string }> {
@@ -691,6 +737,138 @@ export class QwenClient {
         actions: [],
         questionsForUser: [],
         pageErrorDiagnosis: `大模型页面分析暂不可用：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  /**
+   * 视觉读屏自愈中枢（默认调用通义千问视觉模型 qwen-vl-max）：
+   * 接收带 Set-of-Mark 红框数字编号（[1] [2] [3]...）的页面截图 + 仅包含最顶层未被遮挡元素的清单，
+   * 结合当前子目标与原脚本失败原因，自主规划 1~3 步纠偏动作或判定已完成/需人工接管。
+   */
+  async planNextVisualUiAction(params: {
+    system: 'oa' | 'procurement' | 'acceptance' | 'asset' | 'finance';
+    intentKey: string;
+    goalDescription: string;
+    failureContext: string;
+    pageUrl: string;
+    pageTitle: string;
+    visibleTextSnippet: string;
+    annotatedScreenshotBase64: string;
+    elements: VisualMarkElement[];
+    stepHistory: string[];
+    variables?: Record<string, string>;
+  }): Promise<VisualActionDecision> {
+    if (!this.hasApiKey()) {
+      return {
+        usedLlm: false,
+        status: 'need_human',
+        observation: '尚未配置通义千问 API Key',
+        reasoning: '未配置大模型 API Key，无法启用视觉读屏自愈',
+        humanHint: '请前往「一次配置」填写阿里云通义千问 API Key 后即可开启自动读屏自愈。',
+      };
+    }
+
+    const { llm, apiKey, forbiddenSecrets = [] } = this.getConfig();
+    const model = llm.visionModel || llm.textModel;
+
+    const systemPrompt = [
+      '你是校内业务系统的视觉读屏自愈智能体（Visual GUI Agent）。',
+      '当常规确定性脚本在致远 OA / 采购 / 普诺迪资产 / 验收 / 神州浩天财务系统卡壳或出现意外弹窗时，你会收到一张带有醒目红框数字标号（#1, #2, #3...）的当前网页截图，以及每个标号对应的控件属性清单。',
+      '【极其重要的操作规范】',
+      '1. 截图上标注的所有 #编号 均已通过跨 iframe 遮挡检测，只标注视觉最顶层、可直接点击的控件；你下达的 markId 必须严格来自 elements 清单。',
+      '2. 如果屏幕最顶层出现「系统提示 / 提示 / 警告」框（例如「会签岗执行人为空，请选择！」），必须先点掉提示框的确定或关闭按钮，再去完成下层真正的弹窗操作。',
+      '3. 若存在多层弹窗（如选人弹窗叠在分支弹窗之上），必须先把最顶层弹窗完整操作完毕（例如：输入人名 → 点同行的左侧放大镜图标 → 等下方人员出现后勾选复选框 → 确认右侧「已选N个」出现对应人名 → 点击最顶层弹窗右下角「确定」关闭它），再处理下一层弹窗。',
+      '4. 每轮可连续下达 1~3 个无界面跳变冲突的连贯动作（如：先 fill 搜索框，再 click 同行放大镜），随后停下来等待重新截屏观察结果，切勿在看不到搜索结果前盲目点确定！',
+      '5. 如果目标已经在当前截图中清晰达成（如目标弹窗已关闭、人员已回填并提交成功、目标页面/标签已打开），立刻返回 status: "done"，并在 reasoning 中一句话总结“正确的操作方式如何修正了原脚本的错误预判”，便于系统沉淀到站点经验库！',
+      '6. 如果遇到图形验证码、账号权限不足、组织架构里查无此人、或超出当前目标的最终资金扣款提交，必须返回 status: "need_human" 并在 humanHint 中用通俗中文告知用户如何处理，严禁胡乱瞎点。',
+      '7. 若某个 fill 值来自入参 variables（例如 variables 中 person_0="陈洁"），请把 valueTemplate 设为 "{{person_0}}"，以便沉淀后的站点经验下次换人也能复用！',
+      '',
+      '严格仅输出一个 JSON 对象，不要附加任何解释或代码块以外的文字：',
+      JSON.stringify({
+        status: 'act | done | need_human',
+        observation: '用一句话描述截图里当前看到了什么（如弹窗状态、已选人数、错误提示）',
+        reasoning: '说明为什么选这些动作，或 status=done 时总结正确操作方式如何修正了旧预判',
+        actions: [
+          {
+            action: 'click | fill | select | check | press_key | wait',
+            markId: 12,
+            value: '可选：fill/select 时的值',
+            key: '可选：press_key 时的按键如 Enter',
+            purpose: '简短中文说明本步动作意图（如：点击搜索框同行左侧放大镜）',
+            valueTemplate: '可选：若来源于 variables 则写 {{变量名}}',
+          },
+        ],
+        verifyHint: {
+          expectTextGone: ['可选：成功后应当消失的弹窗标题或提示文字'],
+          expectTextPresent: ['可选：成功后应当出现的文字'],
+          expectPageClosed: false,
+        },
+        humanHint: '仅当 status=need_human 时填写给用户的简明操作指引',
+      }),
+    ].join('\n');
+
+    const safePayload = sanitizeSecrets(
+      JSON.stringify(
+        {
+          system: params.system,
+          intentKey: params.intentKey,
+          goalDescription: params.goalDescription,
+          failureContext: params.failureContext,
+          pageUrl: params.pageUrl,
+          pageTitle: params.pageTitle,
+          visibleTextSnippet: params.visibleTextSnippet.slice(0, 800),
+          variables: params.variables || {},
+          stepHistory: params.stepHistory.slice(-12),
+          elements: params.elements.slice(0, 85),
+        },
+        null,
+        2
+      ),
+      forbiddenSecrets
+    );
+
+    const userContent: ChatMessage['content'] = [
+      { type: 'text', text: safePayload },
+      {
+        type: 'image_url',
+        image_url: { url: `data:image/png;base64,${params.annotatedScreenshotBase64}` },
+      },
+    ];
+
+    try {
+      const raw = await this.transport.chat({
+        baseUrl: llm.baseUrl,
+        apiKey,
+        model,
+        temperature: 0.05,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userContent },
+        ],
+        timeoutMs: 45000,
+      });
+      const parsed = extractJsonFromText<Partial<VisualActionDecision>>(raw);
+      const status =
+        parsed.status === 'done' || parsed.status === 'need_human' || parsed.status === 'act'
+          ? parsed.status
+          : 'need_human';
+      return {
+        usedLlm: true,
+        status,
+        observation: String(parsed.observation || ''),
+        reasoning: String(parsed.reasoning || ''),
+        actions: Array.isArray(parsed.actions) ? parsed.actions.slice(0, 3) : [],
+        verifyHint: parsed.verifyHint,
+        humanHint: parsed.humanHint ? String(parsed.humanHint) : undefined,
+      };
+    } catch (err) {
+      return {
+        usedLlm: false,
+        status: 'need_human',
+        observation: '视觉读屏调用失败',
+        reasoning: err instanceof Error ? err.message : String(err),
+        humanHint: `通义千问视觉自愈调用失败（${err instanceof Error ? err.message : String(err)}），请在浏览器中手动处理后点击重试。`,
       };
     }
   }

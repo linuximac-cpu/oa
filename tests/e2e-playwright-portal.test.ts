@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WorkflowOrchestrator } from '../electron/engine/orchestrator';
 import { PageAgent } from '../electron/engine/pageAgent';
 import { SessionManager } from '../electron/engine/sessionManager';
-import { QwenClient } from '../electron/llm/qwenClient';
+import { LlmTransport, QwenClient, VisualMarkElement } from '../electron/llm/qwenClient';
 import { ArchiveManager } from '../electron/store/archiveManager';
 import { LocalDb } from '../electron/store/localDb';
 import { SecretStore } from '../electron/store/secretStore';
@@ -2020,6 +2020,303 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
       await sess.close();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('v1.1.0 通义千问视觉读屏自愈（qwen-vl-max 标号避遮罩）→ 沉淀「站点交互经验库」→ 换人 0 Token 秒级回放 → 页面改版自动纠偏覆写旧经验 + 人工示范教学 + 密码页安全隔离', async () => {
+    let llmCallCount = 0;
+    let seenVisionModel = '';
+    let seenBase64Png = false;
+    let coveredBtnLeakedToLlm = false;
+
+    const srv = http.createServer((req, res) => {
+      const reqUrl = req.url || '/';
+      if (reqUrl.startsWith('/weird-seeyon-v1')) {
+        const isV2 = reqUrl.includes('upgrade=2');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><meta charset="utf-8"><style>
+          body { font-family: sans-serif; margin: 0; padding: 20px; }
+          .mask { position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 1999; }
+          .modal { position: fixed; left: 160px; top: 80px; width: 640px; height: 380px; background: #fff; border: 2px solid #2563eb; padding: 18px; z-index: 2000; }
+        </style></head><body>
+          <!-- 被遮罩盖住的底层按钮，绝不能进入 Set-of-Mark 标号清单！ -->
+          <button id="bg_covered_ok" type="button" style="position:fixed; left:40px; top:40px; z-index:100;">确定</button>
+          <div id="result_banner" style="font-size:18px; color:#059669; margin-top:20px;"></div>
+
+          <div id="top_mask" class="mask"></div>
+          <div id="top_modal" class="modal">
+            <h3>未知改版选人弹窗</h3>
+            <div style="display:flex; gap:10px; align-items:center;">
+              <input id="custom_kw" type="text" placeholder="输入姓名关键词" style="width:200px; padding:6px;" />
+              <div id="weird_go_btn" class="x-btn-go" role="button" style="padding:6px 12px; background:#e2e8f0; cursor:pointer;" onclick="window.doWeirdSearch()">查找人员</div>
+            </div>
+            <div id="weird_rows" style="margin-top:16px; min-height:90px;"></div>
+            ${
+              isV2
+                ? `<div style="position:absolute; left:20px; bottom:20px;">
+                     <div id="v2_confirm_btn" class="x-btn-v2" role="button" style="padding:8px 18px; background:#7c3aed; color:#fff; cursor:pointer;" onclick="window.doWeirdApply()">立即派发</div>
+                   </div>`
+                : `<div style="position:absolute; right:20px; bottom:20px;">
+                     <div id="weird_apply_btn" class="x-btn-apply" role="button" style="padding:8px 18px; background:#2563eb; color:#fff; cursor:pointer;" onclick="window.doWeirdApply()">保存并推送</div>
+                   </div>`
+            }
+          </div>
+          <script>
+            window._pickedName = '';
+            window.doWeirdSearch = function() {
+              const q = (document.getElementById('custom_kw').value || '').trim();
+              if (!q) return;
+              document.getElementById('weird_rows').innerHTML =
+                '<label style="display:block; padding:6px;"><input type="checkbox" class="staff-pick-cb" onchange="if(this.checked) window._pickedName=\\'' + q + '\\'" /> ' + q + ' 部门成员</label>';
+            };
+            window.doWeirdApply = function() {
+              if (!window._pickedName) return;
+              document.getElementById('top_mask').style.display = 'none';
+              document.getElementById('top_modal').style.display = 'none';
+              document.getElementById('result_banner').innerText = '推送成功:' + window._pickedName;
+            };
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/login-guard') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <input type="text" placeholder="工号" />
+          <input type="password" placeholder="密码" />
+          <button type="button">登录</button>
+        </body></html>`);
+        return;
+      }
+      res.writeHead(404);
+      res.end('404');
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address();
+    const base = addr && typeof addr === 'object' ? `http://127.0.0.1:${addr.port}` : '';
+
+    // 仿真通义千问视觉模型（qwen-vl-max）传输层：真实读取 Set-of-Mark 元素清单与 PNG 截图并返回纠偏指令
+    const scriptedVlTransport: LlmTransport = {
+      async chat({ model, messages }) {
+        llmCallCount++;
+        seenVisionModel = model;
+        const userMsg = messages[messages.length - 1];
+        let payloadText = '';
+        if (Array.isArray(userMsg.content)) {
+          for (const part of userMsg.content) {
+            if (part.type === 'text') payloadText = part.text;
+            if (part.type === 'image_url' && part.image_url.url.startsWith('data:image/png;base64,')) {
+              seenBase64Png = true;
+            }
+          }
+        }
+        const parsed = JSON.parse(payloadText) as {
+          visibleTextSnippet: string;
+          variables: Record<string, string>;
+          elements: VisualMarkElement[];
+        };
+        if (!parsed.visibleTextSnippet.includes('推送成功') && parsed.elements.some((e) => e.idHint === 'bg_covered_ok')) {
+          coveredBtnLeakedToLlm = true;
+        }
+        const targetPerson = parsed.variables.person_0 || '陈洁';
+
+        // 若已经推送成功，返回 done 并给出纠偏说明供沉淀！
+        if (parsed.visibleTextSnippet.includes(`推送成功:${targetPerson}`)) {
+          return JSON.stringify({
+            status: 'done',
+            observation: `页面已显示「推送成功:${targetPerson}」，弹窗已关闭`,
+            reasoning: '原脚本未识别自定义控件，视觉自愈改用查找按钮与最新确认按钮后成功',
+            verifyHint: { expectTextPresent: ['推送成功'] },
+          });
+        }
+
+        const cb = parsed.elements.find((e) => e.tag === 'input' && e.type === 'checkbox');
+        const applyBtn =
+          parsed.elements.find((e) => e.idHint === 'v2_confirm_btn') ||
+          parsed.elements.find((e) => e.idHint === 'weird_apply_btn');
+
+        // 如果复选框尚未勾选但已出现，勾选复选框并点击最新确认按钮
+        if (cb && applyBtn) {
+          return JSON.stringify({
+            status: 'act',
+            observation: `下方已出现 ${targetPerson} 复选框，准备勾选并点击「${applyBtn.text}」`,
+            reasoning: `改点新版确认控件 ${applyBtn.idHint}`,
+            actions: [
+              { action: 'check', markId: cb.markId, purpose: '勾选搜出的目标人员复选框' },
+              { action: 'click', markId: applyBtn.markId, purpose: `点击「${applyBtn.text}」完成推送` },
+            ],
+          });
+        }
+
+        // 否则先填搜索框并点「查找人员」
+        const kwInput = parsed.elements.find((e) => e.idHint === 'custom_kw');
+        const goBtn = parsed.elements.find((e) => e.idHint === 'weird_go_btn');
+        if (kwInput && goBtn) {
+          return JSON.stringify({
+            status: 'act',
+            observation: '当前在自定义选人弹窗初始状态，先输入姓名并点击查找人员',
+            reasoning: '用自定义查找按钮 x-btn-go 替代脚本预设放大镜',
+            actions: [
+              {
+                action: 'fill',
+                markId: kwInput.markId,
+                value: targetPerson,
+                valueTemplate: '{{person_0}}',
+                purpose: '输入目标人员姓名',
+              },
+              { action: 'click', markId: goBtn.markId, purpose: '点击自定义「查找人员」按钮' },
+            ],
+          });
+        }
+
+        return JSON.stringify({
+          status: 'need_human',
+          observation: '未找到预期控件',
+          reasoning: 'fallback',
+          humanHint: '请手动处理',
+        });
+      },
+    };
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-vl-rescue-v110-'));
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-vl-rescue-import-'));
+    const db = new LocalDb(dir, path.join(dir, '归档'));
+    const secrets = new SecretStore(dir);
+    db.updateSettings({ headlessMode: true, visualRescueEnabled: true });
+    const qwen = new QwenClient(
+      () => ({ llm: db.getSettings().llm, apiKey: 'sk-mock-qwen-vl-test-key' }),
+      scriptedVlTransport
+    );
+    const sess = new SessionManager(db, secrets);
+    const agent = new PageAgent(db, qwen);
+
+    try {
+      const ctx = await sess.ensureBrowser();
+
+      // === 轮次 1：全新未知改版弹窗 → 唤醒 qwen-vl-max 视觉自愈 → 自动沉淀到「站点经验库」===
+      const page1 = await ctx.newPage();
+      await page1.setViewportSize({ width: 1200, height: 760 });
+      await page1.goto(`${base}/weird-seeyon-v1`);
+      const res1 = await agent.rescueOrReplayUi({
+        page: page1,
+        system: 'oa',
+        intentKey: 'oa.weird_picker',
+        intentLabel: '致远改版选人弹窗自愈',
+        goalDescription: '搜索并选中陈洁，点击确认完成推送',
+        failureContext: '常规脚本未找到预设放大镜和确定按钮',
+        variables: { person_0: '陈洁' },
+      });
+      expect(res1.ok).toBe(true);
+      expect(res1.via).toBe('qwen_vl_rescue');
+      expect(seenVisionModel).toBe('qwen-vl-max');
+      expect(seenBase64Png).toBe(true);
+      expect(coveredBtnLeakedToLlm).toBe(false); // 被遮罩盖住的底层确定绝不进入红框标号！
+      expect(await page1.locator('#result_banner').innerText()).toBe('推送成功:陈洁');
+
+      const savedAfterR1 = db.listLearnedUiActions('oa', 'oa.weird_picker');
+      expect(savedAfterR1.length).toBe(1);
+      expect(savedAfterR1[0].source).toBe('qwen_vl_rescue');
+      expect(savedAfterR1[0].steps[0].valueTemplate).toBe('{{person_0}}');
+      const callsAfterR1 = llmCallCount;
+      expect(callsAfterR1).toBeGreaterThan(0);
+      await page1.close();
+
+      // === 轮次 2：同一页面换人「彭胜敏」→ 命中「站点经验库」0 Token 秒级回放（LLM 调用次数 0 增长！）===
+      const page2 = await ctx.newPage();
+      await page2.setViewportSize({ width: 1200, height: 760 });
+      await page2.goto(`${base}/weird-seeyon-v1`);
+      const res2 = await agent.rescueOrReplayUi({
+        page: page2,
+        system: 'oa',
+        intentKey: 'oa.weird_picker',
+        intentLabel: '致远改版选人弹窗自愈',
+        goalDescription: '搜索并选中彭胜敏，点击确认完成推送',
+        failureContext: '脚本未找到控件',
+        variables: { person_0: '彭胜敏' },
+      });
+      expect(res2.ok).toBe(true);
+      expect(res2.via).toBe('learned_experience');
+      expect(res2.usedLlm).toBe(false);
+      expect(llmCallCount).toBe(callsAfterR1); // 严格 0 Token！
+      expect(await page2.locator('#result_banner').innerText()).toBe('推送成功:彭胜敏');
+      expect(db.listLearnedUiActions('oa', 'oa.weird_picker')[0].hitCount).toBe(2);
+      await page2.close();
+
+      // === 轮次 3：学校系统改版（旧按钮 #weird_apply_btn 消失，换成左下角 #v2_confirm_btn「立即派发」）===
+      // 旧经验回放自动检出失效 → 自动重新唤醒 qwen-vl-max 纠偏 → 用新做法覆写修正站点经验库！
+      const page3 = await ctx.newPage();
+      await page3.setViewportSize({ width: 1200, height: 760 });
+      await page3.goto(`${base}/weird-seeyon-v1?upgrade=2`);
+      const res3 = await agent.rescueOrReplayUi({
+        page: page3,
+        system: 'oa',
+        intentKey: 'oa.weird_picker',
+        intentLabel: '致远改版选人弹窗自愈',
+        goalDescription: '搜索并选中李晋，点击确认完成推送',
+        failureContext: '旧脚本失效',
+        variables: { person_0: '李晋' },
+      });
+      expect(res3.ok).toBe(true);
+      expect(res3.via).toBe('qwen_vl_rescue');
+      expect(llmCallCount).toBeGreaterThan(callsAfterR1);
+      expect(await page3.locator('#result_banner').innerText()).toBe('推送成功:李晋');
+
+      const overwritten = db.listLearnedUiActions('oa', 'oa.weird_picker');
+      expect(overwritten.length).toBe(1); // 覆写旧条目而非重复堆积
+      expect(overwritten[0].failCount).toBe(0);
+      expect(overwritten[0].enabled).toBe(true);
+      expect(overwritten[0].steps.some((s) => s.anchor.idHint === 'v2_confirm_btn')).toBe(true);
+      await page3.close();
+
+      // === 轮次 4：安全边界（密码登录页绝不调云端视觉读屏）+ 人工示范教学 + 规则包导出导入共享 ===
+      const callsBeforeGuard = llmCallCount;
+      const pageLogin = await ctx.newPage();
+      await pageLogin.goto(`${base}/login-guard`);
+      const guardRes = await agent.rescueOrReplayUi({
+        page: pageLogin,
+        system: 'oa',
+        intentKey: 'oa.should_block_login',
+        intentLabel: '登录页安全测试',
+        goalDescription: '登录',
+        failureContext: 'test',
+      });
+      expect(guardRes.ok).toBe(false);
+      expect(guardRes.usedLlm).toBe(false);
+      expect(llmCallCount).toBe(callsBeforeGuard);
+      await pageLogin.close();
+
+      // 人工示范一次（Teach-by-Demo）
+      const pageTeach = await ctx.newPage();
+      await pageTeach.setViewportSize({ width: 1200, height: 760 });
+      await pageTeach.goto(`${base}/weird-seeyon-v1`);
+      const teachPromise = agent.visualRescue.recordUserDemonstration({
+        page: pageTeach,
+        system: 'procurement',
+        intentKey: 'procurement.teach_demo',
+        intentLabel: '采购自定义按钮示范',
+        timeoutMs: 8000,
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      await pageTeach.locator('#weird_go_btn').click();
+      const teachRes = await teachPromise;
+      expect(teachRes.ok).toBe(true);
+      expect(teachRes.action?.source).toBe('user_teach');
+      expect(teachRes.action?.steps[0].anchor.idHint).toBe('weird_go_btn');
+      await pageTeach.close();
+
+      // 导出/导入规则包同步共享站点交互经验库
+      const bundle = db.exportRuleBook();
+      expect((bundle.learnedUiActions || []).length).toBe(2);
+      const db2 = new LocalDb(dir2, path.join(dir2, '归档'));
+      const imp = db2.importRuleBook(bundle);
+      expect(imp.addedUiActions).toBe(2);
+      expect(db2.listLearnedUiActions().length).toBe(2);
+    } finally {
+      await sess.close();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir2, { recursive: true, force: true });
     }
   }, 60000);
 });

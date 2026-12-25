@@ -1,19 +1,31 @@
 import React, { useState } from 'react';
-import { ArrowLeft, BookOpen, Download, PlusCircle, Sparkles, Trash2, Upload } from 'lucide-react';
-import { LearnedBusinessRule, LearnedFieldMapping } from '../../packages/core';
+import { ArrowLeft, BookOpen, Cpu, Download, PlusCircle, Sparkles, Trash2, Upload } from 'lucide-react';
+import { LearnedBusinessRule, LearnedFieldMapping, LearnedUiAction } from '../../packages/core';
 
 interface RuleBookPageProps {
   learnedRules: LearnedBusinessRule[];
   learnedMappings: LearnedFieldMapping[];
+  learnedUiActions: LearnedUiAction[];
   busy: boolean;
   canGoBack?: boolean;
   onGoBack?: () => void;
   onAddNaturalRule: (text: string) => Promise<void>;
   onToggleRule: (ruleId: string, enabled: boolean) => Promise<void>;
   onDeleteRule: (ruleId: string) => Promise<void>;
+  onToggleUiAction: (actionId: string, enabled: boolean) => Promise<void>;
+  onDeleteUiAction: (actionId: string) => Promise<void>;
+  onDeleteMapping: (mappingId: string) => Promise<void>;
   onExportRuleBook: () => Promise<void>;
   onImportRuleBook: () => Promise<void>;
 }
+
+const SYSTEM_LABELS: Record<string, string> = {
+  oa: '致远 OA',
+  procurement: '采购管理',
+  acceptance: '采购验收',
+  asset: '普诺迪资产',
+  finance: '神州浩天财务',
+};
 
 const BUILTIN_RULES = [
   '经费归属规则：非本部门经费须先走致远 OA《校内请示报告文件传阅单》；本部门经费默认跳过 OA（可被 ≥1 万元扩展规则覆盖）。',
@@ -25,12 +37,16 @@ const BUILTIN_RULES = [
 export const RuleBookPage: React.FC<RuleBookPageProps> = ({
   learnedRules,
   learnedMappings,
+  learnedUiActions,
   busy,
   canGoBack,
   onGoBack,
   onAddNaturalRule,
   onToggleRule,
   onDeleteRule,
+  onToggleUiAction,
+  onDeleteUiAction,
+  onDeleteMapping,
   onExportRuleBook,
   onImportRuleBook,
 }) => {
@@ -46,10 +62,10 @@ export const RuleBookPage: React.FC<RuleBookPageProps> = ({
                 <ArrowLeft size={14} /> 返回上一层
               </button>
             )}
-            <h1 className="page-title">校内业务规则库（可自学习 & 团队共享）</h1>
+            <h1 className="page-title">校内业务规则库与站点经验库（可自学习 & 团队共享）</h1>
           </div>
           <p className="page-desc">
-            遇到 1 万元以上或其他新业务场景时，系统询问并经您确认后会自动记入这里；也可直接用大白话教机器人新规则，或导出分享给新人。
+            包含「校内业务规则」与「AI 视觉自愈沉淀的站点交互/字段经验」；系统受阻自动读屏修正后会自动记入此处，并支持导出 JSON 分享给同部门同事。
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
@@ -140,6 +156,78 @@ export const RuleBookPage: React.FC<RuleBookPageProps> = ({
         )}
       </div>
 
+      {/* AI 视觉自愈与交互操作经验库（v1.1.0 核心新增） */}
+      <div className="card">
+        <div className="card-title">
+          <Cpu size={17} color="#059669" /> AI 视觉自愈与站点交互经验库（{learnedUiActions.length} 条，下次 0 Token 自动回放）
+        </div>
+        {learnedUiActions.length === 0 ? (
+          <div style={{ fontSize: 13, color: '#64748b' }}>
+            当脚本在致远 OA / 采购 / 资产 / 财务页面遇到未知按钮或弹窗卡壳时，机器人会自动唤醒通义千问视觉模型（qwen-vl-max）看图纠偏，或由您点「我来示范点一次」，成功后会自动沉淀到这里，下次同页面 0 Token 秒过！
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {learnedUiActions.map((act) => (
+              <div
+                key={act.id}
+                style={{
+                  border: '1px solid #e2e8f0',
+                  borderRadius: 10,
+                  padding: 13,
+                  background: act.enabled ? '#fff' : '#f8fafc',
+                  opacity: act.enabled ? 1 : 0.65,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="badge badge-blue">{SYSTEM_LABELS[act.system] || act.system}</span>
+                    <strong>{act.intentLabel}</strong>
+                    <span className={`badge ${act.source === 'qwen_vl_rescue' ? 'badge-green' : act.source === 'user_teach' ? 'badge-purple' : 'badge-gray'}`}>
+                      {act.source === 'qwen_vl_rescue'
+                        ? 'qwen-vl 视觉自愈沉淀'
+                        : act.source === 'user_teach'
+                          ? '人工示范学会'
+                          : '同事规则包导入'}
+                    </span>
+                    <span style={{ fontSize: 12, color: '#64748b' }}>
+                      命中 {act.hitCount} 次{act.failCount > 0 ? ` · 失败 ${act.failCount} 次` : ''}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={act.enabled}
+                        onChange={(e) => void onToggleUiAction(act.id, e.target.checked)}
+                      />
+                      启用
+                    </label>
+                    <button
+                      className="btn btn-danger"
+                      style={{ padding: '4px 8px' }}
+                      onClick={() => void onDeleteUiAction(act.id)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+                <div style={{ fontSize: 12, color: '#475569', marginTop: 6 }}>
+                  <strong>沉淀步骤：</strong>
+                  {act.steps.map((s, idx) => `${idx + 1}. ${s.purpose}`).join(' → ')}
+                </div>
+                {act.lastCorrectionNote && (
+                  <div style={{ fontSize: 12, color: '#047857', marginTop: 4 }}>
+                    <strong>纠偏说明：</strong>
+                    {act.lastCorrectionNote}
+                  </div>
+                )}
+                <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>页面特征：{act.pageSignature}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* 内置基础校内规则 */}
       <div className="card">
         <div className="card-title">内置校内基础业务规则（100% 复用既有验证规则）</div>
@@ -167,15 +255,25 @@ export const RuleBookPage: React.FC<RuleBookPageProps> = ({
                 <th>页面字段标签</th>
                 <th>数据来源</th>
                 <th>命中次数</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
               {learnedMappings.map((m) => (
                 <tr key={m.id}>
-                  <td>{m.system}</td>
+                  <td>{SYSTEM_LABELS[m.system] || m.system}</td>
                   <td>{m.labelText}</td>
                   <td>{m.valueSource === 'fixed' ? `固定值：${m.fixedValue}` : m.valueSource}</td>
                   <td>{m.hitCount}</td>
+                  <td>
+                    <button
+                      className="btn btn-danger"
+                      style={{ padding: '2px 8px', fontSize: 12 }}
+                      onClick={() => void onDeleteMapping(m.id)}
+                    >
+                      删除
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
