@@ -123,6 +123,9 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('memory:save', (_e, patch) => db.updateMemoryProfile(patch));
+  ipcMain.handle('memory:remove-history', (_e, bucket, value: string) =>
+    db.removeMemoryHistoryItem(bucket, value)
+  );
   ipcMain.handle('llm:test', () => qwen.testConnection());
   ipcMain.handle('llm:polish-request', (_e, payload) => orchestrator.polishIntakeDraft(payload));
 

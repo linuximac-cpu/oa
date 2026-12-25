@@ -14,6 +14,7 @@ import {
   UserMemoryProfile,
   WorkflowStageId,
 } from '../packages/core';
+import { HistoryRemoveBucket } from './components/OaFlowEditor';
 import { CasesBoardPage } from './pages/CasesBoardPage';
 import { NewCasePage } from './pages/NewCasePage';
 import { RuleBookPage } from './pages/RuleBookPage';
@@ -135,6 +136,13 @@ export default function App() {
     navigateTo('new', false);
   };
 
+  const handleRemoveHistoryItem = async (bucket: HistoryRemoveBucket, value: string) => {
+    if (!window.oaApi) return;
+    const updated = await window.oaApi.removeMemoryHistoryItem(bucket, value);
+    setMemoryProfile(updated);
+    showToast(`已从常用历史快捷选项中移除「${value}」`);
+  };
+
   const handleImportCasePaths = async (caseId: string, filePaths: string[], explicitKind?: string) => {
     if (!window.oaApi || filePaths.length === 0) return;
     setBusy(true);
@@ -230,6 +238,7 @@ export default function App() {
               await refreshAll(caseId);
               showToast('已删除该附件及其归档副本');
             }}
+            onRemoveHistoryItem={handleRemoveHistoryItem}
             onPickFiles={async (kind) => {
               if (!window.oaApi) return [];
               return window.oaApi.pickFiles({
@@ -295,6 +304,9 @@ export default function App() {
             cases={cases}
             selectedCaseId={selectedCaseId}
             detail={selectedDetail}
+            memoryProfile={memoryProfile}
+            autoPollEnabled={settings.autoPollEnabled !== false}
+            pollApprovalMinutes={settings.pollApprovalMinutes || 1}
             busy={busy}
             canGoBack={canGoBack}
             onGoBack={goBack}
@@ -314,7 +326,7 @@ export default function App() {
               if (!window.oaApi) return;
               await window.oaApi.markStageAwaitingApproval(caseId, stage);
               await refreshAll(caseId);
-              showToast('已标记为等待领导审批，后台将自动巡检进度');
+              showToast('已标记为等待领导审批，后台将不间断自动巡检进度');
             }}
             onAdvanceCase={async (
               id,
@@ -346,11 +358,37 @@ export default function App() {
               try {
                 const res = await window.oaApi.pollApprovals();
                 await refreshAll();
-                showToast(`已巡检 ${res.checked} 个审批中事项，自动推进 ${res.advanced.length} 个`);
+                if (res.checked === 0) {
+                  showToast('当前没有等待审批中的事项');
+                } else if (res.summaries && res.summaries.length > 0) {
+                  showToast(
+                    `已巡检 ${res.checked} 项（推进 ${res.advanced.length} 项）：${res.summaries.slice(0, 2).join('；')}`
+                  );
+                } else {
+                  showToast(`已巡检 ${res.checked} 个审批中事项，自动推进 ${res.advanced.length} 个`);
+                }
               } finally {
                 setBusy(false);
               }
             }}
+            onToggleAutoPoll={async (nextEnabled) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                await window.oaApi.saveSettings({
+                  settingsPatch: { autoPollEnabled: nextEnabled },
+                });
+                await refreshAll();
+                showToast(
+                  nextEnabled
+                    ? `已开启后台不间断自动巡检（每 ${settings.pollApprovalMinutes || 1} 分钟自动检查 OA 待办回流与进度）`
+                    : '已暂停后台自动巡检（仍可随时点击「立即巡检审批进度」手动巡检）'
+                );
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onRemoveHistoryItem={handleRemoveHistoryItem}
             onResolveRule={async (caseId, conf: RuleConfirmationInput) => {
               if (!window.oaApi) return;
               setBusy(true);
@@ -401,8 +439,14 @@ export default function App() {
               if (res && !res.ok) showToast(res.message);
             }}
             onFocusBrowser={async () => {
-              const ok = await window.oaApi?.bringBrowserToFront();
-              if (!ok) showToast('浏览器尚未启动，点击「自动推进下一环节」时会自动唤起');
+              const preferredSys =
+                selectedDetail?.caseData.stageStatus.oa === 'awaiting_approval'
+                  ? 'oa'
+                  : selectedDetail?.caseData.stageStatus.procurement === 'awaiting_approval'
+                    ? 'procurement'
+                    : undefined;
+              const ok = await window.oaApi?.bringBrowserToFront(preferredSys);
+              if (!ok) showToast('浏览器尚未启动，点击「自动推进下一环节」或「立即巡检审批进度」时会自动唤起');
             }}
             onOpenSystemUrl={async (url) => {
               const res = await window.oaApi?.openSystemUrlInBrowser(url);
@@ -460,6 +504,7 @@ export default function App() {
             busy={busy}
             canGoBack={canGoBack}
             onGoBack={goBack}
+            onRemoveHistoryItem={handleRemoveHistoryItem}
             onSaveSettings={async (payload) => {
               if (!window.oaApi) return;
               setBusy(true);

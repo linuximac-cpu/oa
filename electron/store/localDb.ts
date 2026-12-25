@@ -6,16 +6,21 @@ import {
   AttachmentMeta,
   CaseData,
   createDefaultMemoryProfile,
+  createDefaultOaHistory,
   createDefaultSettings,
   ExecutionLogEntry,
   LearnedBusinessRule,
   LearnedFieldMapping,
+  normalizeOaFlow,
+  OaApprovalFlowConfig,
+  OaPersonHistory,
   UserMemoryProfile,
 } from '../../packages/core';
 
 export interface DatabaseSnapshot {
   version: 1;
   oaConfirmPolicyMigrated?: boolean;
+  autoPollMigrated?: boolean;
   settings: AppSettings;
   memoryProfile: UserMemoryProfile;
   cases: CaseData[];
@@ -54,6 +59,7 @@ export class LocalDb {
     return {
       version: 1,
       oaConfirmPolicyMigrated: true,
+      autoPollMigrated: true,
       settings: createDefaultSettings(archiveRoot),
       memoryProfile: createDefaultMemoryProfile(),
       cases: [],
@@ -75,7 +81,6 @@ export class LocalDb {
           ...defaults.stageSubmitPolicy,
           ...(parsed.settings?.stageSubmitPolicy || {}),
         };
-        // 一次性安全迁移：旧版 v1.0.0/v1.0.1 默认将 OA 设为 L2_conditional，升级到 v1.0.3 自动切为 L3_confirm，确保填入后先供经办人审核正文与附件再发送
         let needPersistMigration = false;
         if (!parsed.oaConfirmPolicyMigrated) {
           if (mergedPolicy.oa === 'L2_conditional') {
@@ -83,12 +88,39 @@ export class LocalDb {
           }
           needPersistMigration = true;
         }
+        let pollMins = parsed.settings?.pollApprovalMinutes ?? defaults.pollApprovalMinutes;
+        let autoPoll = parsed.settings?.autoPollEnabled ?? true;
+        if (!parsed.autoPollMigrated) {
+          if (pollMins >= 15) pollMins = 1;
+          autoPoll = true;
+          needPersistMigration = true;
+        }
+
+        const defaultMem = createDefaultMemoryProfile();
+        const rawMem: Partial<UserMemoryProfile> = parsed.memoryProfile || {};
+        const normDefaultFlow = normalizeOaFlow(rawMem.defaultOaFlow);
+        const existingHist = {
+          ...createDefaultOaHistory(),
+          ...(rawMem.oaHistory || {}),
+        };
+        const mergeUnique = (a: string[], b: string[]) =>
+          Array.from(new Set([...a, ...b].map((s) => s.trim()).filter(Boolean)));
+        existingHist.deputyLeaders = mergeUnique(existingHist.deputyLeaders, normDefaultFlow.deputyLeaderNames || []);
+        existingHist.deptHeads = mergeUnique(existingHist.deptHeads, normDefaultFlow.deptHeadNames || []);
+        existingHist.countersigners = mergeUnique(existingHist.countersigners, normDefaultFlow.countersignNames || []);
+        existingHist.vicePresidents = mergeUnique(existingHist.vicePresidents, normDefaultFlow.vicePresidentNames || []);
+        existingHist.presidents = mergeUnique(existingHist.presidents, normDefaultFlow.presidentNames || []);
+        existingHist.secretaries = mergeUnique(existingHist.secretaries, normDefaultFlow.secretaryNames || []);
+
         const loaded: DatabaseSnapshot = {
           version: 1,
           oaConfirmPolicyMigrated: true,
+          autoPollMigrated: true,
           settings: {
             ...defaults,
             ...(parsed.settings || {}),
+            pollApprovalMinutes: pollMins,
+            autoPollEnabled: autoPoll,
             llm: { ...defaults.llm, ...(parsed.settings?.llm || {}) },
             stageSubmitPolicy: mergedPolicy,
             portalSystems:
@@ -97,11 +129,15 @@ export class LocalDb {
                 : defaults.portalSystems,
           },
           memoryProfile: {
-            ...createDefaultMemoryProfile(),
-            ...(parsed.memoryProfile || {}),
+            ...defaultMem,
+            ...rawMem,
+            defaultOaFlow: normDefaultFlow,
+            oaHistory: existingHist,
+            fundingSourcesHistory: Array.isArray(rawMem.fundingSourcesHistory) ? rawMem.fundingSourcesHistory : [],
+            supplierNamesHistory: Array.isArray(rawMem.supplierNamesHistory) ? rawMem.supplierNamesHistory : [],
             assetPrefs: {
-              ...createDefaultMemoryProfile().assetPrefs,
-              ...(parsed.memoryProfile?.assetPrefs || {}),
+              ...defaultMem.assetPrefs,
+              ...(rawMem.assetPrefs || {}),
             },
           },
           cases: Array.isArray(parsed.cases) ? parsed.cases : [],
@@ -167,10 +203,75 @@ export class LocalDb {
     this.state.memoryProfile = {
       ...this.state.memoryProfile,
       ...patch,
+      oaHistory: patch.oaHistory
+        ? { ...createDefaultOaHistory(), ...(this.state.memoryProfile.oaHistory || {}), ...patch.oaHistory }
+        : this.state.memoryProfile.oaHistory || createDefaultOaHistory(),
       assetPrefs: patch.assetPrefs
         ? { ...this.state.memoryProfile.assetPrefs, ...patch.assetPrefs }
         : this.state.memoryProfile.assetPrefs,
     };
+    this.persist();
+    return this.getMemoryProfile();
+  }
+
+  /**
+   * 沉淀 OA 各岗位历史常用审批人员及常用经费/供应商（供各环节点击蓝色历史标签直接选填）
+   */
+  recordOaFlowHistory(flow?: Partial<OaApprovalFlowConfig>, extra?: { fundingSource?: string; supplierName?: string }): UserMemoryProfile {
+    const m = this.state.memoryProfile;
+    const hist: OaPersonHistory = { ...createDefaultOaHistory(), ...(m.oaHistory || {}) };
+    const pushUnique = (arr: string[], vals: string[]) => {
+      for (const raw of vals) {
+        const v = (raw || '').trim();
+        if (v && !arr.includes(v)) arr.unshift(v);
+      }
+      if (arr.length > 20) arr.length = 20;
+    };
+
+    if (flow) {
+      const norm = normalizeOaFlow(flow);
+      pushUnique(hist.deputyLeaders, norm.deputyLeaderNames || []);
+      pushUnique(hist.deptHeads, norm.deptHeadNames || []);
+      pushUnique(hist.countersigners, norm.countersignNames || []);
+      pushUnique(hist.vicePresidents, norm.vicePresidentNames || []);
+      pushUnique(hist.presidents, norm.presidentNames || []);
+      pushUnique(hist.secretaries, norm.secretaryNames || []);
+      pushUnique(m.reviewers, [
+        ...(norm.deputyLeaderNames || []),
+        ...(norm.deptHeadNames || []),
+        ...(norm.countersignNames || []),
+      ]);
+      m.defaultOaFlow = norm;
+    }
+
+    const fundHist = [...(m.fundingSourcesHistory || [])];
+    const supHist = [...(m.supplierNamesHistory || [])];
+    if (extra?.fundingSource) pushUnique(fundHist, [extra.fundingSource]);
+    if (extra?.supplierName) pushUnique(supHist, [extra.supplierName]);
+
+    m.oaHistory = hist;
+    m.fundingSourcesHistory = fundHist;
+    m.supplierNamesHistory = supHist;
+    this.persist();
+    return this.getMemoryProfile();
+  }
+
+  removeMemoryHistoryItem(
+    bucket: keyof OaPersonHistory | 'fundingSources' | 'supplierNames' | 'reviewers',
+    value: string
+  ): UserMemoryProfile {
+    const m = this.state.memoryProfile;
+    const hist: OaPersonHistory = { ...createDefaultOaHistory(), ...(m.oaHistory || {}) };
+    if (bucket === 'fundingSources') {
+      m.fundingSourcesHistory = (m.fundingSourcesHistory || []).filter((x) => x !== value);
+    } else if (bucket === 'supplierNames') {
+      m.supplierNamesHistory = (m.supplierNamesHistory || []).filter((x) => x !== value);
+    } else if (bucket === 'reviewers') {
+      m.reviewers = (m.reviewers || []).filter((x) => x !== value);
+    } else {
+      hist[bucket] = (hist[bucket] || []).filter((x) => x !== value);
+      m.oaHistory = hist;
+    }
     this.persist();
     return this.getMemoryProfile();
   }

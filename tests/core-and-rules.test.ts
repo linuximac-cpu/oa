@@ -464,5 +464,69 @@ describe('3. 本地加密密钥库与阿里云通义千问中枢', () => {
     );
     const migratedDb = new LocalDb(legacyDir);
     expect(migratedDb.getSettings().stageSubmitPolicy.oa).toBe('L3_confirm');
+    expect(migratedDb.getSettings().autoPollEnabled).toBe(true);
+    expect(migratedDb.getSettings().pollApprovalMinutes).toBe(1);
+  });
+
+  it('v1.0.4 历史人员与表单字段记忆、误拼项一键清理，以及老配置 20 分钟自动巡检迁移至 1 分钟不间断巡检', () => {
+    const dir = makeTmpDir();
+    // 构造旧版 DB（pollApprovalMinutes=20，无 autoPollMigrated）
+    fs.writeFileSync(
+      path.join(dir, 'fvti-oa-db.json'),
+      JSON.stringify({
+        version: 1,
+        oaConfirmPolicyMigrated: true,
+        settings: {
+          pollApprovalMinutes: 20,
+        },
+        cases: [],
+        attachments: [],
+        learnedRules: [],
+        learnedMappings: [],
+        logs: [],
+      }),
+      'utf8'
+    );
+
+    const db = new LocalDb(dir);
+    expect(db.getSettings().autoPollEnabled).toBe(true);
+    expect(db.getSettings().pollApprovalMinutes).toBe(1);
+
+    // 1. 自动记录 OA 各岗位与经费/供应商历史
+    db.recordOaFlowHistory(
+      {
+        deputyLeaderName: '侯阳青',
+        deptHeadName: '陈洁',
+        countersignNames: ['陈洁彭胜敏', '陈洁', '彭胜敏'],
+        countersignName: '陈洁彭胜敏、陈洁、彭胜敏',
+        vicePresidentNames: ['张兰英', '陈伟'],
+        vicePresidentName: '张兰英、陈伟',
+        skipDeputyLeader: false,
+        skipCountersign: false,
+        needPresidentApproval: false,
+        needSecretaryApproval: false,
+      },
+      {
+        fundingSource: '学院实训专项经费',
+        supplierName: '福州智联科技有限公司',
+      }
+    );
+
+    const mem1 = db.getMemoryProfile();
+    expect(mem1.oaHistory?.deputyLeaders).toContain('侯阳青');
+    expect(mem1.oaHistory?.deptHeads).toContain('陈洁');
+    expect(mem1.oaHistory?.countersigners).toEqual(expect.arrayContaining(['陈洁彭胜敏', '陈洁', '彭胜敏']));
+    expect(mem1.oaHistory?.vicePresidents).toEqual(expect.arrayContaining(['张兰英', '陈伟']));
+    expect(mem1.fundingSourcesHistory).toContain('学院实训专项经费');
+    expect(mem1.supplierNamesHistory).toContain('福州智联科技有限公司');
+
+    // 2. 一键删除误拼历史项「陈洁彭胜敏」
+    const mem2 = db.removeMemoryHistoryItem('countersigners', '陈洁彭胜敏');
+    expect(mem2.oaHistory?.countersigners).not.toContain('陈洁彭胜敏');
+    expect(mem2.oaHistory?.countersigners).toEqual(expect.arrayContaining(['陈洁', '彭胜敏']));
+
+    // 3. 删除常用资金渠道历史项
+    const mem3 = db.removeMemoryHistoryItem('fundingSources', '学院实训专项经费');
+    expect(mem3.fundingSourcesHistory).not.toContain('学院实训专项经费');
   });
 });

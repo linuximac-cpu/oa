@@ -66,19 +66,97 @@ function shouldSilentSubmit(
   return hasFilled && !hasUncertain && warnings.length === 0 && plan.budgetTier === 'under_10k';
 }
 
+const safeSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
 async function captureScreenshot(ctx: PlaybookContext, page: Page, stage: WorkflowStageId, label: string): Promise<string | undefined> {
+  if (page.isClosed()) return undefined;
   const buf = await page.screenshot({ type: 'png', fullPage: false }).catch(() => null);
   if (!buf) return undefined;
   return ctx.archive.saveStepScreenshot(ctx.caseData, stage, label, buf);
 }
 
 /**
+ * 扫描致远 OA「协同工作 → 已发事项」（支持主文档与嵌套 iframe），
+ * 返回该事项是否已实际发出、当前待办人姓名（如「侯阳青」/「林风人」/「已结束」）及是否已审批结束。
+ */
+async function inspectOaSentList(
+  ctx: PlaybookContext,
+  oaMain: Page,
+  titleKey: string
+): Promise<{ found: boolean; finished: boolean; currentApprover: string }> {
+  if (!oaMain || oaMain.isClosed()) {
+    return { found: false, finished: false, currentApprover: '' };
+  }
+  const cleanKey = titleKey.replace(/^请示报告文件传阅单[-－—]?/, '').trim().slice(0, 12);
+  if (!cleanKey) return { found: false, finished: false, currentApprover: '' };
+
+  // 先检查当前页是否已经在「已发事项」，不在则点击「协同工作」→「已发事项」
+  const alreadyOnSent = await oaMain
+    .evaluate(() => /已发事项/.test((document.body?.innerText || '').slice(0, 1200)) && /当前待办人|发起时间/.test(document.body?.innerText || ''))
+    .catch(() => false);
+
+  if (!alreadyOnSent) {
+    const clickedSentDirect = await ctx.agent.clickByTexts(oaMain, ['已发事项']).catch(() => false);
+    if (!clickedSentDirect) {
+      await ctx.agent.clickByTexts(oaMain, ['协同工作']).catch(() => false);
+      await safeSleep(450);
+      await ctx.agent.clickByTexts(oaMain, ['已发事项']).catch(() => false);
+    }
+    await safeSleep(600);
+  }
+
+  for (const frame of oaMain.frames().filter((f) => !f.isDetached())) {
+    const res = await frame
+      .evaluate((key: string) => {
+        const rows = Array.from(document.querySelectorAll<HTMLElement>('tr, .oa-item, .list-row'));
+        const hit = rows.find((r) => (r.textContent || '').includes(key));
+        if (hit) {
+          const fullTxt = (hit.innerText || hit.textContent || '').replace(/\s+/g, ' ').trim();
+          const finished = /已结束|已办结|已通过|审批完结/.test(fullTxt);
+          // 优先定位「当前待办人」列（如致远表格中时间后的下一列或高亮蓝色人名链接）
+          let approver = '';
+          const cells = Array.from(hit.querySelectorAll<HTMLElement>('td'));
+          if (cells.length >= 3) {
+            // 寻找表头「当前待办人」的列序号
+            const table = hit.closest('table');
+            const headers = table ? Array.from(table.querySelectorAll<HTMLElement>('th, thead td')) : [];
+            const apIdx = headers.findIndex((h) => /当前待办人|待办人|状态/.test(h.innerText || ''));
+            if (apIdx >= 0 && cells[apIdx]) {
+              approver = (cells[apIdx].innerText || '').trim();
+            } else {
+              // 兜底：跳过复选框、标题、日期时间，取第一个短中文姓名/状态单元格
+              for (const c of cells.slice(1)) {
+                const ct = (c.innerText || '').trim();
+                if (ct && ct.length <= 16 && !ct.includes(key) && !/^\d{4}-\d{2}-\d{2}/.test(ct)) {
+                  approver = ct;
+                  break;
+                }
+              }
+            }
+          }
+          if (!approver && finished) approver = '已结束';
+          return { found: true, finished, currentApprover: approver };
+        }
+        // 兼容简单单页测试环境（无 table 行但正文出现「已办结/已通过」）
+        if (/已办结|已通过|审批完结/.test(document.body?.innerText || '')) {
+          return { found: true, finished: true, currentApprover: '已结束' };
+        }
+        return null;
+      }, cleanKey)
+      .catch(() => null);
+    if (res) return res;
+  }
+
+  return { found: false, finished: false, currentApprover: '' };
+}
+
+/**
  * 环节一：办公协同审批（致远 OA《校内请示报告文件传阅单》）
  * 1. 自动扫描全部浏览器标签/弹窗：若《请示报告文件传阅单》填报弹窗已打开（即使不在主窗口），自动识别并切换过去；
- * 2. 若未打开，自动进入 OA 首页并在「我的模板」点击「请示报告文件传阅单」，自动捕获新弹出的填报弹窗；
+ * 2. 若未打开，先在「个人空间 → 我的模板」打开「请示报告文件传阅单」；若此前已发送且弹窗自动关闭，则先核对「已发事项」避免误报受阻；
  * 3. 精准填写文件标题与正文、自动上传全部前置附件（含工作簿采购明细表、预算明细、报价单）；
- * 4. 核对卡完整展示「正文全文」与「审批流程人员（部门副职/正职/会签/分管校领导/院长/书记）」；
- * 5. 点击「发送」后严格处理分支/选人弹窗并校验发件结果，绝不虚报「等领导审批」。
+ * 4. 核对卡完整展示「正文全文」、附件核对按钮与各节点领导；
+ * 5. 点击「发送」并驱动致远两级「选择节点执行人」后，优雅容忍弹窗自动关闭（window.close()），并核对「已发事项」抓取当前待办人。
  */
 export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false): Promise<PlaybookStageResult> {
   const oaFormCriteria = {
@@ -87,11 +165,14 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
     contentKeywords: ['校内请示报告文件传阅单', '文件标题', '拟稿人', '拟稿部门'],
     requiredFieldLabels: ['文件标题', '正文'],
     buttonKeywords: ['发送', '保存待发'],
-    excludeUrlPatterns: ['printForm.jsp'],
+    excludeUrlPatterns: ['printForm.jsp', 'method=detail'],
   };
+
+  const expectedTitleKey = (ctx.caseData.oaTitle || ctx.caseData.projectName || '').slice(0, 14);
 
   // 第 1 步：全局多窗口扫描——即使经办人已手动点开弹窗或焦点切回主窗口，也自动切到正确的填报弹窗
   let formPage = await ctx.session.findBestWindow(oaFormCriteria);
+  let oaMainPage: Page | null = null;
 
   if (!formPage) {
     const openRes = await ctx.session.openSystem('oa');
@@ -101,7 +182,7 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
         message: openRes.message,
       };
     }
-    const oaMainPage = openRes.page;
+    oaMainPage = openRes.page;
 
     // 再次检查 openSystem 返回的页面本身是否就是表单页（兼容简单单页 OA）
     const alreadyForm = await oaMainPage
@@ -115,6 +196,36 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
     if (alreadyForm) {
       formPage = oaMainPage;
     } else {
+      // 如果是在确认发送阶段（forceSubmitNow=true）或之前已触发过发送，先检查「已发事项」是否已发送成功（弹窗发完自动关闭场景！）
+      if (forceSubmitNow && expectedTitleKey) {
+        const sentCheck = await inspectOaSentList(ctx, oaMainPage, expectedTitleKey);
+        if (sentCheck.found) {
+          ctx.log(
+            'success',
+            'script',
+            `检测到该请示已在致远 OA「已发事项」中发出（当前待办人：${sentCheck.currentApprover || '审批中'}），自动转入审批巡检`
+          );
+          return {
+            outcome: 'submitted_awaiting_approval',
+            message: `致远 OA 请示已在「已发事项」中确认发出（当前待办人：${sentCheck.currentApprover || '领导审批中'}），后台将持续自动巡检！`,
+            updatedCase: {
+              oaCurrentApprover: sentCheck.currentApprover || undefined,
+              lastPollAt: new Date().toISOString(),
+              lastPollSummary: sentCheck.currentApprover ? `当前待办人：${sentCheck.currentApprover}` : '已在已发事项确认发出',
+            },
+          };
+        }
+      }
+
+      // 若 OA 当前停留在「已发事项」等子页而非首页「个人空间」，先切回「个人空间」展开「我的模板」
+      const hasMyTemplates = await oaMainPage
+        .evaluate(() => (document.body?.innerText || '').includes('我的模板') || (document.body?.innerText || '').includes('请示报告文件传阅单'))
+        .catch(() => false);
+      if (!hasMyTemplates) {
+        await ctx.agent.clickByTexts(oaMainPage, ['个人空间', '首页']).catch(() => false);
+        await safeSleep(700);
+      }
+
       ctx.log('info', 'script', '正在致远 OA「我的模板」中查找并打开《请示报告文件传阅单》弹窗...');
       // 先尝试在「我的模板」直接点击「请示报告文件传阅单」并捕获弹出的新窗口
       formPage = await ctx.session.clickAndCaptureTargetWindow(
@@ -139,6 +250,21 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
   }
 
   if (!formPage) {
+    // 报错前最后核验一次「已发事项」，防止因弹窗已自动关闭导致误报受阻
+    if (oaMainPage && expectedTitleKey) {
+      const sentCheck = await inspectOaSentList(ctx, oaMainPage, expectedTitleKey);
+      if (sentCheck.found) {
+        return {
+          outcome: 'submitted_awaiting_approval',
+          message: `在致远 OA「已发事项」中已检测到本请示发送成功（当前待办人：${sentCheck.currentApprover || '领导审批中'}），已自动进入后台巡检！`,
+          updatedCase: {
+            oaCurrentApprover: sentCheck.currentApprover || undefined,
+            lastPollAt: new Date().toISOString(),
+            lastPollSummary: sentCheck.currentApprover ? `当前待办人：${sentCheck.currentApprover}` : '已在已发事项确认发出',
+          },
+        };
+      }
+    }
     return {
       outcome: 'error',
       message:
@@ -147,7 +273,7 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
   }
 
   await formPage.bringToFront().catch(() => {});
-  await formPage.waitForTimeout(500);
+  await safeSleep(500);
 
   const fillLogs: FieldFillLog[] = [];
   const warnings: string[] = [];
@@ -370,7 +496,8 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
     };
   }
 
-  await formPage.waitForTimeout(900);
+  // 使用 safeSleep：致远 OA 发送成功后常会自动 window.close() 关闭弹窗，切不可调用 formPage.waitForTimeout 导致抛 Target closed！
+  await safeSleep(900);
 
   // 自动驱动致远 OA 两级「选择节点执行人（分支和人员选项 → 备选项/已选项）」多人勾选与推送
   if (!formPage.isClosed()) {
@@ -384,18 +511,18 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
       preferredAtSend,
       Boolean(oaFlow?.skipDeputyLeader || preferredAtSend.length === 0)
     );
-    if (branchRes.dialogFound && !branchRes.resolved) {
+    if (branchRes.dialogFound && !branchRes.resolved && !formPage.isClosed()) {
       const waitShot = await captureScreenshot(ctx, formPage, 'oa', 'oa_approver_manual');
       return {
         outcome: 'needs_manual_approver',
-        message: `${branchRes.detail || '致远 OA 弹出了「选择节点执行人」窗口，需您确认勾选审批人员'}。请在弹出的致远 OA 浏览器弹窗内点选审批人并点「确定」推送，完成后回到本软件点击「已选人并发送，进入等审批」。`,
+        message: `${branchRes.detail || '致远 OA 弹出了「选择节点执行人」窗口，需您确认勾选审批人员'}。请在弹出的致远 OA 浏览器弹窗内点选审批人并点「确定」推送，完成后回到本软件点击「我已在 OA 选人并点确定发送，进入等审批」。`,
         screenshotPath: waitShot,
       };
     }
-    await formPage.waitForTimeout(600);
+    await safeSleep(700);
   }
 
-  // 发件结果二次校验：若弹窗仍停留在 newColl 且出现明确报错弹窗/红字，绝不虚报「等领导审批」！
+  // 发件结果二次校验：若弹窗仍未关闭且出现明确报错弹窗/红字，绝不虚报「等领导审批」；若弹窗已自动关闭，则属致远正常发件关闭！
   if (!formPage.isClosed()) {
     const errBanner = await formPage
       .evaluate(() => {
@@ -425,18 +552,48 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
     }
   }
 
+  // 若致远弹窗已自动关闭，顺手查一下 OA 主窗口「已发事项」确认当前待办人（例如：侯阳青）
+  let detectedApprover = '';
+  const popupClosedAfterSend = formPage.isClosed();
+  if (popupClosedAfterSend) {
+    const mainWin =
+      (await ctx.session.findBestWindow({
+        urlPatterns: ['seeyon/main.do'],
+        contentKeywords: ['协同工作', '我的工作', '已发事项'],
+        excludeUrlPatterns: ['newColl', 'printForm.jsp'],
+      })) || oaMainPage;
+    if (mainWin && !mainWin.isClosed()) {
+      await mainWin.bringToFront().catch(() => {});
+      const sentInfo = await inspectOaSentList(ctx, mainWin, titleVal).catch(() => ({
+        found: false,
+        finished: false,
+        currentApprover: '',
+      }));
+      if (sentInfo.currentApprover) detectedApprover = sentInfo.currentApprover;
+    }
+  }
+
   const afterShot = !formPage.isClosed()
     ? await captureScreenshot(ctx, formPage, 'oa', 'oa_submitted')
     : undefined;
-  ctx.log('success', 'script', `致远 OA《${titleVal}》已按预设审批人员自动勾选推送，进入后台审批巡检`, afterShot);
+  const approverNote = detectedApprover ? `（当前待办人：${detectedApprover}）` : '';
+  ctx.log(
+    'success',
+    'script',
+    `致远 OA《${titleVal}》已按预设审批人员自动勾选推送${approverNote}，进入不间断自动巡检`,
+    afterShot
+  );
 
   return {
     outcome: 'submitted_awaiting_approval',
-    message: '致远 OA 请示审批已按预设审批领导自动勾选并真实发送！后台将自动巡检「待办工作（回流选下一节点人员）」与「已发事项（已结束导出 PDF）」。',
+    message: `致远 OA 请示审批已发送成功${approverNote}！系统将在后台不间断自动巡检「我的工作 → 待办工作（回流选下一节点）」与「已发事项（已结束导出 PDF）」。`,
     updatedCase: {
       oaTitle: titleVal,
       oaBody: bodyVal,
       oaFlow,
+      oaCurrentApprover: detectedApprover || oaFlow?.deputyLeaderNames?.[0] || undefined,
+      lastPollAt: new Date().toISOString(),
+      lastPollSummary: detectedApprover ? `已发送，当前待办人：${detectedApprover}` : '已发送，等待领导审批',
       applicantName: sysName || ctx.caseData.applicantName,
       applicantDept: sysDept || ctx.caseData.applicantDept,
       oaDate: sysDate || ctx.caseData.oaDate,
@@ -447,40 +604,82 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
 }
 
 /**
- * 巡检致远 OA 审批状态：
- * 1. 若流程回到了发起人自己的「待办事项」（发起者[协同] 节点），自动打开弹窗并按预设审批人（会签/分管校领导/院长/书记/空节点）多人勾选推进；
- * 2. 若在「已发事项」中看到该事项当前待办人为「已结束 / 已办结」，自动打开详情 → 点打印 → 捕获 printForm.jsp 弹窗 → 静默 CDP 导 PDF 归档！
+ * 巡检致远 OA 审批状态（支持误关窗口自动重开并聚焦）：
+ * 1. 自动识别或重新打开致远 OA 主窗口并置顶聚焦；
+ * 2. 先切至主界面「个人空间 → 我的工作 → 待办工作」检查该请示是否已回流到发起人待办（需要选择会签岗/分管校领导/院长/书记），
+ *    若命中则自动点开弹窗、点「提交/发送」并按预设多人并列领导自动勾选推送至下一节点；
+ * 3. 再检查「协同工作 → 已发事项」实时抓取「当前待办人」（如 侯阳青 / 林风人 / 已结束）；
+ *    若显示「已结束 / 已办结」，自动打开详情 → 点打印 → 捕获 printForm.jsp 弹窗 → 静默 CDP 导 PDF 归档！
  */
 export async function pollOaApprovalAndExport(
   ctx: PlaybookContext
-): Promise<{ approved: boolean; routedNextNode?: boolean; attachment?: AttachmentMeta; message: string }> {
-  const oaMain =
-    (await ctx.session.findBestWindow({
-      urlPatterns: ['seeyon/main.do', '/oa'],
-      contentKeywords: ['协同工作', '已发事项', '我的工作', '待办工作', '致远OA'],
-    })) || (await ctx.session.openSystem('oa')).page;
+): Promise<{
+  approved: boolean;
+  routedNextNode?: boolean;
+  currentApprover?: string;
+  attachment?: AttachmentMeta;
+  message: string;
+}> {
+  // 优先复用未关闭且在线的 OA 主窗口；若用户不小心关闭了 OA 标签页甚至关闭了浏览器，自动重开并聚焦！
+  let oaMain = await ctx.session.findBestWindow({
+    urlPatterns: ['seeyon/main.do', '/oa'],
+    contentKeywords: ['协同工作', '已发事项', '我的工作', '待办工作', '致远OA'],
+    excludeUrlPatterns: ['newColl', 'printForm.jsp', 'method=detail'],
+  });
 
-  if (!oaMain) {
-    return { approved: false, message: '未能连接到致远 OA 窗口' };
+  if (!oaMain || oaMain.isClosed() || (await ctx.session.isPageSessionExpired(oaMain))) {
+    const reopen = await ctx.session.openSystem('oa');
+    if (!reopen.ok || !reopen.page) {
+      return { approved: false, message: reopen.message || '未能重连致远 OA 窗口（如需扫码/校验码请先登录）' };
+    }
+    oaMain = reopen.page;
   }
 
-  const titleKey = (ctx.caseData.oaTitle || ctx.caseData.projectName).slice(0, 10);
+  await oaMain.bringToFront().catch(() => {});
+
+  const rawTitle = (ctx.caseData.oaTitle || ctx.caseData.projectName || '').replace(/^请示报告文件传阅单[-－—]?/, '').trim();
+  const titleKey = rawTitle.slice(0, 12);
   const rawFlow = ctx.caseData.oaFlow || ctx.memory.defaultOaFlow;
   const flow = rawFlow ? normalizeOaFlow(rawFlow) : undefined;
 
-  // 1. 穿透主文档与全部 iframe 检查是否回到发起人的「待办工作 / 待办事项」（即需要选择下一环节审批人）
+  // 1. 先检查 OA 主界面「我的工作 → 待办工作」（流程回到发起人选择下一环节会签/分管校领导的入口！）
+  const isHomeVisible = await oaMain
+    .evaluate(() => {
+      const txt = document.body?.innerText || '';
+      return txt.includes('我的工作') && txt.includes('待办工作');
+    })
+    .catch(() => false);
+
+  if (!isHomeVisible) {
+    // 尝试点击顶部「个人空间」返回主界面「我的工作」
+    const clickedHome = await ctx.agent.clickByTexts(oaMain, ['个人空间']).catch(() => false);
+    if (clickedHome) await safeSleep(700);
+  }
+
+  // 点击「待办工作」卡片刷新待办列表（如主界面存在该卡片）
+  await ctx.agent.clickByTexts(oaMain, ['待办工作']).catch(() => false);
+  await safeSleep(500);
+
   let returnedToInitiator = false;
   for (const frame of oaMain.frames().filter((f) => !f.isDetached())) {
     const hit = await frame
       .evaluate((key: string) => {
+        if (!key) return false;
         const bodyTxt = document.body?.innerText || '';
-        if (!/待办|发起者|协同/.test(bodyTxt)) return false;
-        const rows = Array.from(document.querySelectorAll('tr, .oa-item, .list-row, li'));
-        return rows.some(
-          (r) =>
-            (r.textContent || '').includes(key) &&
-            !/已结束|已办结|已通过|审批完结/.test(r.textContent || '')
-        );
+        // 确保是在待办工作区域，而不是已发事项列表
+        if (/已发事项/.test(bodyTxt) && /当前待办人/.test(bodyTxt) && !/我的工作/.test(bodyTxt)) {
+          return false;
+        }
+        if (!/待办工作|待办事项|发起者|我的工作/.test(bodyTxt)) return false;
+        const rows = Array.from(document.querySelectorAll<HTMLElement>('tr, .oa-item, .list-row, li, a'));
+        return rows.some((r) => {
+          const t = (r.innerText || r.textContent || '').trim();
+          return (
+            t.includes(key) &&
+            t.length <= 160 &&
+            !/已结束|已办结|已通过|审批完结/.test(t)
+          );
+        });
       }, titleKey)
       .catch(() => false);
     if (hit) {
@@ -494,11 +693,11 @@ export async function pollOaApprovalAndExport(
       oaMain,
       [titleKey],
       { urlPatterns: ['collaboration.do'], contentKeywords: ['提交', '处理', '校内请示报告'] },
-      5000
+      5500
     );
-    if (todoPopup && todoPopup !== oaMain) {
+    if (todoPopup && todoPopup !== oaMain && !todoPopup.isClosed()) {
       await ctx.agent.clickByTexts(todoPopup, ['提交', '同意', '发送']).catch(() => false);
-      await todoPopup.waitForTimeout(700);
+      await safeSleep(800);
       const nextPreferred = [
         ...(!flow.skipCountersign ? flow.countersignNames || [] : []),
         ...(flow.vicePresidentNames || []),
@@ -515,36 +714,24 @@ export async function pollOaApprovalAndExport(
         return {
           approved: false,
           routedNextNode: true,
-          message: `流程已回到发起人待办，机器人已按预设审批路线自动选定下一环节人员并提交`,
+          currentApprover: nextPreferred.slice(0, 3).join('、') || undefined,
+          message: `在「我的工作 → 待办工作」检测到流程已回流给您，机器人已按预设领导自动勾选并推送至下一节点（${nextPreferred.slice(0, 3).join('、') || '下一审批节点'}）！`,
         };
       }
     }
   }
 
-  // 2. 穿透主文档与全部 iframe 检查「已发事项」中该事项是否已结束（严格匹配同行文本中的「已结束 / 已办结 / 已通过」）
-  await ctx.agent.clickByTexts(oaMain, ['已发事项']).catch(() => false);
-  await oaMain.waitForTimeout(400);
+  // 2. 巡检「协同工作 → 已发事项」读取实时当前待办人，并判断是否「已结束」
+  const sentInfo = await inspectOaSentList(ctx, oaMain, titleKey);
 
-  let approved = false;
-  for (const frame of oaMain.frames().filter((f) => !f.isDetached())) {
-    const hitApproved = await frame
-      .evaluate((key: string) => {
-        const rows = Array.from(document.querySelectorAll('tr, .oa-item, .list-row'));
-        const hit = rows.find((r) => (r.textContent || '').includes(key));
-        if (hit) {
-          return /已结束|已办结|已通过|审批完结/.test(hit.textContent || '');
-        }
-        return /已办结|已通过|审批完结/.test(document.body?.innerText || '');
-      }, titleKey)
-      .catch(() => false);
-    if (hitApproved) {
-      approved = true;
-      break;
-    }
-  }
-
-  if (!approved) {
-    return { approved: false, message: '致远 OA 尚在领导审批中（待办人尚未显示「已结束」）' };
+  if (!sentInfo.finished) {
+    return {
+      approved: false,
+      currentApprover: sentInfo.currentApprover || undefined,
+      message: sentInfo.currentApprover
+        ? `致远 OA 审批中，当前待办人：${sentInfo.currentApprover}`
+        : '致远 OA 尚在领导审批中（当前待办人尚未显示「已结束」）',
+    };
   }
 
   // 3. 打开审批完结详情/打印弹窗（自动识别 window.open 新弹窗）并静默 CDP 导 PDF

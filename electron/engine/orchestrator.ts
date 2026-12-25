@@ -15,10 +15,12 @@ import {
   normalizeOaFlow,
   OaApprovalFlowConfig,
   parseCsvText,
+  parsePersonNameList,
   parseXlsxBuffer,
   PendingInteraction,
   ProcurementItem,
   RuleConfirmationInput,
+  SCHOOL_VICE_PRESIDENTS,
   STAGE_LABELS,
   WorkflowStageId,
 } from '../../packages/core';
@@ -114,6 +116,7 @@ function buildStageErrorInteraction(
  */
 export class WorkflowOrchestrator {
   private pollTimer: NodeJS.Timeout | null = null;
+  private isPolling = false;
   private runningCases = new Set<string>();
 
   constructor(
@@ -132,8 +135,14 @@ export class WorkflowOrchestrator {
   startApprovalPolling(): void {
     this.stopApprovalPolling();
     const settings = this.db.getSettings();
-    const ms = Math.max(1, settings.pollApprovalMinutes || 20) * 60 * 1000;
+    if (settings.autoPollEnabled === false) return;
+    const ms = Math.max(0.5, settings.pollApprovalMinutes || 1) * 60 * 1000;
     this.pollTimer = setInterval(() => {
+      if (this.isPolling) return;
+      const hasWaiting = this.db
+        .listCases()
+        .some((c) => c.stageStatus.oa === 'awaiting_approval' || c.stageStatus.procurement === 'awaiting_approval');
+      if (!hasWaiting) return;
       void this.pollAllWaitingApprovals();
     }, ms);
     this.pollTimer.unref?.();
@@ -234,8 +243,12 @@ export class WorkflowOrchestrator {
     // 1. 先解析上传的 .xlsx / .csv 工作簿，拿到精确的逐行物品列表
     const preParsed = await this.extractSpreadsheetItemsFromPaths(input.attachmentPaths || []);
 
+    const baseOaFlow = normalizeOaFlow(memory.defaultOaFlow);
+    const mergedOaFlow = input.oaFlow ? normalizeOaFlow(input.oaFlow) : baseOaFlow;
+
     const intake = await this.qwen.parseIntakeRequest({
       ...input,
+      oaFlow: mergedOaFlow,
       preParsedItems: preParsed.items.length > 0 ? preParsed.items : undefined,
       preParsedSummary: preParsed.summaryText || undefined,
       memoryProfile: memory,
@@ -251,18 +264,45 @@ export class WorkflowOrchestrator {
     const oaTitle = input.polishedOaTitle?.trim() || intake.oaTitle;
     const oaBody = input.polishedOaBody?.trim() || intake.oaBody;
     const applyReason = input.polishedApplyReason?.trim() || intake.applyReason;
-    const baseOaFlow = normalizeOaFlow(memory.defaultOaFlow);
-    const mergedOaFlow = input.oaFlow ? normalizeOaFlow(input.oaFlow) : baseOaFlow;
 
-    // 将用户填写的部门副职、部门主管、会签岗、分管校领导沉淀为默认记忆，下次不用重复填
-    if (
-      (mergedOaFlow.deputyLeaderNames?.length || 0) > 0 ||
-      (mergedOaFlow.deptHeadNames?.length || 0) > 0 ||
-      (mergedOaFlow.countersignNames?.length || 0) > 0 ||
-      (mergedOaFlow.vicePresidentNames?.length || 0) > 0
-    ) {
-      this.db.updateMemoryProfile({ defaultOaFlow: mergedOaFlow });
-    }
+    // 沉淀按岗位分类的历史常用人员、经费名称和供应商（供后续各表单一键点击蓝色历史标签选填）
+    this.db.recordOaFlowHistory(mergedOaFlow, {
+      fundingSource: intake.fundingSource || input.fundingChannelText,
+      supplierName: intake.supplierName || input.supplierText,
+    });
+
+    // 检查是否已在发起页预填了 OA 领导，过滤冗余单人审批人提问；对确实保留的领导/会签/校领导问题强制支持并列多选！
+    const hasConfiguredOaApprovers = Boolean(
+      mergedOaFlow.deputyLeaderName ||
+        mergedOaFlow.deptHeadName ||
+        (mergedOaFlow.countersignNames?.length || 0) > 0 ||
+        (mergedOaFlow.vicePresidentNames?.length || 0) > 0
+    );
+    const normalizedQuestions = (intake.missingQuestions || [])
+      .filter((q) => {
+        const isOaApproverQ = /OA审批人|审批人姓名|主签人|reviewerName/i.test(`${q.fieldKey} ${q.label} ${q.question}`);
+        if (isOaApproverQ && hasConfiguredOaApprovers) return false;
+        return true;
+      })
+      .map((q) => {
+        const isLeaderQ = /审批|领导|会签|审核|reviewer|approver|leader/i.test(`${q.fieldKey} ${q.label} ${q.question}`);
+        if (!isLeaderQ) return q;
+        const memHist = this.db.getMemoryProfile().oaHistory;
+        const mergedOpts = Array.from(
+          new Set([
+            ...(q.options || []),
+            ...(memHist?.countersigners || []),
+            ...SCHOOL_VICE_PRESIDENTS,
+            ...(memHist?.deputyLeaders || []),
+            ...(memHist?.deptHeads || []),
+          ])
+        ).filter(Boolean);
+        return {
+          ...q,
+          allowMultiple: true,
+          options: mergedOpts,
+        };
+      });
 
     const total = intake.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
     const created = createEmptyCase({
@@ -307,7 +347,7 @@ export class WorkflowOrchestrator {
         questions: gap.questions,
         createdAt: new Date().toISOString(),
       };
-    } else if (intake.missingQuestions.some((q) => q.required)) {
+    } else if (normalizedQuestions.some((q) => q.required)) {
       created.pendingInteraction = {
         id: `intake_q_${Date.now()}`,
         caseId: created.id,
@@ -315,7 +355,7 @@ export class WorkflowOrchestrator {
         stage: 'intake',
         title: '有几项关键信息确认后即可全自动办理',
         description: intake.aiSummary,
-        questions: intake.missingQuestions,
+        questions: normalizedQuestions,
         createdAt: new Date().toISOString(),
       };
     }
@@ -402,7 +442,15 @@ export class WorkflowOrchestrator {
       const normalized = normalizeOaFlow(patch.oaFlow);
       current.oaFlow = normalized;
       current.reviewerName = normalized.deputyLeaderNames?.[0] || current.reviewerName;
-      this.db.updateMemoryProfile({ defaultOaFlow: normalized });
+      this.db.recordOaFlowHistory(normalized, {
+        fundingSource: current.fundingSource,
+        supplierName: current.supplierName,
+      });
+    } else if (patch.fundingChannelText || patch.supplierText) {
+      this.db.recordOaFlowHistory(undefined, {
+        fundingSource: current.fundingSource,
+        supplierName: current.supplierName,
+      });
     }
 
     const total = current.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
@@ -597,6 +645,24 @@ export class WorkflowOrchestrator {
       } else {
         current.extraFields[k] = v;
       }
+      // 若回答的是并列审批人/分管校领导/会签岗领导，自动拆解并同步进 oaFlow
+      if (/reviewer|approver|leader|审批|会签|领导/i.test(k)) {
+        const names = parsePersonNameList(v);
+        if (names.length > 0) {
+          const flow = normalizeOaFlow(current.oaFlow);
+          const vps = names.filter((n) => SCHOOL_VICE_PRESIDENTS.includes(n));
+          const others = names.filter((n) => !SCHOOL_VICE_PRESIDENTS.includes(n));
+          if (vps.length > 0) {
+            flow.vicePresidentNames = Array.from(new Set([...(flow.vicePresidentNames || []), ...vps]));
+          }
+          if (others.length > 0) {
+            flow.countersignNames = Array.from(new Set([...(flow.countersignNames || []), ...others]));
+            flow.skipCountersign = false;
+          }
+          current.oaFlow = normalizeOaFlow(flow);
+          this.db.recordOaFlowHistory(current.oaFlow);
+        }
+      }
     }
 
     this.db.enrichMemoryFromCollected({
@@ -654,7 +720,7 @@ export class WorkflowOrchestrator {
       if (options.oaSubmitEdits.oaFlow) {
         const normalized = normalizeOaFlow(options.oaSubmitEdits.oaFlow);
         current.oaFlow = normalized;
-        this.db.updateMemoryProfile({ defaultOaFlow: normalized });
+        this.db.recordOaFlowHistory(normalized);
       }
       this.db.upsertCase(current);
     }
@@ -793,69 +859,97 @@ export class WorkflowOrchestrator {
     }
   }
 
-  async pollAllWaitingApprovals(): Promise<{ checked: number; advanced: string[] }> {
-    const cases = this.db.listCases();
-    let checked = 0;
-    const advanced: string[] = [];
+  async pollAllWaitingApprovals(): Promise<{ checked: number; advanced: string[]; summaries?: string[] }> {
+    if (this.isPolling) {
+      return { checked: 0, advanced: [], summaries: ['上一轮巡检仍在进行中'] };
+    }
+    this.isPolling = true;
+    try {
+      const cases = this.db.listCases();
+      let checked = 0;
+      const advanced: string[] = [];
+      const summaries: string[] = [];
 
-    for (const c of cases) {
-      if (this.runningCases.has(c.id)) continue;
-      const waitingStage = (['oa', 'procurement'] as WorkflowStageId[]).find(
-        (s) => c.stageStatus[s] === 'awaiting_approval'
-      );
-      if (!waitingStage) continue;
-      checked++;
+      for (const c of cases) {
+        if (this.runningCases.has(c.id)) continue;
+        const waitingStage = (['oa', 'procurement'] as WorkflowStageId[]).find(
+          (s) => c.stageStatus[s] === 'awaiting_approval'
+        );
+        if (!waitingStage) continue;
+        checked++;
 
-      const plan = this.getCasePlan(c);
-      const ctx: PlaybookContext = {
-        db: this.db,
-        archive: this.archive,
-        session: this.session,
-        agent: this.agent,
-        caseData: c,
-        plan,
-        memory: this.db.getMemoryProfile(),
-        learnedRules: this.db.listLearnedRules(),
-        submitPolicy: this.db.getSettings().stageSubmitPolicy[waitingStage],
-        log: (level, track, message, screenshotPath) => {
-          this.db.appendLog({ caseId: c.id, stage: waitingStage, level, track, message, screenshotPath });
-        },
-      };
+        const plan = this.getCasePlan(c);
+        const ctx: PlaybookContext = {
+          db: this.db,
+          archive: this.archive,
+          session: this.session,
+          agent: this.agent,
+          caseData: c,
+          plan,
+          memory: this.db.getMemoryProfile(),
+          learnedRules: this.db.listLearnedRules(),
+          submitPolicy: this.db.getSettings().stageSubmitPolicy[waitingStage],
+          log: (level, track, message, screenshotPath) => {
+            this.db.appendLog({ caseId: c.id, stage: waitingStage, level, track, message, screenshotPath });
+          },
+        };
 
-      if (waitingStage === 'oa') {
-        const res = await pollOaApprovalAndExport(ctx);
-        if (res.routedNextNode) {
-          this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'info', track: 'script', message: res.message });
-          this.emit({ type: 'notification', caseId: c.id, message: res.message });
-          this.emit({ type: 'case_updated', caseId: c.id });
-        } else if (res.approved) {
-          c.stageStatus.oa = 'done';
-          this.db.upsertCase(c);
-          this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
-          advanced.push(c.id);
-          this.emit({ type: 'notification', caseId: c.id, message: res.message });
-          this.emit({ type: 'case_updated', caseId: c.id });
-        }
-      } else if (waitingStage === 'procurement') {
-        const res = await pollProcurementApprovalAndExport(ctx);
-        if (res.approved) {
-          c.stageStatus.procurement = 'done';
-          if (res.trackingNo) c.procurementTrackingNo = res.trackingNo;
-          this.db.upsertCase(c);
-          this.db.appendLog({
-            caseId: c.id,
-            stage: 'procurement',
-            level: 'success',
-            track: 'script',
-            message: res.message,
-          });
-          advanced.push(c.id);
-          this.emit({ type: 'notification', caseId: c.id, message: res.message });
-          this.emit({ type: 'case_updated', caseId: c.id });
+        const nowIso = new Date().toISOString();
+
+        if (waitingStage === 'oa') {
+          const res = await pollOaApprovalAndExport(ctx);
+          c.lastPollAt = nowIso;
+          c.lastPollSummary = res.message;
+          if (res.currentApprover) c.oaCurrentApprover = res.currentApprover;
+          summaries.push(`${c.shortName || c.projectName}：${res.message}`);
+
+          if (res.routedNextNode) {
+            this.db.upsertCase(c);
+            this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
+            this.emit({ type: 'notification', caseId: c.id, message: res.message });
+            this.emit({ type: 'case_updated', caseId: c.id });
+          } else if (res.approved) {
+            c.stageStatus.oa = 'done';
+            c.oaCurrentApprover = '已结束';
+            this.db.upsertCase(c);
+            this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
+            advanced.push(c.id);
+            this.emit({ type: 'notification', caseId: c.id, message: res.message });
+            this.emit({ type: 'case_updated', caseId: c.id });
+          } else {
+            this.db.upsertCase(c);
+            this.emit({ type: 'case_updated', caseId: c.id });
+          }
+        } else if (waitingStage === 'procurement') {
+          const res = await pollProcurementApprovalAndExport(ctx);
+          c.lastPollAt = nowIso;
+          c.lastPollSummary = res.message;
+          summaries.push(`${c.shortName || c.projectName}：${res.message}`);
+
+          if (res.approved) {
+            c.stageStatus.procurement = 'done';
+            if (res.trackingNo) c.procurementTrackingNo = res.trackingNo;
+            this.db.upsertCase(c);
+            this.db.appendLog({
+              caseId: c.id,
+              stage: 'procurement',
+              level: 'success',
+              track: 'script',
+              message: res.message,
+            });
+            advanced.push(c.id);
+            this.emit({ type: 'notification', caseId: c.id, message: res.message });
+            this.emit({ type: 'case_updated', caseId: c.id });
+          } else {
+            this.db.upsertCase(c);
+            this.emit({ type: 'case_updated', caseId: c.id });
+          }
         }
       }
-    }
 
-    return { checked, advanced };
+      return { checked, advanced, summaries };
+    } finally {
+      this.isPolling = false;
+    }
   }
 }

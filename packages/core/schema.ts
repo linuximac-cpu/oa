@@ -152,6 +152,8 @@ export interface MissingFieldQuestion {
   options?: string[];
   defaultValue?: string;
   required: boolean;
+  /** 是否允许并列多选（如多位会签岗领导、多位分管校领导） */
+  allowMultiple?: boolean;
   stage?: WorkflowStageId;
 }
 
@@ -409,8 +411,12 @@ export interface CaseData {
   oaBody: string;
   oaDate: string;
   oaTrackingId?: string;
-  /** 致远 OA 多节点审批流人员配置（部门副职/部门主管/会签/分管校领导/院长/书记） */
+  /** 致远 OA 多节点审批流人员配置（部门副职/部门主管单人，会签/分管校领导支持并列多人） */
   oaFlow?: OaApprovalFlowConfig;
+  /** 后台/手动巡检实时采集的当前待办人姓名（如「侯阳青」「林风人」「已结束」） */
+  oaCurrentApprover?: string;
+  lastPollAt?: string;
+  lastPollSummary?: string;
   supplierName: string;
   supplierContact: string;
   supplierPhone: string;
@@ -463,6 +469,15 @@ export interface AssetPrefsPreset {
   storageLocation: string;
 }
 
+export interface OaPersonHistory {
+  deputyLeaders: string[];
+  deptHeads: string[];
+  countersigners: string[];
+  vicePresidents: string[];
+  presidents: string[];
+  secretaries: string[];
+}
+
 export interface UserMemoryProfile {
   employeeNo: string;
   applicantName: string;
@@ -472,6 +487,11 @@ export interface UserMemoryProfile {
   fundingCards: FundingCardPreset[];
   reviewers: string[];
   defaultOaFlow?: OaApprovalFlowConfig;
+  /** 按岗位分类的历史常用人员库（供各环节点击蓝色历史标签一键选填） */
+  oaHistory?: OaPersonHistory;
+  /** 历史常用经费名称与供应商名称（供发起页及后续表单一键点击选填） */
+  fundingSourcesHistory?: string[];
+  supplierNamesHistory?: string[];
   assetPrefs: AssetPrefsPreset;
   buyerNameKeyword: string;
 }
@@ -509,6 +529,8 @@ export interface AppSettings {
   archiveRootDir: string;
   keepAliveMinutes: number;
   pollApprovalMinutes: number;
+  /** 是否启用后台不间断自动巡检审批进度与回流待办（默认 true） */
+  autoPollEnabled?: boolean;
   /** false = 可视浏览器窗口（推荐观察/接管），true = 静默无头运行 */
   headlessMode: boolean;
   chromeExecutablePath: string;
@@ -583,7 +605,8 @@ export function createDefaultSettings(archiveRootDir = ''): AppSettings {
     hasSsoPassword: false,
     archiveRootDir,
     keepAliveMinutes: 8,
-    pollApprovalMinutes: 20,
+    pollApprovalMinutes: 1,
+    autoPollEnabled: true,
     headlessMode: false,
     chromeExecutablePath: '',
     llm: {
@@ -630,6 +653,17 @@ export function createDefaultSettings(archiveRootDir = ''): AppSettings {
   };
 }
 
+export function createDefaultOaHistory(): OaPersonHistory {
+  return {
+    deputyLeaders: [],
+    deptHeads: [],
+    countersigners: [],
+    vicePresidents: [],
+    presidents: [],
+    secretaries: [],
+  };
+}
+
 export function createDefaultMemoryProfile(): UserMemoryProfile {
   return {
     employeeNo: '',
@@ -640,6 +674,9 @@ export function createDefaultMemoryProfile(): UserMemoryProfile {
     fundingCards: [],
     reviewers: [],
     defaultOaFlow: createDefaultOaFlow(),
+    oaHistory: createDefaultOaHistory(),
+    fundingSourcesHistory: [],
+    supplierNamesHistory: [],
     assetPrefs: {
       useDept: '信息工程学院',
       eduCategoryCode: '',

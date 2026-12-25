@@ -84,32 +84,64 @@ export class SessionManager {
 
   async ensureBrowser(): Promise<BrowserContext> {
     if (this.context && this.browser?.isConnected()) {
-      return this.context;
+      try {
+        // 检测 context 是否仍存活（macOS 上关闭全部窗口后 browser 可能仍连接但 context 已关闭）
+        this.context.pages();
+        return this.context;
+      } catch {
+        this.context = null;
+        this.portalPage = null;
+        this.systemPages.clear();
+      }
     }
 
     const settings = this.db.getSettings();
-    const executablePath = detectSystemChromePath(settings.chromeExecutablePath);
-    if (!executablePath) {
-      throw new Error(
-        '未在本机找到 Chrome 或 Edge 浏览器。请在「一次配置」中指定 Chrome 可执行文件路径，或先安装 Google Chrome。'
-      );
+    if (!this.browser || !this.browser.isConnected()) {
+      const executablePath = detectSystemChromePath(settings.chromeExecutablePath);
+      if (!executablePath) {
+        throw new Error(
+          '未在本机找到 Chrome 或 Edge 浏览器。请在「一次配置」中指定 Chrome 可执行文件路径，或先安装 Google Chrome。'
+        );
+      }
+
+      this.browser = await chromium.launch({
+        executablePath,
+        headless: settings.headlessMode,
+        args: [
+          '--disable-blink-features=AutomationControlled',
+          '--no-first-run',
+          '--no-default-browser-check',
+          ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+        ],
+      });
+      this.browser.on('disconnected', () => {
+        this.browser = null;
+        this.context = null;
+        this.portalPage = null;
+        this.systemPages.clear();
+      });
     }
 
-    this.browser = await chromium.launch({
-      executablePath,
-      headless: settings.headlessMode,
-      args: [
-        '--disable-blink-features=AutomationControlled',
-        '--no-first-run',
-        '--no-default-browser-check',
-        ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
-      ],
-    });
+    try {
+      this.context = await this.browser.newContext({
+        viewport: { width: 1366, height: 860 },
+        acceptDownloads: true,
+        ignoreHTTPSErrors: true,
+      });
+    } catch {
+      // 如果旧浏览器进程已不可新建上下文，重新启动新浏览器实例
+      await this.browser.close().catch(() => {});
+      this.browser = null;
+      return this.ensureBrowser();
+    }
 
-    this.context = await this.browser.newContext({
-      viewport: { width: 1366, height: 860 },
-      acceptDownloads: true,
-      ignoreHTTPSErrors: true,
+    const activeCtx = this.context;
+    activeCtx.on('close', () => {
+      if (this.context === activeCtx) {
+        this.context = null;
+        this.portalPage = null;
+        this.systemPages.clear();
+      }
     });
 
     // 在可视窗口模式下，用户于自动化浏览器内点击「下载」复核附件时，自动将其按真实文件名保存到系统「下载」夹（避免落入 Playwright 临时目录引发误判）
@@ -544,7 +576,7 @@ export class SessionManager {
       this.systemPages.delete(system);
     }
 
-    // 优先复用浏览器里已打开（含经办人手动点开）的对应系统窗口或弹窗
+    // 优先复用浏览器里已打开（含经办人手动点开）的对应系统主窗口（OA 排除临时新建/打印弹窗）
     if (this.context) {
       const settingsNow = this.db.getSettings();
       const entryNow = settingsNow.portalSystems.find((s) => s.system === system);
@@ -552,10 +584,12 @@ export class SessionManager {
         const alreadyOpen = await this.findBestWindow({
           urlPatterns: [entryNow.directUrlHint],
           contentKeywords: entryNow.iconAliases.slice(0, 3),
+          excludeUrlPatterns: system === 'oa' ? ['newColl', 'printForm.jsp', 'method=detail'] : undefined,
         });
         if (alreadyOpen && !(await this.isPageSessionExpired(alreadyOpen))) {
           this.systemPages.set(system, alreadyOpen);
           this.lastActivityAt = Date.now();
+          await alreadyOpen.bringToFront().catch(() => {});
           return { ok: true, message: `已自动识别并切换到打开中的 ${entryNow.displayName} 窗口`, page: alreadyOpen };
         }
       }
@@ -855,10 +889,29 @@ export class SessionManager {
   }
 
   async bringBrowserToFront(system?: PortalSystemId): Promise<boolean> {
-    const target = (system && this.systemPages.get(system)) || this.portalPage;
-    if (!target || target.isClosed()) return false;
-    await target.bringToFront().catch(() => {});
-    return true;
+    if (system) {
+      const opened = await this.openSystem(system).catch(() => null);
+      if (opened?.page && !opened.page.isClosed()) {
+        await opened.page.bringToFront().catch(() => {});
+        return true;
+      }
+    }
+    const preferred =
+      (system && this.systemPages.get(system)) ||
+      this.systemPages.get('oa') ||
+      this.portalPage;
+    if (preferred && !preferred.isClosed()) {
+      await preferred.bringToFront().catch(() => {});
+      return true;
+    }
+    if (this.context) {
+      const livePages = this.context.pages().filter((p) => !p.isClosed() && p.url() !== 'about:blank');
+      if (livePages.length > 0) {
+        await livePages[livePages.length - 1].bringToFront().catch(() => {});
+        return true;
+      }
+    }
+    return false;
   }
 
   getSessionSummary(): {

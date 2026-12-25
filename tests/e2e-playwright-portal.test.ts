@@ -977,4 +977,324 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 45000);
+
+  it('v1.0.4 致远 OA 发送后弹窗立即 window.close() 绝不误报受阻 + 实时回读已发事项待办人 + 误关 OA 窗口自动重开聚焦 + 检测「我的工作→待办工作」回流并自动并列推送会签岗 + 关键信息并列多选写回 oaFlow', async () => {
+    let phase: 'draft' | 'at_deputy' | 'returned_to_me' | 'at_countersign' | 'finished' = 'draft';
+    let sentTitle = '';
+    let sentDeputy: string[] = [];
+    let routedCountersigners: string[] = [];
+
+    const srv = http.createServer((req, res) => {
+      const reqUrl = req.url || '/';
+
+      if (reqUrl === '/login') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <form method="POST" action="/do-login">
+            <input name="username" placeholder="请输入学号/工号" />
+            <input type="password" name="password" placeholder="请输入密码" />
+            <button type="submit">登 录</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/do-login') {
+        res.writeHead(302, { Location: '/portal' });
+        res.end();
+        return;
+      }
+      if (reqUrl === '/portal') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body><a href="/seeyon/main.do?method=main" target="_blank">协同办公</a></body></html>`);
+        return;
+      }
+      if (reqUrl.startsWith('/seeyon/main.do')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>致远OA协同办公</title></head><body>
+          <header>
+            <a href="#" onclick="document.getElementById('main_frame').src='/seeyon/home'">个人空间</a>
+            <a href="#" onclick="document.getElementById('main_frame').src='/seeyon/sent-list'">协同工作</a>
+            <a href="#" onclick="document.getElementById('main_frame').src='/seeyon/sent-list'">已发事项</a>
+          </header>
+          <iframe id="main_frame" src="/seeyon/home" style="width:100%;height:500px;"></iframe>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/seeyon/home') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        const todoHtml =
+          phase === 'returned_to_me'
+            ? `<tr><td><a href="#" onclick="window.open('/seeyon/collaboration/collaboration.do?method=todoDeal', '_blank')">${sentTitle}</a></td><td>回流待选会签</td></tr>`
+            : `<tr><td colspan="2">暂无待办</td></tr>`;
+        res.end(`<!doctype html><html><body>
+          <section>
+            <h3>我的工作</h3>
+            <div><a href="/seeyon/home">待办工作</a> | <span>跟踪事项</span> | <span>待发事项</span></div>
+            <table><tbody>${todoHtml}</tbody></table>
+          </section>
+          <section>
+            <h3>我的模板</h3>
+            <span onclick="window.open('/seeyon/collaboration/collaboration.do?method=newColl&from=templateNewColl', '_blank')">请示报告文件传阅单</span>
+          </section>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/seeyon/sent-list') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        const approverCell =
+          phase === 'at_deputy'
+            ? '侯阳青'
+            : phase === 'returned_to_me'
+              ? '经办人'
+              : phase === 'at_countersign'
+                ? routedCountersigners.join('、')
+                : phase === 'finished'
+                  ? '已结束'
+                  : '';
+        const rowHtml = sentTitle
+          ? `<tr><td><a href="#" onclick="window.open('/seeyon/collaboration/collaboration.do?method=detail', '_blank')">请示报告文件传阅单-${sentTitle}</a></td><td>2026-12-25 10:21</td><td>${approverCell}</td></tr>`
+          : '';
+        res.end(`<!doctype html><html><body>
+          <h4>已发事项</h4>
+          <table><thead><tr><th>标题</th><th>发起时间</th><th>当前待办人</th></tr></thead><tbody>${rowHtml}</tbody></table>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl.startsWith('/seeyon/collaboration/collaboration.do?method=newColl')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>请示报告文件传阅单</title></head><body>
+          <div>
+            <button id="btn_send" type="button" onclick="document.getElementById('l1_modal').style.display='block'">发送</button>
+          </div>
+          <h2>校内请示报告文件传阅单</h2>
+          <table>
+            <tr><td>文件标题</td><td><input id="t" /></td></tr>
+            <tr><td>正文</td><td><textarea id="b"></textarea></td></tr>
+          </table>
+          <div id="l1_modal" role="dialog" style="display:none; z-index:100; position:fixed; inset:40px; background:#fff; border:1px solid #ccc; padding:16px;">
+            <h3>选择节点执行人</h3>
+            <div>分支和人员选项</div>
+            <table>
+              <tr>
+                <td><input type="checkbox" id="chk_deputy" checked /></td>
+                <td>发起者部门主管(副职) [审批] 手动选择分支</td>
+                <td>执行人：<input id="pick_trigger" type="text" readonly value="<点击此处选择人员>" onclick="document.getElementById('l2_modal').style.display='block'" /></td>
+              </tr>
+            </table>
+            <button id="l1_ok" type="button" onclick="
+              fetch('/api/send-and-close', {
+                method:'POST',
+                body: JSON.stringify({
+                  title: document.getElementById('t').value,
+                  executors: window._chosen || []
+                })
+              }).then(() => {
+                // 真实致远 OA 发送成功后立即 window.close() 关闭弹窗！
+                window.close();
+              });
+            ">确定</button>
+          </div>
+          <div id="l2_modal" role="dialog" style="display:none; z-index:200; position:fixed; inset:80px; background:#fff; border:2px solid #2563eb; padding:16px;">
+            <h3>选择节点执行人</h3>
+            <div style="display:flex; gap:12px;">
+              <div><div>备选项</div><select id="left_c" multiple size="5">
+                <option value="p1">侯阳青(信息工程学院--副院长)</option>
+                <option value="p2">陈洁(信息工程学院--院长)</option>
+              </select></div>
+              <div><button type="button" onclick="
+                const l = document.getElementById('left_c');
+                const r = document.getElementById('right_c');
+                for (const o of Array.from(l.selectedOptions)) { r.appendChild(o.cloneNode(true)); o.remove(); }
+              ">→</button></div>
+              <div><div>已选项</div><select id="right_c" multiple size="5"></select></div>
+            </div>
+            <button type="button" onclick="
+              window._chosen = Array.from(document.getElementById('right_c').options).map(o => o.text);
+              document.getElementById('pick_trigger').value = window._chosen.join('、');
+              document.getElementById('l2_modal').style.display='none';
+            ">确定</button>
+          </div>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl.startsWith('/seeyon/collaboration/collaboration.do?method=todoDeal')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>校内请示报告文件传阅单</title></head><body>
+          <h2>校内请示报告文件传阅单</h2>
+          <button type="button" onclick="document.getElementById('cs_l1').style.display='block'">提交</button>
+          <div id="cs_l1" role="dialog" style="display:none; z-index:100; position:fixed; inset:40px; background:#fff; border:1px solid #ccc; padding:16px;">
+            <h3>选择节点执行人</h3>
+            <div>分支和人员选项</div>
+            <table>
+              <tr>
+                <td><input type="checkbox" id="chk_cs" checked /></td>
+                <td>会签岗 [会签] (多人执行) 手动选择分支</td>
+                <td>执行人：<input id="cs_trigger" type="text" readonly value="<点击此处选择人员>" onclick="document.getElementById('cs_l2').style.display='block'" /></td>
+              </tr>
+            </table>
+            <button type="button" onclick="
+              fetch('/api/route-countersign', {
+                method:'POST',
+                body: JSON.stringify({ executors: window._csChosen || [] })
+              }).then(() => { window.close(); });
+            ">确定</button>
+          </div>
+          <div id="cs_l2" role="dialog" style="display:none; z-index:200; position:fixed; inset:80px; background:#fff; border:2px solid #2563eb; padding:16px;">
+            <h3>选择节点执行人</h3>
+            <div style="display:flex; gap:12px;">
+              <div><div>备选项</div><select id="cs_left" multiple size="5">
+                <option value="c1">陈洁(信息工程学院)</option>
+                <option value="c2">彭胜敏(实训中心)</option>
+                <option value="c3">其他人员</option>
+              </select></div>
+              <div><button type="button" onclick="
+                const l = document.getElementById('cs_left');
+                const r = document.getElementById('cs_right');
+                for (const o of Array.from(l.selectedOptions)) { r.appendChild(o.cloneNode(true)); o.remove(); }
+              ">→</button></div>
+              <div><div>已选项</div><select id="cs_right" multiple size="5"></select></div>
+            </div>
+            <button type="button" onclick="
+              window._csChosen = Array.from(document.getElementById('cs_right').options).map(o => o.text);
+              document.getElementById('cs_trigger').value = window._csChosen.join('、');
+              document.getElementById('cs_l2').style.display='none';
+            ">确定</button>
+          </div>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/api/send-and-close') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          const d = JSON.parse(body || '{}');
+          sentTitle = d.title || '';
+          sentDeputy = d.executors || [];
+          phase = 'at_deputy';
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+      if (reqUrl === '/api/route-countersign') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          const d = JSON.parse(body || '{}');
+          routedCountersigners = (d.executors || []).map((s: string) => s.replace(/\(.*$/, ''));
+          phase = 'at_countersign';
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+      if (reqUrl.startsWith('/seeyon/collaboration/collaboration.do?method=detail')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body><h2>校内请示报告文件传阅单</h2><button type="button" onclick="window.open('/seeyon/printForm.jsp','_blank')">打印</button></body></html>`);
+        return;
+      }
+      if (reqUrl === '/seeyon/printForm.jsp') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body><h2>校内请示报告文件传阅单（已结束）</h2><p>${sentTitle}</p></body></html>`);
+        return;
+      }
+      res.writeHead(404);
+      res.end('404');
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address();
+    const base = addr && typeof addr === 'object' ? `http://127.0.0.1:${addr.port}` : '';
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-seeyon-v104-'));
+    const db = new LocalDb(dir, path.join(dir, '归档'));
+    const secrets = new SecretStore(dir);
+    db.updateSettings({ ssoLoginUrl: `${base}/login`, ssoUsername: '2026008', headlessMode: true });
+    secrets.setSecret('ssoPassword', 'pass123');
+
+    const archive = new ArchiveManager(db, {
+      templatesDir: path.resolve('packages/core/templates'),
+      pdfJsDir: path.resolve('public/pdfjs'),
+    });
+    const qwen = new QwenClient(() => ({ llm: db.getSettings().llm, apiKey: '' }));
+    const sess = new SessionManager(db, secrets);
+    const agent = new PageAgent(db, qwen);
+    const orch = new WorkflowOrchestrator(db, archive, qwen, sess, agent);
+
+    try {
+      // 1. 发起事项并测试关键信息确认卡并列多选写回 oaFlow
+      const created = await orch.createCaseFromIntake({
+        userRequest: '采购实训室安全与秩序管理设施',
+        fundingChannelText: '实训中心专项经费',
+        isOwnDeptFunding: false,
+        polishedProjectName: '实训室安全秩序设施采购',
+        polishedShortName: '实训室安全设施',
+        polishedOaTitle: '信息工程学院关于采购实训室安全秩序设施的请示报告',
+        polishedOaBody: '各位领导：拟采购实训室安全与秩序管理设施一批，特此请示。',
+        oaFlow: {
+          deputyLeaderNames: ['侯阳青'],
+          deputyLeaderName: '侯阳青',
+          skipDeputyLeader: false,
+          deptHeadNames: ['陈洁'],
+          deptHeadName: '陈洁',
+          countersignNames: ['陈洁', '彭胜敏'],
+          countersignName: '陈洁、彭胜敏',
+          skipCountersign: false,
+          vicePresidentNames: ['张兰英'],
+          vicePresidentName: '张兰英',
+          needPresidentApproval: false,
+          needSecretaryApproval: false,
+        },
+      });
+      const cid = created.caseData.id;
+
+      // 模拟用户在「关键信息确认卡」上并列多选了两位分管校领导 + 会签人
+      await orch.resolveMissingFields(cid, {
+        reviewerName: '张兰英、陈伟、彭胜敏',
+      });
+      const afterFields = db.getCase(cid)!;
+      expect(afterFields.oaFlow?.vicePresidentNames).toEqual(expect.arrayContaining(['张兰英', '陈伟']));
+      expect(afterFields.oaFlow?.countersignNames).toEqual(expect.arrayContaining(['陈洁', '彭胜敏']));
+
+      // 2. 首次推进 OA 停在 L3 核对，随后确认发送；弹窗立即 window.close()，绝不能误报受阻！
+      const review = await orch.advanceCase(cid);
+      expect(review.result.outcome).toBe('needs_submit_confirm');
+
+      const sent = await orch.advanceCase(cid, { forceSubmitCurrentStage: true });
+      expect(sent.result.outcome).toBe('submitted_awaiting_approval');
+      expect(sentDeputy.some((s) => s.includes('侯阳青'))).toBe(true);
+      expect(db.getCase(cid)?.stageStatus.oa).toBe('awaiting_approval');
+      expect(db.getCase(cid)?.oaCurrentApprover).toBe('侯阳青');
+
+      // 3. 模拟用户不小心关闭了致远 OA 主窗口！
+      const openOaWin = await sess.findBestWindow({ urlPatterns: ['seeyon/main.do'] });
+      expect(openOaWin).not.toBeNull();
+      await openOaWin!.close();
+
+      // 4. 后台自动巡检：应自动重新打开 OA 窗口，读取「已发事项」中的当前待办人「侯阳青」
+      const pollWait = await orch.pollAllWaitingApprovals();
+      expect(pollWait.checked).toBe(1);
+      expect(pollWait.advanced.length).toBe(0);
+      expect(db.getCase(cid)?.oaCurrentApprover).toBe('侯阳青');
+      expect(db.getCase(cid)?.lastPollAt).toBeTruthy();
+
+      // 5. 模拟侯阳青审批完毕、流程回流到 OA 首页「我的工作 → 待办工作」，再次巡检自动并列勾选会签岗「陈洁、彭胜敏」推送！
+      phase = 'returned_to_me';
+      const pollRoute = await orch.pollAllWaitingApprovals();
+      expect(pollRoute.checked).toBe(1);
+      expect(routedCountersigners).toEqual(expect.arrayContaining(['陈洁', '彭胜敏']));
+      expect(phase).toBe('at_countersign');
+
+      // 6. 模拟全部审批完结（「已结束」），再次巡检自动静默导出 PDF 并推进完成！
+      phase = 'finished';
+      const pollDone = await orch.pollAllWaitingApprovals();
+      expect(pollDone.advanced).toContain(cid);
+      expect(db.getCase(cid)?.stageStatus.oa).toBe('done');
+      expect(db.listAttachments(cid).some((a) => a.kind === 'oa_approval_pdf')).toBe(true);
+    } finally {
+      await sess.close();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
 });

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, FileText, FileUp, Image as ImageIcon, Save, Sparkles, Trash2, Users, Wand2, X } from 'lucide-react';
 import { createDefaultOaFlow, OaApprovalFlowConfig, UserMemoryProfile } from '../../packages/core';
-import { OaFlowEditor } from '../components/OaFlowEditor';
+import { HistoryRemoveBucket, OaFlowEditor } from '../components/OaFlowEditor';
 import { CaseDetailResponse, PolishDraftResponse } from '../types/bridge';
 
 interface NewCasePageProps {
@@ -13,6 +13,7 @@ interface NewCasePageProps {
   onCancelEdit?: () => void;
   onOpenPath?: (p: string) => Promise<void>;
   onDeleteAttachment?: (caseId: string, attachmentId: string) => Promise<void>;
+  onRemoveHistoryItem?: (bucket: HistoryRemoveBucket, value: string) => Promise<void>;
   onPickFiles: (kind: 'images' | 'attachments') => Promise<string[]>;
   onSavePastedImage: (base64: string, ext?: string) => Promise<string | null>;
   onPolishDraft: (payload: {
@@ -95,6 +96,7 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
   onCancelEdit,
   onOpenPath,
   onDeleteAttachment,
+  onRemoveHistoryItem,
   onPickFiles,
   onSavePastedImage,
   onPolishDraft,
@@ -543,6 +545,53 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
               onChange={(e) => setFundingChannelText(e.target.value)}
               placeholder="例如：信息工程学院日常办公经费 / 实训条件建设经费"
             />
+            {(() => {
+              const histFunds = Array.from(
+                new Set([
+                  ...(memoryProfile.fundingSourcesHistory || []),
+                  ...memoryProfile.fundingCards.map((c) => c.fundName),
+                ])
+              ).filter(Boolean);
+              if (histFunds.length === 0) return null;
+              return (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4, alignItems: 'center' }}>
+                  <span style={{ fontSize: 11, color: '#64748b' }}>历史快捷选填：</span>
+                  {histFunds.slice(0, 8).map((f) => {
+                    const sel = fundingChannelText.trim() === f;
+                    return (
+                      <span
+                        key={f}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          borderRadius: 999,
+                          padding: '2px 8px',
+                          fontSize: 12,
+                          cursor: 'pointer',
+                          background: sel ? '#2563eb' : '#eff6ff',
+                          color: sel ? '#fff' : '#1d4ed8',
+                          border: `1px solid ${sel ? '#2563eb' : '#bfdbfe'}`,
+                        }}
+                        onClick={() => setFundingChannelText(f)}
+                      >
+                        {sel ? '✓ ' : ''}
+                        {f}
+                        {onRemoveHistoryItem && (
+                          <X
+                            size={11}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onRemoveHistoryItem('fundingSources', f);
+                            }}
+                          />
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </div>
           {memoryProfile.fundingCards.length > 0 && (
             <div className="field">
@@ -577,16 +626,63 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
               onChange={(e) => setSupplierText(e.target.value)}
               placeholder="例如：福州某某科技有限公司"
             />
+            {(() => {
+              const histSups = Array.from(
+                new Set([
+                  ...(memoryProfile.supplierNamesHistory || []),
+                  ...memoryProfile.suppliers.map((s) => s.name),
+                ])
+              ).filter(Boolean);
+              if (histSups.length === 0) return null;
+              return (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4, alignItems: 'center' }}>
+                  <span style={{ fontSize: 11, color: '#64748b' }}>历史快捷选填：</span>
+                  {histSups.slice(0, 8).map((s) => {
+                    const sel = supplierText.trim() === s;
+                    return (
+                      <span
+                        key={s}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          borderRadius: 999,
+                          padding: '2px 8px',
+                          fontSize: 12,
+                          cursor: 'pointer',
+                          background: sel ? '#2563eb' : '#eff6ff',
+                          color: sel ? '#fff' : '#1d4ed8',
+                          border: `1px solid ${sel ? '#2563eb' : '#bfdbfe'}`,
+                        }}
+                        onClick={() => setSupplierText(s)}
+                      >
+                        {sel ? '✓ ' : ''}
+                        {s}
+                        {onRemoveHistoryItem && (
+                          <X
+                            size={11}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onRemoveHistoryItem('supplierNames', s);
+                            }}
+                          />
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </div>
         </div>
       </div>
 
-      {/* ④ 致远 OA 多人并列审批流程人员预选 */}
+      {/* ④ 致远 OA 审批流程人员预选 */}
       {!isOwnDeptFunding || expandOaFlowForOwnDept ? (
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <div className="card-title" style={{ margin: 0 }}>
-              <Users size={17} color="#2563eb" /> ④ 致远 OA 审批流程人员预选（支持会签岗与各级领导并列多人，下次自动记住）
+              <Users size={17} color="#2563eb" /> ④ 致远 OA 审批流程人员预选（正副职单人、会签与分管校领导支持并列多人）
             </div>
             {isOwnDeptFunding && (
               <button
@@ -601,6 +697,8 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
           </div>
           <OaFlowEditor
             value={oaFlow}
+            oaHistory={memoryProfile.oaHistory}
+            onRemoveHistoryItem={onRemoveHistoryItem}
             onChange={(next) => {
               setOaFlow(next);
               setOaFlowTouched(true);

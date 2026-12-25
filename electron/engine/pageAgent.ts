@@ -702,17 +702,28 @@ export class PageAgent {
                 const midXMax = rightBox ? rightBox.left + 20 : leftBox.right + 140;
                 const btns = Array.from(
                   document.querySelectorAll<HTMLElement>(
-                    'button, a, span, div, i, img, input[type="button"]'
+                    'button, input[type="button"], a, span, div, i, img'
                   )
-                ).filter((el) => {
-                  if (!isVis(el)) return false;
-                  const r = el.getBoundingClientRect();
-                  if (r.width > 80 || r.height > 80) return false;
-                  const cx = r.left + r.width / 2;
-                  return cx >= midXMin && cx <= midXMax && r.top >= leftBox.top - 20 && r.bottom <= leftBox.bottom + 20;
-                });
+                )
+                  .filter((el) => {
+                    if (!isVis(el)) return false;
+                    // 跳过包裹了真实按钮/链接的外层容器 div/span，确保点击的是最内层可交互按钮！
+                    if (!/^(BUTTON|INPUT|A)$/.test(el.tagName) && el.querySelector('button, input[type="button"], a')) {
+                      return false;
+                    }
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 90 || r.height > 90) return false;
+                    const cx = r.left + r.width / 2;
+                    return cx >= midXMin && cx <= midXMax && r.top >= leftBox.top - 60 && r.bottom <= leftBox.bottom + 60;
+                  })
+                  .sort((a, b) => {
+                    const aInteractive = /^(BUTTON|INPUT|A)$/.test(a.tagName) ? 0 : 1;
+                    const bInteractive = /^(BUTTON|INPUT|A)$/.test(b.tagName) ? 0 : 1;
+                    if (aInteractive !== bInteractive) return aInteractive - bInteractive;
+                    return a.children.length - b.children.length;
+                  });
 
-                // 优先文本/属性明确指向右移/添加的按钮
+                // 优先文本/属性明确指向右移/添加的最内层按钮
                 const explicitRight = btns.find((el) => {
                   const meta = `${el.innerText} ${el.title} ${el.getAttribute('aria-label') || ''} ${el.className} ${el.id}`;
                   return /→|->|>|right|add|moveRight|toRight|右移|添加/i.test(meta) && !/left|remove|←|左移/i.test(meta);
@@ -753,7 +764,7 @@ export class PageAgent {
                   targetOpt.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
                   leftSel.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
                 }
-                return Array.from(rightSel.options).some((o) => (o.text || '').includes(name)) ? 'picked' : 'picked';
+                return Array.from(rightSel.options).some((o) => (o.text || '').includes(name)) ? 'picked' : 'not_found';
               }
 
               // 形态 B：自定义 <ul>/<div>/<table> 双栏列表（如截图中 备选项 / 已选项）
@@ -856,7 +867,8 @@ export class PageAgent {
             .catch(() => false);
 
           if (searched) {
-            await pickerPage.waitForTimeout(450);
+            await new Promise((r) => setTimeout(r, 450));
+            if (pickerPage.isClosed()) break;
             pickStatus = await attemptPick();
             // 清空搜索框以便继续搜索下一位并列领导
             await pickerFrame
@@ -875,15 +887,17 @@ export class PageAgent {
 
         if (pickStatus === 'picked') {
           pickedNames.push(cleanName);
-          await pickerPage.waitForTimeout(220);
+          await new Promise((r) => setTimeout(r, 220));
         } else {
           missingNames.push(cleanName);
         }
       }
 
       if (pickedNames.length > 0 && missingNames.length === 0) {
-        await clickTopmostConfirmButton(pickerPage);
-        await pickerPage.waitForTimeout(450);
+        if (!pickerPage.isClosed()) {
+          await clickTopmostConfirmButton(pickerPage).catch(() => false);
+        }
+        await new Promise((r) => setTimeout(r, 450));
       }
 
       return { found: true, pickedNames, missingNames };
@@ -897,6 +911,14 @@ export class PageAgent {
 
     // 最多连续处理 3 轮弹出弹窗（兼容发送后连续询问副职、正职等多级分支）
     for (let round = 0; round < 3; round++) {
+      if (page.isClosed()) {
+        return {
+          dialogFound: anyDialogFound,
+          resolved: true,
+          dialogText: lastDialogText,
+        };
+      }
+
       const candidatePages = [
         ...page.context().pages().filter((p) => !p.isClosed() && p !== page),
         page,
@@ -906,6 +928,7 @@ export class PageAgent {
       let combinedModalText = '';
 
       for (const p of candidatePages) {
+        if (p.isClosed()) continue;
         let pageModalText = '';
         for (const frame of this.getActiveFrames(p)) {
           const txt = await frame
@@ -1097,7 +1120,10 @@ export class PageAgent {
             detail: '该节点需要点击选择具体审批人，但未预设审批人姓名',
           };
         }
-        await hostPage.waitForTimeout(550);
+        await new Promise((r) => setTimeout(r, 550));
+        if (hostPage.isClosed()) {
+          return { dialogFound: true, resolved: true, dialogText: lastDialogText };
+        }
         const l2 = await driveLevel2DualListPicker(hostPage, plan.personNames);
         if (!l2.found) {
           return {
@@ -1117,9 +1143,18 @@ export class PageAgent {
         }
       }
 
-      // 点击 Level 1 弹窗「确定」正式推进该审批节点
-      await clickTopmostConfirmButton(hostPage);
-      await hostPage.waitForTimeout(700);
+      // 点击 Level 1 弹窗「确定」正式推进该审批节点（致远发送成功后会自动关闭该弹窗，使用 safe sleep 严防抛 Target closed！）
+      if (!hostPage.isClosed()) {
+        await clickTopmostConfirmButton(hostPage).catch(() => false);
+      }
+      await new Promise((r) => setTimeout(r, 750));
+      if (page.isClosed() || hostPage.isClosed()) {
+        return {
+          dialogFound: true,
+          resolved: true,
+          dialogText: lastDialogText,
+        };
+      }
     }
 
     return {

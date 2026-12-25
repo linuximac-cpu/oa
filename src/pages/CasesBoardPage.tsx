@@ -27,15 +27,20 @@ import {
   RuleConfirmationInput,
   STAGE_LABELS,
   StageRunState,
+  UserMemoryProfile,
   WorkflowStageId,
 } from '../../packages/core';
 import { InteractionPanel } from '../components/InteractionPanel';
+import { HistoryRemoveBucket } from '../components/OaFlowEditor';
 import { CaseDetailResponse, CaseListSummary } from '../types/bridge';
 
 interface CasesBoardPageProps {
   cases: CaseListSummary[];
   selectedCaseId: string | null;
   detail: CaseDetailResponse | null;
+  memoryProfile: UserMemoryProfile;
+  autoPollEnabled: boolean;
+  pollApprovalMinutes: number;
   busy: boolean;
   canGoBack?: boolean;
   onGoBack?: () => void;
@@ -53,6 +58,8 @@ interface CasesBoardPageProps {
     }
   ) => Promise<void>;
   onPollApprovals: () => Promise<void>;
+  onToggleAutoPoll: (enabled: boolean) => Promise<void>;
+  onRemoveHistoryItem?: (bucket: HistoryRemoveBucket, value: string) => Promise<void>;
   onResolveRule: (caseId: string, conf: RuleConfirmationInput) => Promise<void>;
   onResolveFields: (caseId: string, answers: Record<string, string>) => Promise<void>;
   onUpdateCaseItem: (
@@ -94,6 +101,9 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   cases,
   selectedCaseId,
   detail,
+  memoryProfile,
+  autoPollEnabled,
+  pollApprovalMinutes,
   busy,
   canGoBack,
   onGoBack,
@@ -104,6 +114,8 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   onMarkAwaitingApproval,
   onAdvanceCase,
   onPollApprovals,
+  onToggleAutoPoll,
+  onRemoveHistoryItem,
   onResolveRule,
   onResolveFields,
   onUpdateCaseItem,
@@ -148,10 +160,38 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
             <h1 className="page-title">我的代办事项</h1>
           </div>
           <p className="page-desc">
-            像查快递一样实时查看每个事项的自动推进状态、归档单据与审批巡检进度（左侧历史事项可逐一删除，右侧可返回修改信息）。
+            像查快递一样实时查看每个事项的自动推进状态、当前待办人与审批巡检进度（后台自动不间断巡检，窗口误关也会自动重新打开并聚焦）。
           </p>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => void onToggleAutoPoll(!autoPollEnabled)}
+            title={
+              autoPollEnabled
+                ? `点击暂停后台自动巡检（当前每 ${pollApprovalMinutes} 分钟自动巡检一次，检测 OA 待办回流与已发进度）`
+                : '点击开启后台不间断自动巡检'
+            }
+            style={{
+              background: autoPollEnabled ? '#f0fdf4' : '#f8fafc',
+              borderColor: autoPollEnabled ? '#86efac' : '#cbd5e1',
+              color: autoPollEnabled ? '#15803d' : '#475569',
+              fontWeight: 600,
+            }}
+          >
+            <span
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: '50%',
+                display: 'inline-block',
+                background: autoPollEnabled ? '#22c55e' : '#94a3b8',
+              }}
+            />
+            {autoPollEnabled ? `自动巡检中（每 ${pollApprovalMinutes} 分钟）` : '自动巡检已暂停（点此开启）'}
+          </button>
           <button className="btn" disabled={busy} onClick={() => void onPollApprovals()}>
             <RefreshCw size={15} /> 立即巡检审批进度
           </button>
@@ -197,6 +237,11 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                   >
                     <div className="chip-row" style={{ marginTop: 0 }}>
                       <span className="badge badge-gray">{BUDGET_TIER_LABELS[plan.budgetTier]}</span>
+                      {caseData.stageStatus.oa === 'awaiting_approval' && caseData.oaCurrentApprover && (
+                        <span className="badge badge-blue" title={caseData.lastPollSummary || undefined}>
+                          ⏳ 待办人：{caseData.oaCurrentApprover}
+                        </span>
+                      )}
                       {hasAttention && (
                         <span
                           className={`badge ${
@@ -266,6 +311,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                 {detail.caseData.pendingInteraction && (
                   <InteractionPanel
                     interaction={detail.caseData.pendingInteraction}
+                    memoryProfile={memoryProfile}
                     busy={busy}
                     onResolveRule={(conf) => onResolveRule(detail.caseData.id, conf)}
                     onResolveFields={(ans) => onResolveFields(detail.caseData.id, ans)}
@@ -281,6 +327,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     onRetryStage={() => onAdvanceCase(detail.caseData.id)}
                     onMarkAwaitingApproval={(st) => onMarkAwaitingApproval(detail.caseData.id, st)}
                     onEditCase={() => onEditCase(detail.caseData.id)}
+                    onRemoveHistoryItem={onRemoveHistoryItem}
                   />
                 )}
 
@@ -323,7 +370,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     </div>
                   </div>
 
-                  {/* 五环节进度条（受阻卡片可点击直达解决方法，等审批环节支持重新填报/重发） */}
+                  {/* 五环节进度条（受阻卡片可点击直达解决方法，等审批环节实时显示当前待办人、上次巡检时间，并支持重新填报/重发） */}
                   <div className="pipeline">
                     {allOrderedStages.map((stageId) => {
                       const st = detail.caseData.stageStatus[stageId];
@@ -369,27 +416,55 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                             </div>
                           )}
                           {st === 'awaiting_approval' && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void onAdvanceCase(detail.caseData.id, { targetStage: stageId });
-                              }}
-                              style={{
-                                marginTop: 6,
-                                padding: '2px 7px',
-                                fontSize: 11,
-                                color: '#2563eb',
-                                background: '#eff6ff',
-                                border: '1px solid #bfdbfe',
-                                borderRadius: 6,
-                                cursor: busy ? 'not-allowed' : 'pointer',
-                              }}
-                              title="若系统中尚未实际发出，点此重新打开弹窗并自动填报/核对发送"
-                            >
-                              未发出？重新填报 ↻
-                            </button>
+                            <div style={{ marginTop: 5, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
+                              {stageId === 'oa' && detail.caseData.oaCurrentApprover && (
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    color: '#1d4ed8',
+                                    background: '#eff6ff',
+                                    borderRadius: 4,
+                                    padding: '1px 6px',
+                                  }}
+                                  title={detail.caseData.lastPollSummary || undefined}
+                                >
+                                  当前待办：{detail.caseData.oaCurrentApprover}
+                                </div>
+                              )}
+                              {stageId === 'oa' && detail.caseData.lastPollAt && (
+                                <div
+                                  style={{ fontSize: 10, color: '#64748b' }}
+                                  title={
+                                    detail.caseData.lastPollSummary ||
+                                    formatBeijingDateTime(detail.caseData.lastPollAt)
+                                  }
+                                >
+                                  上次巡检 {formatBeijingTime(detail.caseData.lastPollAt)}
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void onAdvanceCase(detail.caseData.id, { targetStage: stageId });
+                                }}
+                                style={{
+                                  marginTop: 2,
+                                  padding: '2px 7px',
+                                  fontSize: 11,
+                                  color: '#2563eb',
+                                  background: '#eff6ff',
+                                  border: '1px solid #bfdbfe',
+                                  borderRadius: 6,
+                                  cursor: busy ? 'not-allowed' : 'pointer',
+                                }}
+                                title="若系统中尚未实际发出，点此重新打开弹窗并自动填报/核对发送"
+                              >
+                                未发出？重新填报 ↻
+                              </button>
+                            </div>
                           )}
                         </div>
                       );

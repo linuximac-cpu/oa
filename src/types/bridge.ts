@@ -59,6 +59,19 @@ export interface OaDesktopBridge {
     llmApiKey?: string;
   }): Promise<AppSettings>;
   saveMemoryProfile(patch: Partial<UserMemoryProfile>): Promise<UserMemoryProfile>;
+  removeMemoryHistoryItem(
+    bucket:
+      | 'deputyLeaders'
+      | 'deptHeads'
+      | 'countersigners'
+      | 'vicePresidents'
+      | 'presidents'
+      | 'secretaries'
+      | 'fundingSources'
+      | 'supplierNames'
+      | 'reviewers',
+    value: string
+  ): Promise<UserMemoryProfile>;
   testLlmConnection(): Promise<{ ok: boolean; model: string; message: string }>;
   polishIntakeDraft(payload: {
     userRequest: string;
@@ -142,7 +155,7 @@ export interface OaDesktopBridge {
       };
     }
   ): Promise<{ caseData: CaseData; result: { outcome: string; message: string } }>;
-  pollApprovals(): Promise<{ checked: number; advanced: string[] }>;
+  pollApprovals(): Promise<{ checked: number; advanced: string[]; summaries?: string[] }>;
   importCaseFiles(
     caseId: string,
     filePaths: string[],

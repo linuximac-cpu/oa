@@ -20,6 +20,8 @@ const oaApi = {
     llmApiKey?: string;
   }) => ipcRenderer.invoke('settings:save', payload),
   saveMemoryProfile: (patch: Record<string, unknown>) => ipcRenderer.invoke('memory:save', patch),
+  removeMemoryHistoryItem: (bucket: string, value: string) =>
+    ipcRenderer.invoke('memory:remove-history', bucket, value),
   testLlmConnection: () => ipcRenderer.invoke('llm:test'),
   polishIntakeDraft: (payload: {
     userRequest: string;

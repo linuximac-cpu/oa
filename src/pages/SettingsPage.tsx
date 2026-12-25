@@ -10,7 +10,7 @@ import {
   UserMemoryProfile,
   WorkflowStageId,
 } from '../../packages/core';
-import { OaFlowEditor } from '../components/OaFlowEditor';
+import { HistoryRemoveBucket, OaFlowEditor } from '../components/OaFlowEditor';
 
 interface SettingsPageProps {
   settings: AppSettings;
@@ -18,6 +18,7 @@ interface SettingsPageProps {
   busy: boolean;
   canGoBack?: boolean;
   onGoBack?: () => void;
+  onRemoveHistoryItem?: (bucket: HistoryRemoveBucket, value: string) => Promise<void>;
   onSaveSettings: (payload: {
     settingsPatch: Partial<AppSettings>;
     ssoPassword?: string;
@@ -39,6 +40,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   busy,
   canGoBack,
   onGoBack,
+  onRemoveHistoryItem,
   onSaveSettings,
   onSaveMemory,
   onTestLlm,
@@ -155,6 +157,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               value={form.keepAliveMinutes}
               onChange={(e) => setForm({ ...form, keepAliveMinutes: Number(e.target.value) || 8 })}
             />
+          </div>
+          <div className="field">
+            <label>后台不间断自动巡检间隔（分钟，默认 1 分钟）</label>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                max={60}
+                value={form.pollApprovalMinutes}
+                onChange={(e) => setForm({ ...form, pollApprovalMinutes: Math.max(1, Number(e.target.value) || 1) })}
+              />
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={form.autoPollEnabled !== false}
+                  onChange={(e) => setForm({ ...form, autoPollEnabled: e.target.checked })}
+                />
+                启用自动巡检
+              </label>
+            </div>
           </div>
           <div className="field">
             <label>浏览器运行模式</label>
@@ -373,6 +396,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <div className="field full" style={{ marginTop: 6 }}>
             <OaFlowEditor
               value={createDefaultOaFlow(mem.defaultOaFlow)}
+              oaHistory={mem.oaHistory}
+              onRemoveHistoryItem={onRemoveHistoryItem}
               onChange={(next) => setMem({ ...mem, defaultOaFlow: next })}
               compact
             />

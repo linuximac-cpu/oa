@@ -16,10 +16,13 @@ import {
 import {
   createDefaultOaFlow,
   OaApprovalFlowConfig,
+  parsePersonNameList,
   PendingInteraction,
   RuleConfirmationInput,
+  SCHOOL_VICE_PRESIDENTS,
+  UserMemoryProfile,
 } from '../../packages/core';
-import { OaFlowEditor } from './OaFlowEditor';
+import { HistoryRemoveBucket, OaFlowEditor } from './OaFlowEditor';
 
 export interface OaSubmitEditsPayload {
   oaTitle?: string;
@@ -29,6 +32,7 @@ export interface OaSubmitEditsPayload {
 
 interface InteractionPanelProps {
   interaction: PendingInteraction;
+  memoryProfile?: UserMemoryProfile;
   busy: boolean;
   onResolveRule: (confirmation: RuleConfirmationInput) => Promise<void>;
   onResolveFields: (answers: Record<string, string>) => Promise<void>;
@@ -42,6 +46,7 @@ interface InteractionPanelProps {
   onRetryStage: () => Promise<void>;
   onMarkAwaitingApproval?: (stage: 'oa' | 'procurement') => Promise<void>;
   onEditCase?: () => void;
+  onRemoveHistoryItem?: (bucket: HistoryRemoveBucket, value: string) => Promise<void>;
 }
 
 function extractDroppedPaths(files: FileList): string[] {
@@ -56,6 +61,7 @@ function extractDroppedPaths(files: FileList): string[] {
 
 export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   interaction,
+  memoryProfile,
   busy,
   onResolveRule,
   onResolveFields,
@@ -69,6 +75,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   onRetryStage,
   onMarkAwaitingApproval,
   onEditCase,
+  onRemoveHistoryItem,
 }) => {
   const [ruleName, setRuleName] = useState('');
   const [requireOa, setRequireOa] = useState<'yes' | 'default'>('default');
@@ -267,7 +274,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
     );
   }
 
-  // 3. 缺项反问卡
+  // 3. 缺项反问卡（领导/会签/分管校领导自动支持并列多选，所有表单均支持点击蓝色历史人员/选项直接填写）
   if (interaction.kind === 'missing_field' && interaction.questions) {
     return (
       <div className="interaction-banner" id="interaction-anchor">
@@ -277,34 +284,90 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
         </div>
         <p style={{ margin: '0 0 12px', fontSize: 13, color: '#78350f' }}>{interaction.description}</p>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {interaction.questions.map((q) => (
-            <div className="field" key={q.fieldKey}>
-              <label>
-                {q.label} {q.required && <span style={{ color: '#dc2626' }}>*</span>}
-              </label>
-              <div style={{ fontSize: 12, color: '#78350f' }}>{q.question}</div>
-              <input
-                className="input"
-                value={answers[q.fieldKey] || ''}
-                onChange={(e) => setAnswers((prev) => ({ ...prev, [q.fieldKey]: e.target.value }))}
-                placeholder={`请输入${q.label}`}
-              />
-              {q.options && q.options.length > 0 && (
-                <div className="chip-row">
-                  {q.options.map((opt) => (
-                    <button
-                      key={opt}
-                      type="button"
-                      className={`chip ${answers[q.fieldKey] === opt ? 'selected' : ''}`}
-                      onClick={() => setAnswers((prev) => ({ ...prev, [q.fieldKey]: opt }))}
-                    >
-                      {opt}
-                    </button>
-                  ))}
+          {interaction.questions.map((q) => {
+            const isLeaderField =
+              Boolean(q.allowMultiple) ||
+              /审批|领导|会签|审核|reviewer|approver|leader/i.test(`${q.fieldKey} ${q.label} ${q.question}`);
+            const isFundingField = /funding|经费|资金/i.test(`${q.fieldKey} ${q.label}`);
+            const isSupplierField = /supplier|供应商/i.test(`${q.fieldKey} ${q.label}`);
+
+            const historyExtras = isLeaderField
+              ? [
+                  ...(memoryProfile?.oaHistory?.countersigners || []),
+                  ...(memoryProfile?.oaHistory?.deputyLeaders || []),
+                  ...(memoryProfile?.oaHistory?.deptHeads || []),
+                  ...SCHOOL_VICE_PRESIDENTS,
+                  ...(memoryProfile?.reviewers || []),
+                ]
+              : isFundingField
+                ? [
+                    ...(memoryProfile?.fundingSourcesHistory || []),
+                    ...(memoryProfile?.fundingCards || []).map((c) => c.fundName),
+                  ]
+                : isSupplierField
+                  ? [
+                      ...(memoryProfile?.supplierNamesHistory || []),
+                      ...(memoryProfile?.suppliers || []).map((s) => s.name),
+                    ]
+                  : [];
+
+            const mergedOptions = Array.from(new Set([...(q.options || []), ...historyExtras])).filter(Boolean);
+            const selectedMulti = isLeaderField ? parsePersonNameList(answers[q.fieldKey]) : [];
+
+            return (
+              <div className="field" key={q.fieldKey}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <label style={{ margin: 0 }}>
+                    {q.label} {q.required && <span style={{ color: '#dc2626' }}>*</span>}
+                  </label>
+                  {isLeaderField && (
+                    <span className="badge badge-blue">支持并列多选（点击多位会签或分管校领导自动顿号组合）</span>
+                  )}
                 </div>
-              )}
-            </div>
-          ))}
+                <div style={{ fontSize: 12, color: '#78350f' }}>{q.question}</div>
+                <input
+                  className="input"
+                  value={answers[q.fieldKey] || ''}
+                  onChange={(e) => setAnswers((prev) => ({ ...prev, [q.fieldKey]: e.target.value }))}
+                  placeholder={isLeaderField ? `可输入或点击下方多位并列领导（顿号分隔）` : `请输入${q.label}`}
+                />
+                {mergedOptions.length > 0 && (
+                  <div className="chip-row">
+                    {mergedOptions.map((opt) => {
+                      const isSel = isLeaderField
+                        ? selectedMulti.includes(opt)
+                        : (answers[q.fieldKey] || '').trim() === opt;
+                      return (
+                        <button
+                          key={opt}
+                          type="button"
+                          className={`chip ${isSel ? 'selected' : ''}`}
+                          style={
+                            isSel
+                              ? { background: '#2563eb', color: '#fff', borderColor: '#2563eb', fontWeight: 600 }
+                              : { background: '#eff6ff', color: '#1d4ed8', borderColor: '#bfdbfe' }
+                          }
+                          onClick={() => {
+                            if (isLeaderField) {
+                              const nextList = selectedMulti.includes(opt)
+                                ? selectedMulti.filter((x) => x !== opt)
+                                : [...selectedMulti, opt];
+                              setAnswers((prev) => ({ ...prev, [q.fieldKey]: nextList.join('、') }));
+                            } else {
+                              setAnswers((prev) => ({ ...prev, [q.fieldKey]: opt }));
+                            }
+                          }}
+                        >
+                          {isSel ? '✓ ' : ''}
+                          {opt}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
         <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
           <button className="btn btn-primary" disabled={busy} onClick={() => void onResolveFields(answers)}>
@@ -456,7 +519,13 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
               />
             </div>
 
-            <OaFlowEditor value={oaFlowEdit} onChange={setOaFlowEdit} compact />
+            <OaFlowEditor
+              value={oaFlowEdit}
+              onChange={setOaFlowEdit}
+              oaHistory={memoryProfile?.oaHistory}
+              onRemoveHistoryItem={onRemoveHistoryItem}
+              compact
+            />
           </div>
         )}
 

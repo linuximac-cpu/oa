@@ -1,129 +1,228 @@
-import React, { useState } from 'react';
-import { Plus, Users, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Users, X } from 'lucide-react';
 import {
   normalizeOaFlow,
   OaApprovalFlowConfig,
+  OaPersonHistory,
   parsePersonNameList,
   SCHOOL_VICE_PRESIDENTS,
 } from '../../packages/core';
 
+export type HistoryRemoveBucket =
+  | keyof OaPersonHistory
+  | 'fundingSources'
+  | 'supplierNames'
+  | 'reviewers';
+
 interface OaFlowEditorProps {
   value: OaApprovalFlowConfig;
   onChange: (next: OaApprovalFlowConfig) => void;
+  oaHistory?: OaPersonHistory;
+  onRemoveHistoryItem?: (bucket: HistoryRemoveBucket, value: string) => void | Promise<void>;
   compact?: boolean;
 }
 
-interface MultiPersonInputProps {
-  names: string[];
+interface HistoryChipsRowProps {
+  label: string;
+  items: string[];
+  selectedValues: string[];
   disabled?: boolean;
-  placeholder: string;
-  onChange: (nextNames: string[]) => void;
+  multi?: boolean;
+  onToggle: (name: string) => void;
+  onRemoveHistory?: (name: string) => void;
 }
 
-const MultiPersonTagInput: React.FC<MultiPersonInputProps> = ({
-  names,
+/**
+ * 可直接点击选填的蓝色历史人员标签条：
+ * - 单人岗位点击即直接填入输入框；
+ * - 并列多人岗位点击即勾选/取消并自动用顿号拼接填入输入框；
+ * - 右侧小 × 可随时清理历史误录项（如手误连打的名字）。
+ */
+const HistoryChipsRow: React.FC<HistoryChipsRowProps> = ({
+  label,
+  items,
+  selectedValues,
   disabled = false,
-  placeholder,
-  onChange,
+  multi = false,
+  onToggle,
+  onRemoveHistory,
 }) => {
-  const [draft, setDraft] = useState('');
-
-  const commitDraft = (raw: string) => {
-    const incoming = parsePersonNameList(raw);
-    if (incoming.length === 0) return;
-    const merged = Array.from(new Set([...names, ...incoming]));
-    onChange(merged);
-    setDraft('');
-  };
-
+  if (items.length === 0) return null;
   return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 6,
-        opacity: disabled ? 0.6 : 1,
-      }}
-    >
-      {names.length > 0 && (
-        <div className="chip-row" style={{ marginTop: 0, gap: 6 }}>
-          {names.map((name) => (
-            <span
-              key={name}
-              className="badge badge-blue"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 4,
-                padding: '3px 8px',
-                fontSize: 12,
-              }}
-            >
-              {name}
-              {!disabled && (
-                <X
-                  size={12}
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => onChange(names.filter((n) => n !== name))}
-                />
-              )}
-            </span>
-          ))}
-        </div>
-      )}
-      <div style={{ display: 'flex', gap: 6 }}>
-        <input
-          className="input"
-          disabled={disabled}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ',' || e.key === '，' || e.key === '、') {
-              e.preventDefault();
-              commitDraft(draft);
-            }
-          }}
-          onBlur={() => commitDraft(draft)}
-          placeholder={disabled ? '已设为走空节点' : placeholder}
-        />
-        {!disabled && (
-          <button
-            type="button"
-            className="btn"
-            style={{ padding: '6px 10px', flexShrink: 0 }}
-            onClick={() => commitDraft(draft)}
-            title="添加到并列审批人名单（也可用顿号或回车一次添加多人）"
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 4 }}>
+      <span style={{ fontSize: 11, color: '#64748b' }}>{label}：</span>
+      {items.map((name) => {
+        const isSelected = selectedValues.includes(name);
+        return (
+          <span
+            key={name}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              borderRadius: 999,
+              padding: '2px 9px',
+              fontSize: 12,
+              cursor: disabled ? 'not-allowed' : 'pointer',
+              userSelect: 'none',
+              background: isSelected ? '#2563eb' : '#eff6ff',
+              color: isSelected ? '#fff' : '#1d4ed8',
+              border: `1px solid ${isSelected ? '#2563eb' : '#bfdbfe'}`,
+              fontWeight: isSelected ? 600 : 500,
+              opacity: disabled ? 0.5 : 1,
+              transition: 'all 0.12s ease',
+            }}
+            onClick={() => {
+              if (!disabled) onToggle(name);
+            }}
+            title={multi ? '点击勾选或取消（支持并列多人）' : '点击直接填入上方输入框'}
           >
-            <Plus size={14} /> 添加
-          </button>
-        )}
-      </div>
+            <span>
+              {isSelected ? '✓ ' : ''}
+              {name}
+            </span>
+            {onRemoveHistory && !disabled && (
+              <X
+                size={11}
+                style={{ opacity: 0.75, marginLeft: 2 }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemoveHistory(name);
+                }}
+              />
+            )}
+          </span>
+        );
+      })}
     </div>
   );
 };
 
-export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, compact = false }) => {
+export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({
+  value,
+  onChange,
+  oaHistory,
+  onRemoveHistoryItem,
+  compact = false,
+}) => {
   const norm = normalizeOaFlow(value);
-  const [customVpDraft, setCustomVpDraft] = useState('');
+
+  // 本地受控输入字符串：绝不在失焦或输入中文顿号/逗号时清空输入框，100% 兼容 macOS / Windows 中文输入法！
+  const [deputyInput, setDeputyInput] = useState(norm.deputyLeaderName || '');
+  const [deptHeadInput, setDeptHeadInput] = useState(norm.deptHeadName || '');
+  const [countersignInput, setCountersignInput] = useState((norm.countersignNames || []).join('、'));
+  const [customVpInput, setCustomVpInput] = useState(
+    (norm.vicePresidentNames || []).filter((v) => !SCHOOL_VICE_PRESIDENTS.includes(v)).join('、')
+  );
+  const [presidentInput, setPresidentInput] = useState((norm.presidentNames || []).join('、'));
+  const [secretaryInput, setSecretaryInput] = useState((norm.secretaryNames || []).join('、'));
+
+  // 仅当外部值真正变化（例如切换编辑的事项或点选历史标签）且与当前解析值不同时同步本地框文本
+  useEffect(() => {
+    const extDeputy = norm.deputyLeaderName || '';
+    if (extDeputy !== deputyInput.trim()) setDeputyInput(extDeputy);
+  }, [norm.deputyLeaderName]);
+
+  useEffect(() => {
+    const extHead = norm.deptHeadName || '';
+    if (extHead !== deptHeadInput.trim()) setDeptHeadInput(extHead);
+  }, [norm.deptHeadName]);
+
+  useEffect(() => {
+    const curParsed = parsePersonNameList(countersignInput).join('、');
+    const extParsed = (norm.countersignNames || []).join('、');
+    if (extParsed !== curParsed) setCountersignInput(extParsed);
+  }, [norm.countersignName]);
+
+  useEffect(() => {
+    const curCustom = parsePersonNameList(customVpInput).join('、');
+    const extCustom = (norm.vicePresidentNames || [])
+      .filter((v) => !SCHOOL_VICE_PRESIDENTS.includes(v))
+      .join('、');
+    if (extCustom !== curCustom) setCustomVpInput(extCustom);
+  }, [norm.vicePresidentName]);
+
+  useEffect(() => {
+    const curPres = parsePersonNameList(presidentInput).join('、');
+    const extPres = (norm.presidentNames || []).join('、');
+    if (extPres !== curPres) setPresidentInput(extPres);
+  }, [(norm.presidentNames || []).join('、')]);
+
+  useEffect(() => {
+    const curSec = parsePersonNameList(secretaryInput).join('、');
+    const extSec = (norm.secretaryNames || []).join('、');
+    if (extSec !== curSec) setSecretaryInput(extSec);
+  }, [(norm.secretaryNames || []).join('、')]);
 
   const update = (patch: Partial<OaApprovalFlowConfig>) => {
     onChange(normalizeOaFlow({ ...norm, ...patch }));
   };
 
+  // 单人输入（部门主管副职 / 正职）
+  const handleSingleDeputyChange = (text: string) => {
+    setDeputyInput(text);
+    const trimmed = text.trim();
+    update({
+      deputyLeaderName: trimmed,
+      deputyLeaderNames: trimmed ? [trimmed] : [],
+    });
+  };
+
+  const handleSingleDeptHeadChange = (text: string) => {
+    setDeptHeadInput(text);
+    const trimmed = text.trim();
+    update({
+      deptHeadName: trimmed,
+      deptHeadNames: trimmed ? [trimmed] : [],
+    });
+  };
+
+  // 并列多人输入（会签岗）：允许自然输入顿号/逗号/空格，绝不清空输入框
+  const handleCountersignTextChange = (text: string) => {
+    setCountersignInput(text);
+    const parsed = parsePersonNameList(text);
+    update({
+      countersignNames: parsed,
+      countersignName: parsed.join('、'),
+    });
+  };
+
+  const toggleCountersignHistory = (name: string) => {
+    const current = parsePersonNameList(countersignInput);
+    const next = current.includes(name) ? current.filter((x) => x !== name) : [...current, name];
+    const joined = next.join('、');
+    setCountersignInput(joined);
+    update({ countersignNames: next, countersignName: joined });
+  };
+
+  // 并列多人选择（分管校领导）
   const vpNames = norm.vicePresidentNames || [];
   const toggleVp = (vp: string) => {
     const next = vpNames.includes(vp) ? vpNames.filter((x) => x !== vp) : [...vpNames, vp];
-    update({ vicePresidentNames: next });
+    update({ vicePresidentNames: next, vicePresidentName: next.join('、') });
   };
 
-  const addCustomVps = () => {
-    const incoming = parsePersonNameList(customVpDraft);
-    if (incoming.length === 0) return;
-    update({ vicePresidentNames: Array.from(new Set([...vpNames, ...incoming])) });
-    setCustomVpDraft('');
+  const handleCustomVpTextChange = (text: string) => {
+    setCustomVpInput(text);
+    const presetSelected = vpNames.filter((v) => SCHOOL_VICE_PRESIDENTS.includes(v));
+    const customParsed = parsePersonNameList(text);
+    const merged = Array.from(new Set([...presetSelected, ...customParsed]));
+    update({ vicePresidentNames: merged, vicePresidentName: merged.join('、') });
   };
 
-  const customVps = vpNames.filter((v) => !SCHOOL_VICE_PRESIDENTS.includes(v));
+  const deputyHistory = Array.from(
+    new Set([...(oaHistory?.deputyLeaders || []), ...(norm.deputyLeaderName ? [norm.deputyLeaderName] : [])])
+  ).filter(Boolean);
+  const deptHeadHistory = Array.from(
+    new Set([...(oaHistory?.deptHeads || []), ...(norm.deptHeadName ? [norm.deptHeadName] : [])])
+  ).filter(Boolean);
+  const countersignHistory = Array.from(
+    new Set([...(oaHistory?.countersigners || []), ...(norm.countersignNames || [])])
+  ).filter(Boolean);
+  const customVpHistory = (oaHistory?.vicePresidents || []).filter(
+    (v) => !SCHOOL_VICE_PRESIDENTS.includes(v)
+  );
+  const parsedCountersigners = parsePersonNameList(countersignInput);
 
   return (
     <div
@@ -146,7 +245,7 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
         }}
       >
         <Users size={15} color="#2563eb" />
-        <span>致远 OA 各节点审批人员设置（支持会签岗及各级领导岗位并列多人）</span>
+        <span>致远 OA 各节点审批人员设置（点击蓝色历史人员即可一键选填）</span>
       </div>
 
       <div
@@ -161,17 +260,17 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
           lineHeight: 1.55,
         }}
       >
-        <strong>流程顺序与自动选人说明：</strong>
-        发起者 → 部门副职(可多人)/空节点 → 部门正职(可多人) → <em>回流发起者</em> → 会签岗(可多人)/空节点 →
-        <em>回流发起者</em> → 分管校领导(可并列多人)/空节点 → <em>回流发起者</em> → 党委副书记、院长/空节点 →
-        <em>回流发起者</em> → 党委书记/空节点 → 结束。支持用顿号/逗号/回车一次填入多位并列审批领导，机器人将在致远「选择节点执行人」两级弹窗中逐一勾选推入「已选项」。
+        <strong>流程顺序说明：</strong>
+        发起者 → 部门副职(单人)/空节点 → 部门正职(单人) → <em>回流发起者待办</em> → 会签岗(支持并列多人)/空节点 →
+        <em>回流发起者待办</em> → 分管校领导(支持并列多选)/空节点 → <em>回流发起者待办</em> → 党委副书记、院长/空节点 →
+        <em>回流发起者待办</em> → 党委书记/空节点 → 结束。
       </div>
 
       <div className="form-grid" style={{ gap: compact ? 10 : 14 }}>
-        {/* 1. 部门主管（副职）— 支持并列多人 */}
+        {/* 1. 部门主管（副职）— 单人直接输入框 + 蓝色历史快捷点击 */}
         <div className="field">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <label>1. 部门主管（副职 · 支持并列多人）</label>
+            <label>1. 部门主管（副职）</label>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -181,28 +280,49 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
               跳过（走空节点）
             </label>
           </div>
-          <MultiPersonTagInput
-            names={norm.deputyLeaderNames || []}
+          <input
+            className="input"
             disabled={norm.skipDeputyLeader}
-            placeholder="输入姓名回车或顿号分隔，如：侯阳青、蒋伟杰"
-            onChange={(nextNames) => update({ deputyLeaderNames: nextNames })}
+            value={deputyInput}
+            onChange={(e) => handleSingleDeputyChange(e.target.value)}
+            placeholder={norm.skipDeputyLeader ? '已设为走空节点' : '请输入部门副职姓名（如：侯阳青）'}
+          />
+          <HistoryChipsRow
+            label="点击历史快捷选填"
+            items={deputyHistory}
+            selectedValues={deputyInput.trim() ? [deputyInput.trim()] : []}
+            disabled={norm.skipDeputyLeader}
+            onToggle={(name) => handleSingleDeputyChange(name)}
+            onRemoveHistory={
+              onRemoveHistoryItem ? (name) => void onRemoveHistoryItem('deputyLeaders', name) : undefined
+            }
           />
         </div>
 
-        {/* 2. 部门主管（正职）— 支持并列多人 */}
+        {/* 2. 部门主管（正职）— 单人直接输入框 + 蓝色历史快捷点击 */}
         <div className="field">
-          <label>2. 部门主管（正职 / 负责人 · 支持多人）</label>
-          <MultiPersonTagInput
-            names={norm.deptHeadNames || []}
-            placeholder="输入部门正职领导姓名，回车或点击添加"
-            onChange={(nextNames) => update({ deptHeadNames: nextNames })}
+          <label>2. 部门主管（正职 / 负责人）</label>
+          <input
+            className="input"
+            value={deptHeadInput}
+            onChange={(e) => handleSingleDeptHeadChange(e.target.value)}
+            placeholder="请输入部门正职领导姓名（如：林风人）"
+          />
+          <HistoryChipsRow
+            label="点击历史快捷选填"
+            items={deptHeadHistory}
+            selectedValues={deptHeadInput.trim() ? [deptHeadInput.trim()] : []}
+            onToggle={(name) => handleSingleDeptHeadChange(name)}
+            onRemoveHistory={
+              onRemoveHistoryItem ? (name) => void onRemoveHistoryItem('deptHeads', name) : undefined
+            }
           />
         </div>
 
-        {/* 3. 会签岗 — 支持并列多人 */}
+        {/* 3. 会签岗 — 支持并列多人（正常输入框不清空，顿号/逗号自由分隔 + 点击蓝色历史追加/取消） */}
         <div className="field full">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <label>3. 会签岗审批人（支持并列多人，流程回流至发起人时自动勾选）</label>
+            <label>3. 会签岗审批人（支持并列多人，用顿号「、」或逗号分隔，或直接点选下方历史人员）</label>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -212,24 +332,49 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
               无需会签（走空节点）
             </label>
           </div>
-          <MultiPersonTagInput
-            names={norm.countersignNames || []}
+          <input
+            className="input"
             disabled={norm.skipCountersign}
-            placeholder="输入多位会签人员姓名（顿号或逗号分隔），如：张三、李四"
-            onChange={(nextNames) => update({ countersignNames: nextNames })}
+            value={countersignInput}
+            onChange={(e) => handleCountersignTextChange(e.target.value)}
+            placeholder={
+              norm.skipCountersign
+                ? '已设为走空节点'
+                : '可输入多位并列会签领导，用顿号或逗号分隔，如：陈洁、彭胜敏'
+            }
+          />
+          {!norm.skipCountersign && parsedCountersigners.length > 0 && (
+            <div style={{ fontSize: 12, color: '#15803d', marginTop: 2 }}>
+              已识别并列会签人（共 {parsedCountersigners.length} 位）：
+              <strong>{parsedCountersigners.join(' 、 ')}</strong>
+            </div>
+          )}
+          <HistoryChipsRow
+            label="点击历史人员勾选/取消并列"
+            items={countersignHistory}
+            selectedValues={parsedCountersigners}
+            disabled={norm.skipCountersign}
+            multi
+            onToggle={toggleCountersignHistory}
+            onRemoveHistory={
+              onRemoveHistoryItem ? (name) => void onRemoveHistoryItem('countersigners', name) : undefined
+            }
           />
         </div>
 
-        {/* 4. 分管校领导 — 支持多选并列多人 */}
+        {/* 4. 分管校领导 — 支持并列多选 */}
         <div className="field full">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-            <label>4. 分管校领导（点击可并列多选；全不选则自动走「空节点」）</label>
+            <label>4. 分管校领导（点击可并列多选多位；全不选则自动走「空节点」）</label>
             {vpNames.length > 0 && (
               <button
                 type="button"
                 className="btn"
                 style={{ padding: '2px 8px', fontSize: 12 }}
-                onClick={() => update({ vicePresidentNames: [] })}
+                onClick={() => {
+                  setCustomVpInput('');
+                  update({ vicePresidentNames: [], vicePresidentName: '' });
+                }}
               >
                 清空（改为跳过/空节点）
               </button>
@@ -246,7 +391,7 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
                   style={
                     selected
                       ? { background: '#2563eb', color: '#fff', borderColor: '#2563eb', fontWeight: 600 }
-                      : undefined
+                      : { background: '#eff6ff', color: '#1d4ed8', borderColor: '#bfdbfe' }
                   }
                   onClick={() => toggleVp(vp)}
                 >
@@ -255,42 +400,50 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
                 </button>
               );
             })}
-            {customVps.map((vp) => (
-              <span
-                key={vp}
-                className="badge badge-blue"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 9px' }}
-              >
-                ✓ {vp}
-                <X
-                  size={12}
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => update({ vicePresidentNames: vpNames.filter((x) => x !== vp) })}
-                />
-              </span>
-            ))}
+            {customVpHistory.map((vp) => {
+              const selected = vpNames.includes(vp);
+              return (
+                <span
+                  key={vp}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    borderRadius: 999,
+                    padding: '4px 10px',
+                    fontSize: 12,
+                    cursor: 'pointer',
+                    background: selected ? '#2563eb' : '#eff6ff',
+                    color: selected ? '#fff' : '#1d4ed8',
+                    border: `1px solid ${selected ? '#2563eb' : '#bfdbfe'}`,
+                  }}
+                  onClick={() => toggleVp(vp)}
+                >
+                  {selected ? '✓ ' : '+ '}
+                  {vp}
+                  {onRemoveHistoryItem && (
+                    <X
+                      size={11}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onRemoveHistoryItem('vicePresidents', vp);
+                      }}
+                    />
+                  )}
+                </span>
+              );
+            })}
           </div>
-          <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-            <input
-              className="input"
-              value={customVpDraft}
-              onChange={(e) => setCustomVpDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addCustomVps();
-                }
-              }}
-              onBlur={addCustomVps}
-              placeholder="如需补充名单外的其他校领导，在此输入姓名并回车（可多人）"
-            />
-            <button type="button" className="btn" style={{ padding: '6px 10px', flexShrink: 0 }} onClick={addCustomVps}>
-              <Plus size={14} /> 添加
-            </button>
-          </div>
+          <input
+            className="input"
+            style={{ marginTop: 6 }}
+            value={customVpInput}
+            onChange={(e) => handleCustomVpTextChange(e.target.value)}
+            placeholder="如需补充名单外的其他分管校领导，可在此输入（多人用顿号分隔）"
+          />
         </div>
 
-        {/* 5. 党委副书记、院长 & 党委书记（均支持按需指定多人） */}
+        {/* 5. 党委副书记、院长 & 6. 党委书记 */}
         <div className="field">
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
             <input
@@ -301,11 +454,29 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
             5. 报「党委副书记、院长」审批（未勾选走空节点）
           </label>
           {norm.needPresidentApproval && (
-            <MultiPersonTagInput
-              names={norm.presidentNames || []}
-              placeholder="可选：指定具体人员姓名（留空则按分支默认）"
-              onChange={(nextNames) => update({ presidentNames: nextNames })}
-            />
+            <>
+              <input
+                className="input"
+                value={presidentInput}
+                onChange={(e) => {
+                  setPresidentInput(e.target.value);
+                  update({ presidentNames: parsePersonNameList(e.target.value) });
+                }}
+                placeholder="可选：指定姓名（留空则按分支默认）"
+              />
+              <HistoryChipsRow
+                label="历史选填"
+                items={oaHistory?.presidents || []}
+                selectedValues={parsePersonNameList(presidentInput)}
+                onToggle={(name) => {
+                  setPresidentInput(name);
+                  update({ presidentNames: [name] });
+                }}
+                onRemoveHistory={
+                  onRemoveHistoryItem ? (name) => void onRemoveHistoryItem('presidents', name) : undefined
+                }
+              />
+            </>
           )}
         </div>
 
@@ -319,11 +490,29 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
             6. 报「党委书记」审批（未勾选走空节点）
           </label>
           {norm.needSecretaryApproval && (
-            <MultiPersonTagInput
-              names={norm.secretaryNames || []}
-              placeholder="可选：指定具体人员姓名（留空则按分支默认）"
-              onChange={(nextNames) => update({ secretaryNames: nextNames })}
-            />
+            <>
+              <input
+                className="input"
+                value={secretaryInput}
+                onChange={(e) => {
+                  setSecretaryInput(e.target.value);
+                  update({ secretaryNames: parsePersonNameList(e.target.value) });
+                }}
+                placeholder="可选：指定姓名（留空则按分支默认）"
+              />
+              <HistoryChipsRow
+                label="历史选填"
+                items={oaHistory?.secretaries || []}
+                selectedValues={parsePersonNameList(secretaryInput)}
+                onToggle={(name) => {
+                  setSecretaryInput(name);
+                  update({ secretaryNames: [name] });
+                }}
+                onRemoveHistory={
+                  onRemoveHistoryItem ? (name) => void onRemoveHistoryItem('secretaries', name) : undefined
+                }
+              />
+            </>
           )}
         </div>
       </div>

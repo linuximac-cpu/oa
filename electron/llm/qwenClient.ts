@@ -10,6 +10,8 @@ import {
   LearnedBusinessRule,
   LlmProviderConfig,
   MissingFieldQuestion,
+  normalizeOaFlow,
+  OaApprovalFlowConfig,
   ProcurementItem,
   SharedFieldKey,
   UserMemoryProfile,
@@ -74,6 +76,7 @@ export interface IntakeParseInput {
   /** 从上传的 .xlsx/.csv 工作簿中精确解析出的明细行（权威数据，不可丢项或合并） */
   preParsedItems?: ProcurementItem[];
   preParsedSummary?: string;
+  oaFlow?: OaApprovalFlowConfig;
   memoryProfile: UserMemoryProfile;
   learnedRules: LearnedBusinessRule[];
 }
@@ -408,6 +411,7 @@ export class QwenClient {
               label: '中文名称',
               question: '用大白话向新人提问',
               options: ['可选推荐项1', '可选推荐项2'],
+              allowMultiple: false,
               required: true,
             },
           ],
@@ -417,7 +421,20 @@ export class QwenClient {
         null,
         2
       ),
+      '【重要约束】若用户已经预填了 OA 审批流程人员（部门副职/部门正职/会签岗/分管校领导），绝不要再在 missingQuestions 中重复反问「OA审批人姓名」；若确实需要询问会签岗或分管校领导，请将 allowMultiple 设为 true（允许并列多选多位领导）。',
     ].join('\n');
+
+    const normFlow = input.oaFlow ? normalizeOaFlow(input.oaFlow) : undefined;
+    const flowText = normFlow
+      ? [
+          normFlow.skipDeputyLeader ? '部门副职：跳过' : normFlow.deputyLeaderName ? `部门副职：${normFlow.deputyLeaderName}` : '',
+          normFlow.deptHeadName ? `部门正职：${normFlow.deptHeadName}` : '',
+          normFlow.skipCountersign ? '会签岗：跳过' : (normFlow.countersignNames?.length ? `会签岗（并列）：${normFlow.countersignNames.join('、')}` : ''),
+          normFlow.vicePresidentNames?.length ? `分管校领导（并列）：${normFlow.vicePresidentNames.join('、')}` : '',
+        ]
+          .filter(Boolean)
+          .join('；')
+      : '';
 
     const userText = sanitizeSecrets(
       [
@@ -430,6 +447,7 @@ export class QwenClient {
         input.isOwnDeptFunding !== undefined
           ? `【用户勾选：是否为本部门经费】${input.isOwnDeptFunding ? '是（本部门经费）' : '否（非本部门经费，须先走OA）'}`
           : '',
+        flowText ? `【用户已预选的致远 OA 各节点审批领导（无需再重复询问 OA 审批人）】\n${flowText}` : '',
         input.supplierText ? `【供应商信息】\n${input.supplierText}` : '',
         `【经办人常用档案参考】部门：${input.memoryProfile.applicantDept || '信息工程学院'}，经办人：${input.memoryProfile.applicantName || '未知'}，常用审批人：${input.memoryProfile.reviewers.join('、') || '暂无'}，常用经费卡：${input.memoryProfile.fundingCards.map((c) => `${c.fundName}(${c.accountNo})`).join('、') || '暂无'}`,
       ]
