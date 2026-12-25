@@ -58,6 +58,12 @@ oa/
 
 ## 版本更新记录
 
+### v1.0.7（2026-12-25）
+- **彻底根治致远 OA 两层叠层弹窗点击底层「确定」引发「会签岗执行人为空」与叠层黑屏遮罩**：
+  - 重构 `PageAgent.clickTopmostModalConfirm`：彻底移除「点击失败后降级 JS `el.click()` 穿透遮罩点击」的危险兜底，改用跨全部 `frame` 与逐级父 `iframe` 的 **`document.elementFromPoint(cx, cy)` 真实可见性命中检测** + **完整祖先链 CSS 层叠上下文 `zPath` 排序**（不再依赖写死的弹窗 CSS 类名），确保在 Level 2 组织选人弹窗（无论是嵌套 `iframe` 内按钮还是父页脚「确定」按钮）未关闭前，绝不穿透遮罩误触底层 Level 1「选择节点执行人」的「确定」按钮。
+  - 在 `driveSeeyonOrgTreePersonPicker` 与 `driveLevel2DualListPicker` 点击顶层「确定」后，新增 **选人窗真正关闭校验 + Level 1 节点执行人 WebVPN 异步回填等待**；若选人窗未能关闭，立即停止而不继续点底层「确定」。
+  - 在 `handleSeeyonBranchOrPersonDialog` 每轮前后新增致远 **`系统提示`（如「会签岗执行人为空，请选择！」）告警嗅探与立即中止护栏**，彻底杜绝反复点击叠加多层半透明黑色遮罩导致页面变黑、点叉像调亮度的问题。
+
 ### v1.0.6（2026-12-25）
 - **精准加固致远 OA 加签选人弹窗交互（严格对齐真实界面）**：
   - 在左侧搜索框使用 Playwright 原生输入后，以「已选N个」竖线为界精准定位并真实点击**同一行的左侧放大镜图标**（支持 `em / i / span / svg / img / button`，绝不误点右侧「头像」旁的放大镜，且兼容宽间距布局）；

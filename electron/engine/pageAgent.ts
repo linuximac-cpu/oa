@@ -553,99 +553,13 @@ export class PageAgent {
       };
     };
 
-    const clickTopmostConfirmButton = async (targetPage: Page): Promise<boolean> => {
-      // 跨全部 frame 找当前层级最靠前（z-index 最高 / DOM 最靠后）的可见模态确认按钮
-      const frames = this.getActiveFrames(targetPage);
-      let bestFrame: Frame | null = null;
-      let bestScore = -1;
-
-      for (let fIdx = 0; fIdx < frames.length; fIdx++) {
-        const frame = frames[fIdx];
-        const score = await frame
-          .evaluate(() => {
-            const isVis = (el: HTMLElement) => {
-              const r = el.getBoundingClientRect();
-              const st = getComputedStyle(el);
-              return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-            };
-            const modalSelectors =
-              '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog';
-            const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
-            const scopeRoots: (HTMLElement | Document)[] = visModals.length > 0 ? visModals : [document];
-            let maxZ = -1;
-            for (const root of scopeRoots) {
-              const btns = Array.from(
-                root.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span')
-              ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
-              const hasConfirm = btns.some((el) =>
-                /^(确定|确认)$/.test((el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, ''))
-              );
-              if (hasConfirm) {
-                const z = root instanceof HTMLElement ? parseInt(getComputedStyle(root).zIndex || '0', 10) || 10 : 1;
-                if (z >= maxZ) maxZ = z;
-              }
-            }
-            return maxZ;
-          })
-          .catch(() => -1);
-
-        if (score >= 0 && score + fIdx >= bestScore) {
-          bestScore = score + fIdx;
-          bestFrame = frame;
-        }
-      }
-
-      if (!bestFrame) return false;
-      return bestFrame
-        .evaluate(() => {
-          const isVis = (el: HTMLElement) => {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-          };
-          const modalSelectors =
-            '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog';
-          const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
-          // 优先取最顶层（z-index 最大或 DOM 最后出现）且含「确定/确认」按钮的弹窗
-          const candidates = visModals
-            .map((m, idx) => ({
-              el: m,
-              z: parseInt(getComputedStyle(m).zIndex || '0', 10) || 0,
-              idx,
-            }))
-            .sort((a, b) => (b.z !== a.z ? b.z - a.z : b.idx - a.idx));
-
-          const tryClickInRoot = (root: HTMLElement | Document): boolean => {
-            const btnPool = Array.from(
-              root.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span')
-            ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
-            for (const lbl of ['确定', '确认']) {
-              const matches = btnPool.filter(
-                (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === lbl
-              );
-              if (matches.length > 0) {
-                matches[matches.length - 1].click();
-                return true;
-              }
-            }
-            return false;
-          };
-
-          for (const c of candidates) {
-            if (tryClickInRoot(c.el)) return true;
-          }
-          return tryClickInRoot(document);
-        })
-        .catch(() => false);
-    };
-
     /**
      * 驱动致远 OA Level 2 双栏选人弹窗（人员搜索框 + 备选项 + → 右移箭头 + 已选项），支持一次多选并列多人！
      */
     const driveLevel2DualListPicker = async (
       hostPage: Page,
       targetNames: string[]
-    ): Promise<{ found: boolean; pickedNames: string[]; missingNames: string[] }> => {
+    ): Promise<{ found: boolean; pickedNames: string[]; missingNames: string[]; confirmClosed?: boolean }> => {
       const candidatePages = [
         ...hostPage.context().pages().filter((p) => !p.isClosed() && p !== hostPage),
         hostPage,
@@ -656,10 +570,18 @@ export class PageAgent {
 
       for (const p of candidatePages) {
         for (const frame of this.getActiveFrames(p)) {
+          if (await this.isFrameVisuallyHidden(frame)) continue;
           const isDualList = await frame
             .evaluate(() => {
-              const txt = document.body?.innerText || '';
-              return txt.includes('备选项') && txt.includes('已选项');
+              const isVis = (el: HTMLElement) => {
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+              };
+              const hdrs = Array.from(document.querySelectorAll<HTMLElement>('div, span, p, label, h4, h5, th')).filter(
+                (el) => isVis(el) && ((el.innerText || '').trim() === '备选项' || (el.innerText || '').trim() === '已选项')
+              );
+              return hdrs.length >= 2;
             })
             .catch(() => false);
           if (isDualList) {
@@ -893,14 +815,77 @@ export class PageAgent {
         }
       }
 
+      let confirmClosed = false;
       if (pickedNames.length > 0 && missingNames.length === 0) {
-        if (!pickerPage.isClosed()) {
-          await clickTopmostConfirmButton(pickerPage).catch(() => false);
+        if (pickerPage.isClosed()) {
+          confirmClosed = true;
+        } else {
+          const clicked = await this.clickTopmostModalConfirm(pickerPage, pickerFrame).catch(() => false);
+          if (clicked) {
+            for (let w = 0; w < 10; w++) {
+              await new Promise((r) => setTimeout(r, 250));
+              if (pickerPage.isClosed() || pickerFrame.isDetached()) {
+                confirmClosed = true;
+                break;
+              }
+              const frameHidden = await this.isFrameVisuallyHidden(pickerFrame);
+              if (frameHidden) {
+                confirmClosed = true;
+                break;
+              }
+              const stillOpen = await pickerFrame
+                .evaluate(() => {
+                  const isVis = (el: HTMLElement) => {
+                    const r = el.getBoundingClientRect();
+                    const st = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+                  };
+                  const hdrs = Array.from(document.querySelectorAll<HTMLElement>('div, span, p, label, h4, h5, th')).filter(
+                    (el) => isVis(el) && ((el.innerText || '').trim() === '备选项' || (el.innerText || '').trim() === '已选项')
+                  );
+                  return hdrs.length >= 2;
+                })
+                .catch(() => false);
+              if (!stillOpen) {
+                confirmClosed = true;
+                break;
+              }
+            }
+          }
         }
-        await new Promise((r) => setTimeout(r, 450));
       }
 
-      return { found: true, pickedNames, missingNames };
+      return { found: true, pickedNames, missingNames, confirmClosed };
+    };
+
+    const detectSystemAlertText = async (targetPage: Page): Promise<string> => {
+      if (targetPage.isClosed()) return '';
+      for (const frame of this.getActiveFrames(targetPage)) {
+        const alertMsg = await frame
+          .evaluate(() => {
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
+            const nodes = Array.from(
+              document.querySelectorAll<HTMLElement>(
+                '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog, div'
+              )
+            ).filter((el) => {
+              if (!isVis(el)) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width < 180 || r.width > 650 || r.height < 80 || r.height > 420) return false;
+              const t = (el.innerText || '').trim();
+              return t.includes('系统提示') && /为空|请选择|不能为空|失败|错误/.test(t) && t.length <= 200;
+            });
+            nodes.sort((a, b) => a.innerText.length - b.innerText.length);
+            return nodes[0] ? (nodes[0].innerText || '').replace(/\s+/g, ' ').trim() : '';
+          })
+          .catch(() => '');
+        if (alertMsg) return alertMsg;
+      }
+      return '';
     };
 
     const modalPattern =
@@ -923,6 +908,19 @@ export class PageAgent {
         ...page.context().pages().filter((p) => !p.isClosed() && p !== page),
         page,
       ];
+
+      // 严防在已弹出「系统提示（如会签岗执行人为空，请选择！）」时反复点击底层确定叠加多层黑屏遮罩！
+      for (const p of candidatePages) {
+        const alertMsg = await detectSystemAlertText(p);
+        if (alertMsg) {
+          return {
+            dialogFound: true,
+            resolved: false,
+            dialogText: alertMsg,
+            detail: `致远 OA 弹出「${alertMsg}」，已停止自动点击，避免重复弹框，请在浏览器弹窗中核对并点确定`,
+          };
+        }
+      }
 
       let hostPage: Page | null = null;
       let combinedModalText = '';
@@ -1110,7 +1108,7 @@ export class PageAgent {
         };
       }
 
-      // 若点击了「<点击此处选择人员>」，进入 Level 2 备选项/已选项 双栏穿梭框逐个选入所有领导！
+      // 若点击了「<点击此处选择人员>」，进入 Level 2 选人窗（支持双栏穿梭框及新版组织树选人窗，带 WebVPN 加载等待！）
       if (clickedPersonTrigger) {
         if (plan.personNames.length === 0) {
           return {
@@ -1120,13 +1118,20 @@ export class PageAgent {
             detail: '该节点需要点击选择具体审批人，但未预设审批人姓名',
           };
         }
-        await new Promise((r) => setTimeout(r, 550));
-        if (hostPage.isClosed()) {
-          return { dialogFound: true, resolved: true, dialogText: lastDialogText };
-        }
-        let l2 = await driveLevel2DualListPicker(hostPage, plan.personNames);
-        if (!l2.found) {
+        let l2: { found: boolean; pickedNames: string[]; missingNames: string[]; confirmClosed?: boolean } = {
+          found: false,
+          pickedNames: [],
+          missingNames: plan.personNames,
+        };
+        for (let waitIdx = 0; waitIdx < 8; waitIdx++) {
+          await new Promise((r) => setTimeout(r, 450));
+          if (hostPage.isClosed()) {
+            return { dialogFound: true, resolved: true, dialogText: lastDialogText };
+          }
+          l2 = await driveLevel2DualListPicker(hostPage, plan.personNames);
+          if (l2.found) break;
           l2 = await this.driveSeeyonOrgTreePersonPicker(hostPage, plan.personNames);
+          if (l2.found) break;
         }
         if (!l2.found) {
           return {
@@ -1144,18 +1149,95 @@ export class PageAgent {
             detail: `在致远 OA 选人列表中未找到：${l2.missingNames.join('、')}（已选入：${l2.pickedNames.join('、') || '无'}），请在弹窗中核对姓名并手动勾选确定`,
           };
         }
+        if (l2.confirmClosed === false) {
+          return {
+            dialogFound: true,
+            resolved: false,
+            dialogText: lastDialogText,
+            detail: `已选入 ${l2.pickedNames.join('、')}，但选人弹窗未能自动点击顶层「确定」关闭，请手动点击该选人窗右下角「确定」后继续`,
+          };
+        }
+        // 等待 Level 1 已选分支行的「<点击此处选择人员>」回填为实际人员（适配 WebVPN 异步回调）
+        for (let bIdx = 0; bIdx < 6; bIdx++) {
+          await new Promise((r) => setTimeout(r, 300));
+          if (hostPage.isClosed()) break;
+          let stillPlaceholder = false;
+          for (const frame of this.getActiveFrames(hostPage)) {
+            const hasEmptyChecked = await frame
+              .evaluate((picked: string[]) => {
+                const isVis = (el: HTMLElement) => {
+                  const r = el.getBoundingClientRect();
+                  const st = getComputedStyle(el);
+                  return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+                };
+                const checked = Array.from(
+                  document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked, input[type="radio"]:checked')
+                ).filter((el) => isVis(el) && !el.disabled);
+                for (const inp of checked) {
+                  let row: HTMLElement = inp.parentElement || inp;
+                  for (let d = 0; d < 4 && row.parentElement && row.parentElement !== document.body; d++) {
+                    if (row.parentElement.querySelectorAll('input[type="checkbox"], input[type="radio"]').length <= 1) {
+                      row = row.parentElement;
+                    } else {
+                      break;
+                    }
+                  }
+                  const rowInputsVal = Array.from(row.querySelectorAll<HTMLInputElement>('input[type="text"], input:not([type])'))
+                    .map((i) => i.value || '')
+                    .join(' ');
+                  const combinedRowText = `${row.innerText || ''} ${rowInputsVal}`;
+                  if (picked.some((n) => n && combinedRowText.includes(n))) {
+                    continue;
+                  }
+                  const hasPlaceholder = Array.from(
+                    row.querySelectorAll<HTMLElement>('input[type="text"], input:not([type]), button, a, span, div')
+                  ).some((el) => {
+                    if (!isVis(el)) return false;
+                    const v = ((el as HTMLInputElement).value || el.getAttribute('placeholder') || el.innerText || '').trim();
+                    return /点击此处选择人员|请选择人员|选择执行人/.test(v);
+                  });
+                  if (hasPlaceholder) return true;
+                }
+                return false;
+              }, l2.pickedNames)
+              .catch(() => false);
+            if (hasEmptyChecked) {
+              stillPlaceholder = true;
+              break;
+            }
+          }
+          if (!stillPlaceholder) break;
+        }
       }
 
-      // 点击 Level 1 弹窗「确定」正式推进该审批节点（致远发送成功后会自动关闭该弹窗，使用 safe sleep 严防抛 Target closed！）
+      // 再次确认没有弹出「系统提示」错误后再点击 Level 1 顶层「确定」
       if (!hostPage.isClosed()) {
-        await clickTopmostConfirmButton(hostPage).catch(() => false);
+        const preAlert = await detectSystemAlertText(hostPage);
+        if (preAlert) {
+          return {
+            dialogFound: true,
+            resolved: false,
+            dialogText: preAlert,
+            detail: `致远 OA 提示「${preAlert}」，已停止自动点击，请在浏览器窗口核对`,
+          };
+        }
+        await this.clickTopmostModalConfirm(hostPage).catch(() => false);
       }
-      await new Promise((r) => setTimeout(r, 750));
+      await new Promise((r) => setTimeout(r, 800));
       if (page.isClosed() || hostPage.isClosed()) {
         return {
           dialogFound: true,
           resolved: true,
           dialogText: lastDialogText,
+        };
+      }
+      const postAlert = await detectSystemAlertText(hostPage);
+      if (postAlert) {
+        return {
+          dialogFound: true,
+          resolved: false,
+          dialogText: postAlert,
+          detail: `点击确定后致远 OA 提示「${postAlert}」，已立即中止循环防止叠层黑屏，请在浏览器弹窗中处理`,
         };
       }
     }
@@ -1168,108 +1250,334 @@ export class PageAgent {
   }
 
   /**
-   * 跨全部 frame 定位 z-index 最顶层可见模态框内的「确定 / 确认」按钮并点击
+   * 检测子 iframe（或其祖先 iframe 容器）是否已被父页面隐藏或移除
    */
-  private async clickTopmostModalConfirm(targetPage: Page): Promise<boolean> {
+  private async isFrameVisuallyHidden(frame: Frame): Promise<boolean> {
+    if (frame.isDetached()) return true;
+    let cur: Frame = frame;
+    while (cur.parentFrame()) {
+      const fe = await cur.frameElement().catch(() => null);
+      if (!fe) return true;
+      const hidden = await fe
+        .evaluate((el: Element) => {
+          const h = el as HTMLElement;
+          const r = h.getBoundingClientRect();
+          const st = getComputedStyle(h);
+          return r.width <= 0 || r.height <= 0 || st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) <= 0.05;
+        })
+        .catch(() => true);
+      await fe.dispose().catch(() => {});
+      if (hidden) return true;
+      cur = cur.parentFrame()!;
+    }
+    return false;
+  }
+
+  /**
+   * 跨全部 frame 定位视觉最顶层、未被遮罩挡住的「确定 / 确认」按钮并执行真实鼠标点击：
+   * 1. 扫描所有 active frame 中可见且可用的「确定 / 确认」按钮（不依赖写死的弹窗 CSS 类名）；
+   * 2. 通过本 frame + 逐级父 frame 的 `document.elementFromPoint(cx, cy)` 命中检测，剔除一切被遮罩或上层弹窗盖住的底层按钮；
+   * 3. 剔除「系统提示（如执行人为空、失败等）」告警框内的确认按钮，防止误关告警并继续循环；
+   * 4. 沿完整祖先链及父 iframe 包装层计算真实 CSS 层叠上下文 `zPath` 与 DOM 顺序，按最顶层优先排序；
+   * 5. 仅使用 Playwright 原生 `locator.click()`（绝不降级 `force: true` 或 JS `el.click()` 穿透遮罩点击底层按钮！）。
+   */
+  private async clickTopmostModalConfirm(targetPage: Page, preferredFrame?: Frame): Promise<boolean> {
     if (targetPage.isClosed()) return false;
     const frames = this.getActiveFrames(targetPage);
-    let bestFrame: Frame | null = null;
-    let bestScore = -1;
+
+    interface ConfirmCandidate {
+      frame: Frame;
+      id: string;
+      fullZPath: number[];
+      topDomOrder: number;
+      inPreferredFrame: boolean;
+      frameDepth: number;
+      frameIdx: number;
+      docOrder: number;
+    }
+
+    const candidates: ConfirmCandidate[] = [];
 
     for (let fIdx = 0; fIdx < frames.length; fIdx++) {
       const frame = frames[fIdx];
-      const score = await frame
-        .evaluate(() => {
+      if (frame.isDetached()) continue;
+
+      let frameDepth = 0;
+      let walkParent = frame.parentFrame();
+      while (walkParent) {
+        frameDepth++;
+        walkParent = walkParent.parentFrame();
+      }
+
+      const localCands = await frame
+        .evaluate((prefix: string) => {
+          document.querySelectorAll('[data-oa-cfm-id]').forEach((el) => el.removeAttribute('data-oa-cfm-id'));
           const isVis = (el: HTMLElement) => {
             const r = el.getBoundingClientRect();
             const st = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-          };
-          const modalSelectors =
-            '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
-          const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
-          const scopeRoots: (HTMLElement | Document)[] = visModals.length > 0 ? visModals : [document];
-          let maxZ = -1;
-          for (const root of scopeRoots) {
-            const btns = Array.from(
-              root.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span')
-            ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
-            const hasConfirm = btns.some((el) =>
-              /^(确定|确认)$/.test((el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, ''))
+            return (
+              r.width >= 18 &&
+              r.width <= 320 &&
+              r.height >= 16 &&
+              r.height <= 90 &&
+              st.visibility !== 'hidden' &&
+              st.display !== 'none' &&
+              parseFloat(st.opacity) > 0.05
             );
-            if (hasConfirm) {
-              const z = root instanceof HTMLElement ? parseInt(getComputedStyle(root).zIndex || '0', 10) || 10 : 1;
-              if (z >= maxZ) maxZ = z;
-            }
-          }
-          return maxZ;
-        })
-        .catch(() => -1);
+          };
+          const getBtnText = (el: HTMLElement) =>
+            (el instanceof HTMLInputElement ? el.value : el.innerText || el.getAttribute('value') || '').replace(/\s+/g, '');
 
-      if (score >= 0 && score + fIdx >= bestScore) {
-        bestScore = score + fIdx;
-        bestFrame = frame;
+          const rawPool = Array.from(
+            document.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span, div')
+          ).filter((el) => {
+            if (!isVis(el) || (el as HTMLButtonElement).disabled) return false;
+            const txt = getBtnText(el);
+            return txt === '确定' || txt === '确认';
+          });
+
+          const rawSet = new Set<HTMLElement>(rawPool);
+          const isSemantic = (el: HTMLElement) =>
+            el.tagName === 'BUTTON' || el.tagName === 'A' || el.tagName === 'INPUT';
+
+          // 去重：优先保留语义化按钮（button/a/input）跳过其内层 span，跳过包裹内层按钮的外层 div/span
+          const deduped = rawPool.filter((el) => {
+            if (!isSemantic(el)) {
+              let p = el.parentElement;
+              while (p) {
+                if (rawSet.has(p) && isSemantic(p)) return false;
+                p = p.parentElement;
+              }
+              const hasInnerMatch = Array.from(el.querySelectorAll<HTMLElement>('*')).some((child) => rawSet.has(child));
+              if (hasInnerMatch) return false;
+            }
+            return true;
+          });
+
+          const results: Array<{
+            id: string;
+            cx: number;
+            cy: number;
+            zPath: number[];
+            domOrder: number;
+            docOrder: number;
+            isAlertModal: boolean;
+          }> = [];
+
+          deduped.forEach((rawEl, idx) => {
+            let el = rawEl;
+            let r = el.getBoundingClientRect();
+            if (r.top < 0 || r.bottom > window.innerHeight || r.left < 0 || r.right > window.innerWidth) {
+              el.scrollIntoView({ block: 'center', inline: 'center' });
+              r = el.getBoundingClientRect();
+            }
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) return;
+
+            const hit = document.elementFromPoint(cx, cy) as HTMLElement | null;
+            if (!hit) return;
+            const txt = getBtnText(el);
+            if (hit !== el && !el.contains(hit)) {
+              // 兼容内层文字 span 设置了 pointer-events:none 而由紧邻父按钮元素承接点击
+              const hr = hit.getBoundingClientRect();
+              if (
+                hit.contains(el) &&
+                getBtnText(hit) === txt &&
+                hr.width >= 18 &&
+                hr.width <= 320 &&
+                hr.height >= 16 &&
+                hr.height <= 90
+              ) {
+                el = hit;
+              } else {
+                return; // 被同 frame 遮罩或上层弹窗挡住，直接剔除！
+              }
+            }
+
+            // 沿完整祖先链计算真实 CSS 层叠上下文 zPath 与最外层层叠容器 DOM 顺序
+            const zPath: number[] = [];
+            let domOrder = 0;
+            let isAlertModal = false;
+            let cur: HTMLElement | null = el;
+            while (cur && cur !== document.documentElement) {
+              const cst = getComputedStyle(cur);
+              const parentDisplay = cur.parentElement ? getComputedStyle(cur.parentElement).display : '';
+              const isFlexOrGridChild = /flex|grid/.test(parentDisplay);
+              const zNum = parseInt(cst.zIndex, 10);
+              if (!Number.isNaN(zNum) && (cst.position !== 'static' || isFlexOrGridChild)) {
+                zPath.unshift(zNum);
+                if (cur.parentElement) {
+                  domOrder = Array.prototype.indexOf.call(cur.parentElement.children, cur);
+                }
+              }
+              const cr = cur.getBoundingClientRect();
+              if (cr.width >= 180 && cr.width <= 680 && cr.height >= 80 && cr.height <= 450) {
+                const ct = (cur.innerText || '').trim();
+                if (ct.includes('系统提示') && /为空|请选择|不能为空|失败|错误/.test(ct) && ct.length <= 240) {
+                  isAlertModal = true;
+                }
+              }
+              cur = cur.parentElement;
+            }
+
+            const id = `${prefix}_${idx}`;
+            el.setAttribute('data-oa-cfm-id', id);
+            results.push({ id, cx, cy, zPath, domOrder, docOrder: idx, isAlertModal });
+          });
+
+          return results;
+        }, `f${fIdx}`)
+        .catch(() => []);
+
+      for (const cand of localCands) {
+        if (cand.isAlertModal) continue;
+
+        let curFrame: Frame = frame;
+        let ptX = cand.cx;
+        let ptY = cand.cy;
+        let occludedByParent = false;
+        const ancestorZSegments: number[][] = [];
+        let topDomOrder = cand.domOrder;
+        let topIsAlert = false;
+
+        // 若按钮位于子 iframe 中，逐级向上在每个父 frame 执行坐标映射与 elementFromPoint 遮挡校验！
+        while (curFrame.parentFrame()) {
+          const parent = curFrame.parentFrame()!;
+          const feHandle = await curFrame.frameElement().catch(() => null);
+          if (!feHandle) {
+            occludedByParent = true;
+            break;
+          }
+          const parentCheck = await feHandle
+            .evaluate(
+              (iframeEl: Element, pt: { x: number; y: number }) => {
+                const el = iframeEl as HTMLElement;
+                const st = getComputedStyle(el);
+                let rect = el.getBoundingClientRect();
+                if (
+                  rect.width <= 0 ||
+                  rect.height <= 0 ||
+                  st.visibility === 'hidden' ||
+                  st.display === 'none' ||
+                  parseFloat(st.opacity) <= 0.05
+                ) {
+                  return { ok: false, nextX: 0, nextY: 0, zPath: [] as number[], domOrder: 0, isAlert: false };
+                }
+                const bl = parseFloat(st.borderLeftWidth) || 0;
+                const bt = parseFloat(st.borderTopWidth) || 0;
+                const pl = parseFloat(st.paddingLeft) || 0;
+                const ptPad = parseFloat(st.paddingTop) || 0;
+                let px = rect.left + bl + pl + pt.x;
+                let py = rect.top + bt + ptPad + pt.y;
+                if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) {
+                  el.scrollIntoView({ block: 'center', inline: 'center' });
+                  rect = el.getBoundingClientRect();
+                  px = rect.left + bl + pl + pt.x;
+                  py = rect.top + bt + ptPad + pt.y;
+                }
+                if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) {
+                  return { ok: false, nextX: px, nextY: py, zPath: [] as number[], domOrder: 0, isAlert: false };
+                }
+                const hit = document.elementFromPoint(px, py);
+                if (!hit || (hit !== el && !el.contains(hit))) {
+                  return { ok: false, nextX: px, nextY: py, zPath: [] as number[], domOrder: 0, isAlert: false };
+                }
+
+                const zStack: number[] = [];
+                let domOrd = 0;
+                let isAlert = false;
+                let cur: HTMLElement | null = el;
+                while (cur && cur !== document.documentElement) {
+                  const cst = getComputedStyle(cur);
+                  const parentDisplay = cur.parentElement ? getComputedStyle(cur.parentElement).display : '';
+                  const isFlexOrGridChild = /flex|grid/.test(parentDisplay);
+                  const zNum = parseInt(cst.zIndex, 10);
+                  if (!Number.isNaN(zNum) && (cst.position !== 'static' || isFlexOrGridChild)) {
+                    zStack.unshift(zNum);
+                    if (cur.parentElement) {
+                      domOrd = Array.prototype.indexOf.call(cur.parentElement.children, cur);
+                    }
+                  }
+                  const cr = cur.getBoundingClientRect();
+                  if (cr.width >= 180 && cr.width <= 680 && cr.height >= 80 && cr.height <= 450) {
+                    const ct = (cur.innerText || '').trim();
+                    if (ct.includes('系统提示') && /为空|请选择|不能为空|失败|错误/.test(ct) && ct.length <= 240) {
+                      isAlert = true;
+                    }
+                  }
+                  cur = cur.parentElement;
+                }
+                return { ok: true, nextX: px, nextY: py, zPath: zStack, domOrder: domOrd, isAlert };
+              },
+              { x: ptX, y: ptY }
+            )
+            .catch(() => null);
+          await feHandle.dispose().catch(() => {});
+
+          if (!parentCheck || !parentCheck.ok) {
+            occludedByParent = true;
+            break;
+          }
+          ancestorZSegments.unshift(parentCheck.zPath);
+          if (parentCheck.zPath.length > 0) {
+            topDomOrder = parentCheck.domOrder;
+          }
+          if (parentCheck.isAlert) topIsAlert = true;
+          ptX = parentCheck.nextX;
+          ptY = parentCheck.nextY;
+          curFrame = parent;
+        }
+
+        if (occludedByParent || topIsAlert) continue;
+
+        const fullZPath = [...ancestorZSegments.flat(), ...cand.zPath];
+        candidates.push({
+          frame,
+          id: cand.id,
+          fullZPath,
+          topDomOrder,
+          inPreferredFrame: Boolean(preferredFrame && frame === preferredFrame),
+          frameDepth,
+          frameIdx: fIdx,
+          docOrder: cand.docOrder,
+        });
       }
     }
 
-    if (!bestFrame) return false;
-    const tagged = await bestFrame
-      .evaluate(() => {
-        document.querySelectorAll('[data-oa-modal-confirm]').forEach((el) => el.removeAttribute('data-oa-modal-confirm'));
-        const isVis = (el: HTMLElement) => {
-          const r = el.getBoundingClientRect();
-          const st = getComputedStyle(el);
-          return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-        };
-        const modalSelectors =
-          '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
-        const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
-        const candidates = visModals
-          .map((m, idx) => ({
-            el: m,
-            z: parseInt(getComputedStyle(m).zIndex || '0', 10) || 0,
-            idx,
-          }))
-          .sort((a, b) => (b.z !== a.z ? b.z - a.z : b.idx - a.idx));
+    if (candidates.length === 0) return false;
 
-        const tagInRoot = (root: HTMLElement | Document): boolean => {
-          const btnPool = Array.from(
-            root.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span')
-          ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
-          for (const lbl of ['确定', '确认']) {
-            const matches = btnPool.filter(
-              (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === lbl
-            );
-            if (matches.length > 0) {
-              const target = matches[matches.length - 1];
-              target.setAttribute('data-oa-modal-confirm', '1');
-              return true;
-            }
-          }
-          return false;
-        };
+    const compareZPaths = (a: number[], b: number[]): number => {
+      const len = Math.max(a.length, b.length);
+      for (let i = 0; i < len; i++) {
+        const av = a[i] ?? 0;
+        const bv = b[i] ?? 0;
+        if (av !== bv) return av - bv;
+      }
+      return 0;
+    };
 
-        for (const c of candidates) {
-          if (tagInRoot(c.el)) return true;
-        }
-        return tagInRoot(document);
-      })
-      .catch(() => false);
+    candidates.sort((a, b) => {
+      const zDiff = compareZPaths(b.fullZPath, a.fullZPath);
+      if (zDiff !== 0) return zDiff;
+      if (b.topDomOrder !== a.topDomOrder) return b.topDomOrder - a.topDomOrder;
+      if (a.inPreferredFrame !== b.inPreferredFrame) return a.inPreferredFrame ? -1 : 1;
+      if (b.frameDepth !== a.frameDepth) return b.frameDepth - a.frameDepth;
+      if (b.frameIdx !== a.frameIdx) return b.frameIdx - a.frameIdx;
+      return b.docOrder - a.docOrder;
+    });
 
-    if (!tagged) return false;
-    try {
-      await bestFrame.locator('[data-oa-modal-confirm="1"]').first().click({ timeout: 2500 });
-      return true;
-    } catch {
-      return bestFrame
-        .evaluate(() => {
-          const el = document.querySelector<HTMLElement>('[data-oa-modal-confirm="1"]');
-          if (!el) return false;
-          el.click();
-          return true;
-        })
-        .catch(() => false);
+    // 严禁使用 { force: true } 或 JS el.click() 绕过遮罩穿透点击底层模态框！
+    for (const cand of candidates) {
+      if (targetPage.isClosed() || cand.frame.isDetached()) continue;
+      try {
+        await cand.frame.locator(`[data-oa-cfm-id="${cand.id}"]`).first().click({ timeout: 2500 });
+        return true;
+      } catch {
+        continue;
+      }
     }
+    return false;
   }
 
   /**
@@ -1283,7 +1591,7 @@ export class PageAgent {
   async driveSeeyonOrgTreePersonPicker(
     hostPage: Page,
     targetNames: string[]
-  ): Promise<{ found: boolean; pickedNames: string[]; missingNames: string[] }> {
+  ): Promise<{ found: boolean; pickedNames: string[]; missingNames: string[]; confirmClosed?: boolean }> {
     const candidatePages = [
       ...hostPage.context().pages().filter((p) => !p.isClosed() && p !== hostPage),
       hostPage,
@@ -1295,12 +1603,20 @@ export class PageAgent {
     for (const p of candidatePages) {
       if (p.isClosed()) continue;
       for (const frame of this.getActiveFrames(p)) {
+        if (await this.isFrameVisuallyHidden(frame)) continue;
         const isOrgPicker = await frame
           .evaluate(() => {
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
             const txt = document.body?.innerText || '';
-            const hasSelectedCounter = /已选\s*\d+\s*个/.test(txt);
             const hasTabs = (txt.includes('部门') && txt.includes('人员')) || (txt.includes('最近') && txt.includes('岗位'));
-            return hasSelectedCounter && hasTabs;
+            if (!hasTabs) return false;
+            return Array.from(document.querySelectorAll<HTMLElement>('div, span, p, label, td, th')).some(
+              (el) => isVis(el) && /已选\s*\d+\s*个/.test((el.innerText || '').trim())
+            );
           })
           .catch(() => false);
         if (isOrgPicker) {
@@ -1665,13 +1981,46 @@ export class PageAgent {
       }
     }
 
-    // 6. 仅在右侧已选区确认出现全部目标人员后，点击下方蓝色「确定」按钮！
-    if (pickedNames.length > 0 && missingNames.length === 0 && !pickerPage.isClosed()) {
-      await this.clickTopmostModalConfirm(pickerPage).catch(() => false);
-      await new Promise((r) => setTimeout(r, 700));
+    // 6. 仅在右侧已选区确认出现全部目标人员后，点击最顶层未被遮挡的蓝色「确定」按钮，并验证选人弹窗真正关闭！
+    let confirmClosed = false;
+    if (pickedNames.length > 0 && missingNames.length === 0) {
+      if (pickerPage.isClosed()) {
+        confirmClosed = true;
+      } else {
+        const clicked = await this.clickTopmostModalConfirm(pickerPage, pickerFrame).catch(() => false);
+        if (clicked) {
+          for (let w = 0; w < 10; w++) {
+            await new Promise((r) => setTimeout(r, 250));
+            if (pickerPage.isClosed() || pickerFrame.isDetached()) {
+              confirmClosed = true;
+              break;
+            }
+            if (await this.isFrameVisuallyHidden(pickerFrame)) {
+              confirmClosed = true;
+              break;
+            }
+            const stillOpen = await pickerFrame
+              .evaluate(() => {
+                const isVis = (el: HTMLElement) => {
+                  const r = el.getBoundingClientRect();
+                  const st = getComputedStyle(el);
+                  return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+                };
+                return Array.from(document.querySelectorAll<HTMLElement>('div, span, p, label, td, th')).some(
+                  (el) => isVis(el) && /已选\s*\d+\s*个/.test((el.innerText || '').trim())
+                );
+              })
+              .catch(() => false);
+            if (!stillOpen) {
+              confirmClosed = true;
+              break;
+            }
+          }
+        }
+      }
     }
 
-    return { found: true, pickedNames, missingNames };
+    return { found: true, pickedNames, missingNames, confirmClosed };
   }
 
   /**
@@ -1701,10 +2050,21 @@ export class PageAgent {
       const pages = [...page.context().pages().filter((p) => !p.isClosed() && p !== page), page];
       for (const p of pages) {
         for (const frame of this.getActiveFrames(p)) {
+          if (await this.isFrameVisuallyHidden(frame)) continue;
           const hit = await frame
             .evaluate(() => {
+              const isVis = (el: HTMLElement) => {
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+              };
               const txt = document.body?.innerText || '';
-              return /已选\s*\d+\s*个/.test(txt) && ((txt.includes('部门') && txt.includes('人员')) || (txt.includes('最近') && txt.includes('岗位')));
+              if (!((txt.includes('部门') && txt.includes('人员')) || (txt.includes('最近') && txt.includes('岗位')))) {
+                return false;
+              }
+              return Array.from(document.querySelectorAll<HTMLElement>('div, span, p, label, td, th')).some(
+                (el) => isVis(el) && /已选\s*\d+\s*个/.test((el.innerText || '').trim())
+              );
             })
             .catch(() => false);
           if (hit) return true;
@@ -1751,10 +2111,19 @@ export class PageAgent {
         detail: `在加签选人窗口中未成功选中（未出现在右侧已选栏）：${pickRes.missingNames.join('、')}（已选：${pickRes.pickedNames.join('、') || '无'}）`,
       };
     }
+    if (pickRes.confirmClosed === false) {
+      return {
+        ok: false,
+        mode,
+        pickedNames: pickRes.pickedNames,
+        detail: `已选入加签人员 ${pickRes.pickedNames.join('、')}，但选人窗未能自动点击顶层「确定」关闭，请在浏览器手动点「确定」继续`,
+      };
+    }
 
     // 3. 轮询等待「加签」设置弹窗出现（最长 4.5 秒适配 WebVPN），并配置流程模式与回流选项
     let configApplied = false;
     let configHostPage: Page | null = null;
+    let configFrame: Frame | undefined;
 
     for (let w = 0; w < 12 && !configApplied; w++) {
       await new Promise((r) => setTimeout(r, 380));
@@ -1857,6 +2226,7 @@ export class PageAgent {
           if (applied) {
             configApplied = true;
             configHostPage = p;
+            configFrame = frame;
             break;
           }
         }
@@ -1875,7 +2245,7 @@ export class PageAgent {
 
     await new Promise((r) => setTimeout(r, 300));
     if (!configHostPage.isClosed()) {
-      await this.clickTopmostModalConfirm(configHostPage).catch(() => false);
+      await this.clickTopmostModalConfirm(configHostPage, configFrame).catch(() => false);
     }
     await new Promise((r) => setTimeout(r, 850));
 

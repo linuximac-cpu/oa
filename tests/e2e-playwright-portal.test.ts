@@ -1745,4 +1745,281 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 90000);
+
+  it('v1.0.7 致远 OA 两层叠层弹窗（Level 1 会签岗被遮罩盖住 + Level 2 嵌套 iframe 选人窗/父页脚确定）严禁穿透点底层确定引发「会签岗执行人为空」叠层黑屏', async () => {
+    let alertPopCount = 0;
+    let submittedExecutors: string[] = [];
+
+    const buildOrgIframeHtml = (includeInnerConfirm: boolean) => `<!doctype html><html><head><meta charset="utf-8"><style>
+      body { font-family: sans-serif; margin: 0; padding: 12px; background: #fff; }
+    </style></head><body>
+      <div><strong>福州职业技术大学</strong></div>
+      <div><span>最近</span> <span>部门</span> <span>组</span> <span>岗位</span></div>
+      <div style="display:flex; gap:14px; margin-top:8px;">
+        <div style="width:330px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; border:1px solid #ccc; padding:2px 6px;">
+            <input id="org_q" type="text" style="width:120px; border:none; outline:none;" />
+            <em id="org_mag" class="ico16 search_16" style="display:inline-block;width:20px;height:20px;cursor:pointer;" onclick="window.runSearch()">🔍</em>
+          </div>
+          <div style="margin-top:6px;">● 人员 ○ 岗位</div>
+          <div id="org_list" style="margin-top:6px;">
+            <label style="display:block;"><input type="checkbox" /> 全选</label>
+          </div>
+        </div>
+        <div style="width:260px; border-left:1px solid #eee; padding-left:10px;">
+          <div style="display:flex; justify-content:space-between;">
+            <span id="sel_hdr">已选0个</span>
+            <span><input type="checkbox" checked /> 头像 <em class="ico16 search_16" style="display:inline-block;width:18px;height:18px;">🔍</em></span>
+          </div>
+          <div id="sel_box" style="margin-top:8px;"></div>
+        </div>
+      </div>
+      ${
+        includeInnerConfirm
+          ? `<div style="margin-top:16px; text-align:right;">
+               <a id="iframe_ok" href="javascript:void(0)" class="common_button common_button_emphasize" style="display:inline-block;padding:6px 18px;background:#2563eb;color:#fff;text-decoration:none;" onclick="window.parent.onL2Confirm(window._picked || [])"><span>确 定</span></a>
+               <a href="javascript:void(0)" style="display:inline-block;padding:6px 16px;border:1px solid #ccc;margin-left:8px;">取消</a>
+             </div>`
+          : ''
+      }
+      <script>
+        const PEOPLE = [
+          { name: '陈洁', title: '部长/宣传统战部' },
+          { name: '彭胜敏', title: '实训中心' },
+          { name: '李晋', title: '副主任' }
+        ];
+        window._picked = [];
+        window.toggleP = function(cb) {
+          const n = cb.getAttribute('data-name');
+          if (cb.checked) { if (!window._picked.includes(n)) window._picked.push(n); }
+          else { window._picked = window._picked.filter(x => x !== n); }
+          document.getElementById('sel_hdr').innerText = '已选' + window._picked.length + '个';
+          document.getElementById('sel_box').innerHTML = window._picked.map(x => '<div><strong>' + x + '</strong></div>').join('');
+          window.parent._iframePicked = window._picked.slice();
+        };
+        window.runSearch = function() {
+          const q = (document.getElementById('org_q').value || '').trim();
+          setTimeout(() => {
+            const hits = PEOPLE.filter(p => !q || p.name.includes(q));
+            document.getElementById('org_list').innerHTML =
+              '<label style="display:block;"><input type="checkbox" /> 全选</label>' +
+              hits.map(p => '<label style="display:block;"><input type="checkbox" data-name="' + p.name + '" ' + (window._picked.includes(p.name) ? 'checked' : '') + ' onchange="window.toggleP(this)" /> ' + p.name + ' ' + p.title + '</label>').join('');
+          }, 220);
+        };
+      </script>
+    </body></html>`;
+
+    const buildHostHtml = (mode: 'iframe_confirm' | 'parent_footer_confirm' | 'preexisting_alert') => `<!doctype html><html><head><meta charset="utf-8"><style>
+      body { font-family: sans-serif; margin: 0; padding: 20px; }
+      .mask-layer { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.42); }
+      .seeyon_custom_win { position: fixed; background: #fff; border: 1px solid #ccc; padding: 16px; box-shadow: 0 4px 16px rgba(0,0,0,0.2); }
+    </style></head><body>
+      <h2>校内请示报告文件传阅单</h2>
+      <div id="status"></div>
+
+      <!-- Level 1: 故意使用未在旧白名单里的自定义类名 seeyon_custom_win + z-index: 1000 -->
+      <div id="l1_mask" class="mask-layer" style="z-index:999;"></div>
+      <div id="l1_win" class="seeyon_custom_win" style="z-index:1000; left:100px; top:70px; width:720px; height:360px;">
+        <h3>选择节点执行人</h3>
+        <div>分支和人员选项</div>
+        <table style="margin-top:12px;">
+          <tr>
+            <td><input type="checkbox" id="chk_cs" checked /></td>
+            <td>会签岗 [会签] (多人执行) 手动选择分支</td>
+            <td><input id="cs_val" type="text" readonly value="<点击此处选择人员>" onclick="window.openL2()" style="width:240px; cursor:pointer;" /></td>
+          </tr>
+        </table>
+        <div style="position:absolute; right:20px; bottom:18px;">
+          <button id="l1_confirm" type="button" style="padding:6px 18px;" onclick="window.onL1Confirm()">确定</button>
+          <button type="button" style="padding:6px 16px;">取消</button>
+        </div>
+      </div>
+
+      <!-- Level 2: 遮罩 z-index: 1999 严密覆盖 Level 1，弹窗容器 z-index: 2000 嵌套 iframe -->
+      <div id="l2_mask" class="mask-layer" style="display:none; z-index:1999;"></div>
+      <div id="l2_win" class="seeyon_custom_win" style="display:none; z-index:2000; left:140px; top:50px; width:680px; height:430px;">
+        <iframe id="l2_iframe" src="about:blank" style="width:100%; height:${mode === 'parent_footer_confirm' ? '360px' : '410px'}; border:none;"></iframe>
+        ${
+          mode === 'parent_footer_confirm'
+            ? `<div style="text-align:right; padding-top:8px;">
+                 <a id="l2_parent_ok" href="javascript:void(0)" style="display:inline-block;padding:6px 18px;background:#2563eb;color:#fff;text-decoration:none;" onclick="window.onL2Confirm(window._iframePicked || [])">确定</a>
+                 <a href="javascript:void(0)" style="display:inline-block;padding:6px 16px;border:1px solid #ccc;margin-left:8px;">取消</a>
+               </div>`
+            : ''
+        }
+      </div>
+
+      <div id="alerts_root"></div>
+
+      <script>
+        window._chosen = [];
+        window._iframePicked = [];
+        window._alertZ = 3000;
+        window.openL2 = function() {
+          document.getElementById('l2_mask').style.display = 'block';
+          document.getElementById('l2_win').style.display = 'block';
+          document.getElementById('l2_iframe').src = '${mode === 'iframe_confirm' ? '/iframe-inner-ok' : '/iframe-no-ok'}';
+        };
+        window.onL2Confirm = function(names) {
+          document.getElementById('l2_mask').style.display = 'none';
+          document.getElementById('l2_win').style.display = 'none';
+          document.getElementById('l2_iframe').src = 'about:blank';
+          // 模拟 WebVPN 450ms 异步回填 Level 1 执行人！
+          setTimeout(() => {
+            window._chosen = names.slice();
+            document.getElementById('cs_val').value = names.join('、');
+          }, 450);
+        };
+        window.spawnSystemAlert = function(msg) {
+          fetch('/api/alert-pop', { method: 'POST' });
+          const z = (window._alertZ += 10);
+          const wrap = document.getElementById('alerts_root');
+          const m = document.createElement('div');
+          m.className = 'mask-layer';
+          m.style.zIndex = String(z - 1);
+          const box = document.createElement('div');
+          box.className = 'seeyon_custom_win';
+          box.style.cssText = 'z-index:' + z + '; left:300px; top:160px; width:400px; height:210px;';
+          box.innerHTML = '<div>系统提示</div><div style="margin:24px 0;">' + msg + '</div><div style="text-align:right;"><button type="button" onclick="this.parentElement.parentElement.remove()">确定</button></div>';
+          wrap.appendChild(m);
+          wrap.appendChild(box);
+        };
+        window.onL1Confirm = function() {
+          if (!window._chosen || window._chosen.length === 0) {
+            window.spawnSystemAlert('会签岗执行人为空，请选择！');
+            return;
+          }
+          fetch('/api/stacked-submit', {
+            method: 'POST',
+            body: JSON.stringify({ executors: window._chosen })
+          }).then(() => {
+            document.getElementById('l1_mask').style.display = 'none';
+            document.getElementById('l1_win').style.display = 'none';
+            document.getElementById('status').innerText = '已提交:' + window._chosen.join(',');
+          });
+        };
+        ${mode === 'preexisting_alert' ? "window.addEventListener('DOMContentLoaded', () => window.spawnSystemAlert('会签岗执行人为空，请选择！'));" : ''}
+      </script>
+    </body></html>`;
+
+    const srv = http.createServer((req, res) => {
+      const reqUrl = req.url || '/';
+      if (reqUrl === '/case-iframe-ok') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(buildHostHtml('iframe_confirm'));
+        return;
+      }
+      if (reqUrl === '/case-parent-footer-ok') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(buildHostHtml('parent_footer_confirm'));
+        return;
+      }
+      if (reqUrl === '/case-preexisting-alert') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(buildHostHtml('preexisting_alert'));
+        return;
+      }
+      if (reqUrl === '/iframe-inner-ok') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(buildOrgIframeHtml(true));
+        return;
+      }
+      if (reqUrl === '/iframe-no-ok') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(buildOrgIframeHtml(false));
+        return;
+      }
+      if (reqUrl === '/api/alert-pop') {
+        alertPopCount++;
+        res.writeHead(200);
+        res.end('ok');
+        return;
+      }
+      if (reqUrl === '/api/stacked-submit') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          submittedExecutors = JSON.parse(body || '{}').executors || [];
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end('404');
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address();
+    const base = addr && typeof addr === 'object' ? `http://127.0.0.1:${addr.port}` : '';
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-seeyon-v107-'));
+    const db = new LocalDb(dir, path.join(dir, '归档'));
+    const secrets = new SecretStore(dir);
+    db.updateSettings({ headlessMode: true });
+    const qwen = new QwenClient(() => ({ llm: db.getSettings().llm, apiKey: '' }));
+    const sess = new SessionManager(db, secrets);
+    const agent = new PageAgent(db, qwen);
+
+    const oaFlow = {
+      deputyLeaderNames: ['侯阳青'],
+      deputyLeaderName: '侯阳青',
+      skipDeputyLeader: false,
+      deptHeadNames: ['林风人'],
+      deptHeadName: '林风人',
+      countersignNames: ['陈洁', '彭胜敏'],
+      countersignName: '陈洁、彭胜敏',
+      skipCountersign: false,
+      vicePresidentNames: ['张兰英'],
+      vicePresidentName: '张兰英',
+      needPresidentApproval: false,
+      needSecretaryApproval: false,
+    };
+
+    try {
+      const ctx = await sess.ensureBrowser();
+
+      // 场景 A：Level 2 选人窗和「确 定」按钮都在嵌套 iframe 内，遮罩盖住父页 Level 1 的「确定」
+      const pageA = await ctx.newPage();
+      await pageA.setViewportSize({ width: 1200, height: 760 });
+      await pageA.goto(`${base}/case-iframe-ok`);
+      const resA = await agent.handleSeeyonBranchOrPersonDialog(pageA, oaFlow);
+      expect(resA.dialogFound).toBe(true);
+      expect(resA.resolved).toBe(true);
+      expect(alertPopCount).toBe(0); // 绝不能穿透遮罩误点底层确定弹出「会签岗执行人为空」！
+      expect(submittedExecutors).toEqual(['陈洁', '彭胜敏']);
+      await pageA.close();
+
+      // 场景 B：Level 2 选人主体在嵌套 iframe 内，而「确定」在父页 z=2000 弹窗页脚（与被遮罩盖住的 Level 1 确定同在 mainFrame！）
+      submittedExecutors = [];
+      const pageB = await ctx.newPage();
+      await pageB.setViewportSize({ width: 1200, height: 760 });
+      await pageB.goto(`${base}/case-parent-footer-ok`);
+      const resB = await agent.handleSeeyonBranchOrPersonDialog(pageB, oaFlow);
+      expect(resB.dialogFound).toBe(true);
+      expect(resB.resolved).toBe(true);
+      expect(alertPopCount).toBe(0);
+      expect(submittedExecutors).toEqual(['陈洁', '彭胜敏']);
+      await pageB.close();
+
+      // 场景 C：页面已存在「系统提示：会签岗执行人为空，请选择！」时，立即中止循环，绝不反复点击叠层黑屏！
+      alertPopCount = 0;
+      const pageC = await ctx.newPage();
+      await pageC.setViewportSize({ width: 1200, height: 760 });
+      await pageC.goto(`${base}/case-preexisting-alert`);
+      await new Promise((r) => setTimeout(r, 250));
+      const popsBefore = alertPopCount;
+      expect(popsBefore).toBe(1);
+      const resC = await agent.handleSeeyonBranchOrPersonDialog(pageC, oaFlow);
+      expect(resC.dialogFound).toBe(true);
+      expect(resC.resolved).toBe(false);
+      expect(resC.dialogText).toContain('会签岗执行人为空');
+      expect(alertPopCount).toBe(popsBefore); // 0 次追加弹框、0 层新增黑遮罩！
+      await pageC.close();
+    } finally {
+      await sess.close();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
 });
