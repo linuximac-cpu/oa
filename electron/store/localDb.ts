@@ -43,16 +43,22 @@ export interface RuleBookExportBundle {
  * 每次写入均采用「写临时文件 → 原子 rename」并保留最近备份，防止崩溃损坏数据。
  */
 export class LocalDb {
+  private readonly dataDir: string;
   private readonly dbPath: string;
   private readonly backupPath: string;
   private state: DatabaseSnapshot;
 
   constructor(dataDir: string, defaultArchiveRoot?: string) {
     fs.mkdirSync(dataDir, { recursive: true });
+    this.dataDir = dataDir;
     this.dbPath = path.join(dataDir, 'fvti-oa-db.json');
     this.backupPath = path.join(dataDir, 'fvti-oa-db.bak.json');
     const archiveRoot = defaultArchiveRoot || path.join(os.homedir(), 'Documents', '校内事项归档');
     this.state = this.load(archiveRoot);
+  }
+
+  getDataDir(): string {
+    return this.dataDir;
   }
 
   private createInitialState(archiveRoot: string): DatabaseSnapshot {
@@ -107,10 +113,31 @@ export class LocalDb {
           Array.from(new Set([...a, ...b].map((s) => s.trim()).filter(Boolean)));
         existingHist.deputyLeaders = mergeUnique(existingHist.deputyLeaders, normDefaultFlow.deputyLeaderNames || []);
         existingHist.deptHeads = mergeUnique(existingHist.deptHeads, normDefaultFlow.deptHeadNames || []);
+        existingHist.addSigners = mergeUnique(existingHist.addSigners, normDefaultFlow.addSignNames || []);
         existingHist.countersigners = mergeUnique(existingHist.countersigners, normDefaultFlow.countersignNames || []);
         existingHist.vicePresidents = mergeUnique(existingHist.vicePresidents, normDefaultFlow.vicePresidentNames || []);
         existingHist.presidents = mergeUnique(existingHist.presidents, normDefaultFlow.presidentNames || []);
         existingHist.secretaries = mergeUnique(existingHist.secretaries, normDefaultFlow.secretaryNames || []);
+
+        // 软件被意外关闭后重新启动时，自动恢复停留在 running 的中断状态，严防死锁或误重发
+        const recoveredCases: CaseData[] = (Array.isArray(parsed.cases) ? parsed.cases : []).map((c) => {
+          const st = { ...c.stageStatus };
+          let mutated = false;
+          for (const key of ['oa', 'procurement', 'acceptance', 'asset', 'finance'] as const) {
+            if (st[key] === 'running') {
+              if (key === 'oa' && (c.oaSentConfirmed || c.oaCurrentApprover || c.oaAffairId)) {
+                st[key] = 'awaiting_approval';
+              } else if (key === 'procurement' && c.procurementTrackingNo) {
+                st[key] = 'awaiting_approval';
+              } else {
+                st[key] = 'pending';
+              }
+              mutated = true;
+            }
+          }
+          if (mutated) needPersistMigration = true;
+          return mutated ? { ...c, stageStatus: st } : c;
+        });
 
         const loaded: DatabaseSnapshot = {
           version: 1,
@@ -140,7 +167,7 @@ export class LocalDb {
               ...(rawMem.assetPrefs || {}),
             },
           },
-          cases: Array.isArray(parsed.cases) ? parsed.cases : [],
+          cases: recoveredCases,
           attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
           learnedRules: Array.isArray(parsed.learnedRules) ? parsed.learnedRules : [],
           learnedMappings: Array.isArray(parsed.learnedMappings) ? parsed.learnedMappings : [],
@@ -232,6 +259,7 @@ export class LocalDb {
       const norm = normalizeOaFlow(flow);
       pushUnique(hist.deputyLeaders, norm.deputyLeaderNames || []);
       pushUnique(hist.deptHeads, norm.deptHeadNames || []);
+      pushUnique(hist.addSigners, norm.addSignNames || []);
       pushUnique(hist.countersigners, norm.countersignNames || []);
       pushUnique(hist.vicePresidents, norm.vicePresidentNames || []);
       pushUnique(hist.presidents, norm.presidentNames || []);
@@ -239,6 +267,7 @@ export class LocalDb {
       pushUnique(m.reviewers, [
         ...(norm.deputyLeaderNames || []),
         ...(norm.deptHeadNames || []),
+        ...(norm.addSignNames || []),
         ...(norm.countersignNames || []),
       ]);
       m.defaultOaFlow = norm;

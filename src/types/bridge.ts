@@ -63,6 +63,7 @@ export interface OaDesktopBridge {
     bucket:
       | 'deputyLeaders'
       | 'deptHeads'
+      | 'addSigners'
       | 'countersigners'
       | 'vicePresidents'
       | 'presidents'

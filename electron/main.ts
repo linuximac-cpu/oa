@@ -84,7 +84,7 @@ function initBackend(): void {
   orchestrator = new WorkflowOrchestrator(db, archive, qwen, session, pageAgent, (evt) => {
     broadcastEvent(evt);
   });
-  orchestrator.startApprovalPolling();
+  orchestrator.startApprovalPolling(true);
 }
 
 function registerIpcHandlers(): void {

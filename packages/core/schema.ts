@@ -266,6 +266,9 @@ export interface OaApprovalFlowConfig {
   skipDeputyLeader: boolean;
   deptHeadNames?: string[];
   deptHeadName: string;
+  /** 流程回流到发起人时需先「加签」的人员（可选；1人自动选「串发+流程回到我」，多人自动选「并发」） */
+  addSignNames?: string[];
+  addSignName?: string;
   countersignNames?: string[];
   countersignName: string;
   skipCountersign: boolean;
@@ -286,6 +289,10 @@ export function normalizeOaFlow(partial?: Partial<OaApprovalFlowConfig>): OaAppr
     partial?.deptHeadNames !== undefined
       ? parsePersonNameList(partial.deptHeadNames)
       : parsePersonNameList(partial?.deptHeadName);
+  const addSignNames =
+    partial?.addSignNames !== undefined
+      ? parsePersonNameList(partial.addSignNames)
+      : parsePersonNameList(partial?.addSignName);
   const countersignNames =
     partial?.countersignNames !== undefined
       ? parsePersonNameList(partial.countersignNames)
@@ -303,6 +310,8 @@ export function normalizeOaFlow(partial?: Partial<OaApprovalFlowConfig>): OaAppr
     skipDeputyLeader: Boolean(partial?.skipDeputyLeader),
     deptHeadNames,
     deptHeadName: deptHeadNames.join('、'),
+    addSignNames,
+    addSignName: addSignNames.join('、'),
     countersignNames,
     countersignName: countersignNames.join('、'),
     skipCountersign: Boolean(partial?.skipCountersign),
@@ -411,9 +420,17 @@ export interface CaseData {
   oaBody: string;
   oaDate: string;
   oaTrackingId?: string;
-  /** 致远 OA 多节点审批流人员配置（部门副职/部门主管单人，会签/分管校领导支持并列多人） */
+  /** 致远 OA 多节点审批流人员配置（部门副职/部门主管单人，加签/会签/分管校领导支持并列多人） */
   oaFlow?: OaApprovalFlowConfig;
-  /** 后台/手动巡检实时采集的当前待办人姓名（如「侯阳青」「林风人」「已结束」） */
+  /** 致远 OA 是否已确认在系统中真实发出（防重启或续跑时重复新建同一请示模板） */
+  oaSentConfirmed?: boolean;
+  /** 致远 OA 预设加签人员是否已完成加签提交（避免二次回流时重复加签） */
+  oaAddSignDone?: boolean;
+  /** 致远 OA 事项 affairId（打开待办/详情时自动采集，便于精准断点中继） */
+  oaAffairId?: string;
+  /** 当前 OA 审批环节节点说明（如「已加签给李晋（串发·流程回到我），等待回流」） */
+  oaFlowStageNote?: string;
+  /** 后台/手动巡检实时采集的当前待办人姓名（如「侯阳青」「林风人」「李晋」「已结束」） */
   oaCurrentApprover?: string;
   lastPollAt?: string;
   lastPollSummary?: string;
@@ -472,6 +489,7 @@ export interface AssetPrefsPreset {
 export interface OaPersonHistory {
   deputyLeaders: string[];
   deptHeads: string[];
+  addSigners: string[];
   countersigners: string[];
   vicePresidents: string[];
   presidents: string[];
@@ -657,6 +675,7 @@ export function createDefaultOaHistory(): OaPersonHistory {
   return {
     deputyLeaders: [],
     deptHeads: [],
+    addSigners: [],
     countersigners: [],
     vicePresidents: [],
     presidents: [],

@@ -1124,13 +1124,16 @@ export class PageAgent {
         if (hostPage.isClosed()) {
           return { dialogFound: true, resolved: true, dialogText: lastDialogText };
         }
-        const l2 = await driveLevel2DualListPicker(hostPage, plan.personNames);
+        let l2 = await driveLevel2DualListPicker(hostPage, plan.personNames);
+        if (!l2.found) {
+          l2 = await this.driveSeeyonOrgTreePersonPicker(hostPage, plan.personNames);
+        }
         if (!l2.found) {
           return {
             dialogFound: true,
             resolved: false,
             dialogText: lastDialogText,
-            detail: '已点击「选择人员」但未检测到「备选项/已选项」选人窗口',
+            detail: '已点击「选择人员」但未检测到「备选项/已选项」或「组织架构选人」窗口',
           };
         }
         if (l2.missingNames.length > 0) {
@@ -1138,7 +1141,7 @@ export class PageAgent {
             dialogFound: true,
             resolved: false,
             dialogText: lastDialogText,
-            detail: `在致远 OA 备选项列表中未找到：${l2.missingNames.join('、')}（已选入：${l2.pickedNames.join('、') || '无'}），请在弹窗中核对姓名并手动勾选确定`,
+            detail: `在致远 OA 选人列表中未找到：${l2.missingNames.join('、')}（已选入：${l2.pickedNames.join('、') || '无'}），请在弹窗中核对姓名并手动勾选确定`,
           };
         }
       }
@@ -1161,6 +1164,517 @@ export class PageAgent {
       dialogFound: anyDialogFound,
       resolved: anyDialogFound,
       dialogText: lastDialogText,
+    };
+  }
+
+  /**
+   * 跨全部 frame 定位 z-index 最顶层可见模态框内的「确定 / 确认」按钮并点击
+   */
+  private async clickTopmostModalConfirm(targetPage: Page): Promise<boolean> {
+    if (targetPage.isClosed()) return false;
+    const frames = this.getActiveFrames(targetPage);
+    let bestFrame: Frame | null = null;
+    let bestScore = -1;
+
+    for (let fIdx = 0; fIdx < frames.length; fIdx++) {
+      const frame = frames[fIdx];
+      const score = await frame
+        .evaluate(() => {
+          const isVis = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          const modalSelectors =
+            '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
+          const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
+          const scopeRoots: (HTMLElement | Document)[] = visModals.length > 0 ? visModals : [document];
+          let maxZ = -1;
+          for (const root of scopeRoots) {
+            const btns = Array.from(
+              root.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span')
+            ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
+            const hasConfirm = btns.some((el) =>
+              /^(确定|确认)$/.test((el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, ''))
+            );
+            if (hasConfirm) {
+              const z = root instanceof HTMLElement ? parseInt(getComputedStyle(root).zIndex || '0', 10) || 10 : 1;
+              if (z >= maxZ) maxZ = z;
+            }
+          }
+          return maxZ;
+        })
+        .catch(() => -1);
+
+      if (score >= 0 && score + fIdx >= bestScore) {
+        bestScore = score + fIdx;
+        bestFrame = frame;
+      }
+    }
+
+    if (!bestFrame) return false;
+    return bestFrame
+      .evaluate(() => {
+        const isVis = (el: HTMLElement) => {
+          const r = el.getBoundingClientRect();
+          const st = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+        };
+        const modalSelectors =
+          '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
+        const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
+        const candidates = visModals
+          .map((m, idx) => ({
+            el: m,
+            z: parseInt(getComputedStyle(m).zIndex || '0', 10) || 0,
+            idx,
+          }))
+          .sort((a, b) => (b.z !== a.z ? b.z - a.z : b.idx - a.idx));
+
+        const tryClickInRoot = (root: HTMLElement | Document): boolean => {
+          const btnPool = Array.from(
+            root.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span')
+          ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
+          for (const lbl of ['确定', '确认']) {
+            const matches = btnPool.filter(
+              (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === lbl
+            );
+            if (matches.length > 0) {
+              matches[matches.length - 1].click();
+              return true;
+            }
+          }
+          return false;
+        };
+
+        for (const c of candidates) {
+          if (tryClickInRoot(c.el)) return true;
+        }
+        return tryClickInRoot(document);
+      })
+      .catch(() => false);
+  }
+
+  /**
+   * 驱动致远 OA 新版组织架构选人弹窗（顶部「最近 / 部门 / 组 / 岗位」，左侧搜索框 + 放大镜 + 底部「人员」复选框列表，右侧「已选N个」）：
+   * 支持依次搜索并勾选 1 人或多位并列人员，最后点击右下角「确定」。
+   */
+  async driveSeeyonOrgTreePersonPicker(
+    hostPage: Page,
+    targetNames: string[]
+  ): Promise<{ found: boolean; pickedNames: string[]; missingNames: string[] }> {
+    const candidatePages = [
+      ...hostPage.context().pages().filter((p) => !p.isClosed() && p !== hostPage),
+      hostPage,
+    ];
+
+    let pickerPage: Page | null = null;
+    let pickerFrame: Frame | null = null;
+
+    for (const p of candidatePages) {
+      if (p.isClosed()) continue;
+      for (const frame of this.getActiveFrames(p)) {
+        const isOrgPicker = await frame
+          .evaluate(() => {
+            const txt = document.body?.innerText || '';
+            const hasSelectedCounter = /已选\s*\d+\s*个/.test(txt);
+            const hasTabs = (txt.includes('部门') && txt.includes('人员')) || (txt.includes('最近') && txt.includes('岗位'));
+            return hasSelectedCounter && hasTabs;
+          })
+          .catch(() => false);
+        if (isOrgPicker) {
+          pickerPage = p;
+          pickerFrame = frame;
+          break;
+        }
+      }
+      if (pickerFrame) break;
+    }
+
+    if (!pickerPage || !pickerFrame) {
+      return { found: false, pickedNames: [], missingNames: targetNames };
+    }
+
+    const pickedNames: string[] = [];
+    const missingNames: string[] = [];
+
+    for (const rawName of targetNames) {
+      const cleanName = rawName.trim();
+      if (!cleanName) continue;
+
+      // 1. 先检查右侧「已选N个」是否已包含该人；不在则向左侧搜索框输入姓名并回车 + 点击放大镜搜索
+      const alreadyInSelected = await pickerFrame
+        .evaluate((name: string) => {
+          const isVis = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          const selectedHdr = Array.from(document.querySelectorAll<HTMLElement>('div, span, p')).find(
+            (el) => isVis(el) && /已选\s*[1-9]\d*\s*个/.test((el.innerText || '').trim())
+          );
+          if (!selectedHdr) return false;
+          const hdrRect = selectedHdr.getBoundingClientRect();
+          const rightItems = Array.from(document.querySelectorAll<HTMLElement>('div, li, span, p')).filter((el) => {
+            if (!isVis(el)) return false;
+            const r = el.getBoundingClientRect();
+            return r.left >= hdrRect.left - 10 && r.top >= hdrRect.bottom - 5 && (el.innerText || '').includes(name);
+          });
+          return rightItems.length > 0;
+        }, cleanName)
+        .catch(() => false);
+
+      if (alreadyInSelected) {
+        pickedNames.push(cleanName);
+        continue;
+      }
+
+      // 在左侧搜索框填入姓名并触发搜索（回车 + 点击右侧放大镜）
+      await pickerFrame
+        .evaluate((name: string) => {
+          const isVis = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          const modalSelectors =
+            '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
+          const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(
+            (m) => isVis(m) && /已选\s*\d+\s*个/.test(m.innerText || '')
+          );
+          const root: HTMLElement | Document = visModals[visModals.length - 1] || document;
+          const rootRect =
+            root instanceof HTMLElement
+              ? root.getBoundingClientRect()
+              : { left: 0, width: window.innerWidth };
+          const midX = rootRect.left + rootRect.width * 0.55;
+
+          const textInputs = Array.from(
+            root.querySelectorAll<HTMLInputElement>('input[type="text"], input[type="search"], input:not([type])')
+          ).filter((el) => isVis(el) && !el.readOnly && !el.disabled && el.getBoundingClientRect().left < midX);
+
+          const searchBox = textInputs.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0];
+          if (!searchBox) return false;
+
+          searchBox.focus();
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+          if (setter) setter.call(searchBox, name);
+          else searchBox.value = name;
+          searchBox.dispatchEvent(new Event('input', { bubbles: true }));
+          searchBox.dispatchEvent(new Event('change', { bubbles: true }));
+          searchBox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+          searchBox.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+          searchBox.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+
+          // 点击搜索框右侧紧邻的放大镜图标
+          const sr = searchBox.getBoundingClientRect();
+          const iconCandidates = Array.from(
+            root.querySelectorAll<HTMLElement>('button, a, span, i, svg, img, div')
+          )
+            .filter((el) => {
+              if (!isVis(el) || el === searchBox || el.contains(searchBox)) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width > 50 || r.height > 50) return false;
+              return r.left >= sr.right - 36 && r.left <= sr.right + 48 && Math.abs(r.top + r.height / 2 - (sr.top + sr.height / 2)) <= 24;
+            })
+            .sort((a, b) => a.children.length - b.children.length);
+          if (iconCandidates[0]) {
+            iconCandidates[0].click();
+          }
+          return true;
+        }, cleanName)
+        .catch(() => false);
+
+      await new Promise((r) => setTimeout(r, 650));
+      if (pickerPage.isClosed()) break;
+
+      // 2. 在左下角「人员」结果列表中找到匹配的人员行并勾选复选框（严禁勾中「全选」！）
+      const checked = await pickerFrame
+        .evaluate((name: string) => {
+          const isVis = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          const modalSelectors =
+            '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
+          const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(
+            (m) => isVis(m) && /已选\s*\d+\s*个/.test(m.innerText || '')
+          );
+          const root: HTMLElement | Document = visModals[visModals.length - 1] || document;
+          const rootRect =
+            root instanceof HTMLElement
+              ? root.getBoundingClientRect()
+              : { left: 0, width: window.innerWidth };
+          const midX = rootRect.left + rootRect.width * 0.55;
+
+          // 优先定位左侧区域的所有复选框
+          const cbs = Array.from(root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).filter(
+            (cb) => isVis(cb) && !cb.disabled && cb.getBoundingClientRect().left < midX
+          );
+
+          const findRowForCb = (cb: HTMLInputElement): HTMLElement => {
+            let cur: HTMLElement = cb;
+            let best: HTMLElement = cb.parentElement || cb;
+            for (let depth = 0; depth < 5; depth++) {
+              const p = cur.parentElement;
+              if (!p || p === document.body || p === root) break;
+              if (p.querySelectorAll('input[type="checkbox"]').length === 1) {
+                best = p;
+                cur = p;
+              } else {
+                break;
+              }
+            }
+            return best;
+          };
+
+          const matchedCbs = cbs
+            .map((cb) => {
+              const row = findRowForCb(cb);
+              const rowTxt = (row.innerText || '').replace(/\s+/g, ' ').trim();
+              if (!rowTxt || /^全选$/.test(rowTxt) || rowTxt.includes('全选')) return null;
+              if (!rowTxt.includes(name)) return null;
+              // 优先精确姓名开头匹配（如「李晋 副主任」）
+              const exactStart = rowTxt === name || rowTxt.startsWith(`${name} `) || rowTxt.startsWith(`${name}(`) || rowTxt.startsWith(`${name}（`);
+              return { cb, row, exactStart, top: cb.getBoundingClientRect().top };
+            })
+            .filter((x): x is NonNullable<typeof x> => Boolean(x))
+            .sort((a, b) => {
+              if (a.exactStart !== b.exactStart) return a.exactStart ? -1 : 1;
+              // 优先下半区「人员」列表（top 较大），避开上半区部门树节点
+              return b.top - a.top;
+            });
+
+          if (matchedCbs.length > 0) {
+            const target = matchedCbs[0];
+            if (!target.cb.checked) {
+              target.cb.click();
+            }
+            return true;
+          }
+
+          // 兜底：自定义非原生 checkbox 列表项（如 ant/el/seeyon 自定义 span 复选框）
+          const customRows = Array.from(root.querySelectorAll<HTMLElement>('li, tr, div')).filter((el) => {
+            if (!isVis(el)) return false;
+            const r = el.getBoundingClientRect();
+            if (r.left >= midX || r.height > 64) return false;
+            const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+            return t.includes(name) && !t.includes('全选') && t.length <= 60;
+          });
+          customRows.sort((a, b) => a.children.length - b.children.length);
+          if (customRows[0]) {
+            customRows[0].click();
+            return true;
+          }
+          return false;
+        }, cleanName)
+        .catch(() => false);
+
+      await new Promise((r) => setTimeout(r, 350));
+      if (checked) {
+        pickedNames.push(cleanName);
+      } else {
+        missingNames.push(cleanName);
+      }
+    }
+
+    if (pickedNames.length > 0 && missingNames.length === 0 && !pickerPage.isClosed()) {
+      await this.clickTopmostModalConfirm(pickerPage).catch(() => false);
+      await new Promise((r) => setTimeout(r, 650));
+    }
+
+    return { found: true, pickedNames, missingNames };
+  }
+
+  /**
+   * 自动执行致远 OA 回流待办弹窗（method=summary&openFrom=listPending）中的「加签」全流程：
+   * 1. 点击右上角「加签」按钮；
+   * 2. 在选人弹窗中依次搜索并勾选全部加签人员，点击「确定」；
+   * 3. 在弹出的「加签」设置窗中：
+   *    - 仅 1 位加签人 → 选择「串发」，并勾选「流程回到我」，点击「确定」；
+   *    - 多位加签人（≥2 人）→ 选择「并发」（避免误选「与下一节点并发」），确保勾选回流，点击「确定」。
+   */
+  async handleSeeyonAddSignFlow(
+    page: Page,
+    addSignNames: string[]
+  ): Promise<{
+    ok: boolean;
+    mode: 'serial' | 'parallel';
+    pickedNames: string[];
+    detail: string;
+  }> {
+    const names = addSignNames.map((n) => n.trim()).filter(Boolean);
+    const mode: 'serial' | 'parallel' = names.length <= 1 ? 'serial' : 'parallel';
+    if (names.length === 0) {
+      return { ok: false, mode, pickedNames: [], detail: '未提供加签人员姓名' };
+    }
+
+    // 1. 点击右上角「加签」按钮
+    const clickedAddSign = await this.clickByTexts(page, ['加签']);
+    if (!clickedAddSign) {
+      return {
+        ok: false,
+        mode,
+        pickedNames: [],
+        detail: '在当前致远 OA 待办页面未找到「加签」按钮',
+      };
+    }
+    await new Promise((r) => setTimeout(r, 750));
+    if (page.isClosed()) {
+      return { ok: false, mode, pickedNames: [], detail: '点击加签后窗口意外关闭' };
+    }
+
+    // 2. 驱动组织架构选人弹窗（先试新版组织树，再兼容旧版备选项/已选项）
+    const pickRes = await this.driveSeeyonOrgTreePersonPicker(page, names);
+    if (!pickRes.found) {
+      return {
+        ok: false,
+        mode,
+        pickedNames: [],
+        detail: '点击「加签」后未检测到组织架构选人弹窗（部门/人员/已选N个）',
+      };
+    }
+    if (pickRes.missingNames.length > 0) {
+      return {
+        ok: false,
+        mode,
+        pickedNames: pickRes.pickedNames,
+        detail: `在加签选人窗口中未搜索到：${pickRes.missingNames.join('、')}（已选：${pickRes.pickedNames.join('、') || '无'}）`,
+      };
+    }
+
+    // 3. 等待并配置「加签」设置弹窗（流程模式：1人选「串发」+勾选「流程回到我」；多人选「并发」）
+    await new Promise((r) => setTimeout(r, 700));
+    if (page.isClosed()) {
+      return { ok: true, mode, pickedNames: pickRes.pickedNames, detail: '加签窗口已完成并关闭' };
+    }
+
+    const candidatePages = [
+      ...page.context().pages().filter((p) => !p.isClosed() && p !== page),
+      page,
+    ];
+    let configApplied = false;
+    let configHostPage: Page | null = null;
+
+    for (const p of candidatePages) {
+      if (p.isClosed()) continue;
+      for (const frame of this.getActiveFrames(p)) {
+        const applied = await frame
+          .evaluate(({ targetMode }: { targetMode: 'serial' | 'parallel' }) => {
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
+            const txt = document.body?.innerText || '';
+            if (!txt.includes('流程模式') && !txt.includes('加签节点处理后') && !txt.includes('流程回到我')) {
+              return false;
+            }
+
+            const modalSelectors =
+              '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
+            const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(
+              (m) => isVis(m) && (/流程模式|加签节点处理后|流程回到我/.test(m.innerText || ''))
+            );
+            const root: HTMLElement | Document = visModals[visModals.length - 1] || document;
+
+            const getNearbyLabel = (inp: HTMLInputElement): string => {
+              if (inp.id) {
+                const lbl = root.querySelector<HTMLLabelElement>(`label[for="${CSS.escape(inp.id)}"]`);
+                if (lbl) return (lbl.innerText || '').replace(/\s+/g, '');
+              }
+              const wrapLabel = inp.closest('label');
+              if (wrapLabel) return (wrapLabel.innerText || '').replace(/\s+/g, '');
+              let cur: HTMLElement | null = inp.parentElement;
+              for (let i = 0; i < 3 && cur && cur !== root; i++) {
+                const siblingInputs = cur.querySelectorAll('input[type="radio"], input[type="checkbox"]').length;
+                if (siblingInputs === 1) {
+                  return (cur.innerText || '').replace(/\s+/g, '');
+                }
+                cur = cur.parentElement;
+              }
+              return (inp.nextSibling?.textContent || inp.parentElement?.innerText || '').replace(/\s+/g, '');
+            };
+
+            // A. 选择「流程模式」：1人 -> 串发；多人 -> 并发（严禁误选「与下一节点并发」！）
+            const radios = Array.from(root.querySelectorAll<HTMLInputElement>('input[type="radio"]')).filter(
+              (r) => isVis(r) && !r.disabled
+            );
+            const modeRadio = radios.find((r) => {
+              const lbl = getNearbyLabel(r);
+              if (targetMode === 'serial') {
+                return lbl.includes('串发');
+              }
+              return lbl.includes('并发') && !lbl.includes('与下一节点');
+            });
+            if (modeRadio && !modeRadio.checked) {
+              modeRadio.click();
+            } else if (!modeRadio) {
+              // 兜底点击纯文字标签
+              const wanted = targetMode === 'serial' ? '串发' : '并发';
+              const textEl = Array.from(root.querySelectorAll<HTMLElement>('label, span, div')).find((el) => {
+                if (!isVis(el)) return false;
+                const t = (el.innerText || '').replace(/\s+/g, '');
+                return t === wanted;
+              });
+              if (textEl) textEl.click();
+            }
+
+            // B. 配置「加签节点处理后」：
+            // - 1 人（串发）：务必勾选「流程回到我」
+            // - 多人（并发）：若「流程回到我」与「流程回到发起人」均未勾选，勾选「流程回到我」确保可自动回流推送下一环节
+            const checkboxes = Array.from(root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).filter(
+              (c) => isVis(c) && !c.disabled
+            );
+            const backToMeCb = checkboxes.find((c) => {
+              const lbl = getNearbyLabel(c);
+              return lbl.includes('流程回到我') && !lbl.includes('发起人');
+            });
+            const backToInitiatorCb = checkboxes.find((c) => getNearbyLabel(c).includes('流程回到发起人'));
+
+            if (targetMode === 'serial') {
+              if (backToMeCb && !backToMeCb.checked) {
+                backToMeCb.click();
+              }
+            } else if (backToMeCb && !backToMeCb.checked && (!backToInitiatorCb || !backToInitiatorCb.checked)) {
+              backToMeCb.click();
+            }
+
+            return true;
+          }, { targetMode: mode })
+          .catch(() => false);
+
+        if (applied) {
+          configApplied = true;
+          configHostPage = p;
+          break;
+        }
+      }
+      if (configApplied) break;
+    }
+
+    if (!configApplied || !configHostPage) {
+      return {
+        ok: false,
+        mode,
+        pickedNames: pickRes.pickedNames,
+        detail: '选人确认后未检测到「加签」流程模式设置弹窗（并发/串发/流程回到我）',
+      };
+    }
+
+    await new Promise((r) => setTimeout(r, 300));
+    if (!configHostPage.isClosed()) {
+      await this.clickTopmostModalConfirm(configHostPage).catch(() => false);
+    }
+    await new Promise((r) => setTimeout(r, 850));
+
+    const modeDesc = mode === 'serial' ? '串发 + 勾选「流程回到我」' : '并发';
+    return {
+      ok: true,
+      mode,
+      pickedNames: pickRes.pickedNames,
+      detail: `已完成加签配置（${modeDesc}：${pickRes.pickedNames.join('、')}）`,
     };
   }
 

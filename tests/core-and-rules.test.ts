@@ -529,4 +529,59 @@ describe('3. 本地加密密钥库与阿里云通义千问中枢', () => {
     const mem3 = db.removeMemoryHistoryItem('fundingSources', '学院实训专项经费');
     expect(mem3.fundingSourcesHistory).not.toContain('学院实训专项经费');
   });
+
+  it('v1.0.5 加签人员历史记录清理与桌面软件意外关闭重启后 running 断点自动恢复', () => {
+    const dir = makeTmpDir();
+    const db1 = new LocalDb(dir);
+
+    // 1. 记录加签人员历史并清理误录项
+    db1.recordOaFlowHistory({
+      deputyLeaderName: '侯阳青',
+      deptHeadName: '林风人',
+      addSignNames: ['李晋', '误录人'],
+      addSignName: '李晋、误录人',
+      countersignNames: ['陈洁', '彭胜敏'],
+      countersignName: '陈洁、彭胜敏',
+      skipDeputyLeader: false,
+      skipCountersign: false,
+      vicePresidentNames: ['张兰英'],
+      vicePresidentName: '张兰英',
+      needPresidentApproval: false,
+      needSecretaryApproval: false,
+    });
+    expect(db1.getMemoryProfile().oaHistory?.addSigners).toEqual(expect.arrayContaining(['李晋', '误录人']));
+    const cleaned = db1.removeMemoryHistoryItem('addSigners', '误录人');
+    expect(cleaned.oaHistory?.addSigners).toEqual(['李晋']);
+
+    // 2. 模拟软件运行中途被强关（OA 已确认发出但 stageStatus.oa 停在 running；另一个未发出事项也停在 running）
+    const sentCase = createEmptyCase({
+      projectName: '已发OA断点测试',
+      oaSentConfirmed: true,
+      oaCurrentApprover: '侯阳青',
+      stageStatus: {
+        oa: 'running',
+        procurement: 'pending',
+        acceptance: 'pending',
+        asset: 'pending',
+        finance: 'pending',
+      },
+    });
+    const unsentCase = createEmptyCase({
+      projectName: '未发OA中断测试',
+      stageStatus: {
+        oa: 'running',
+        procurement: 'pending',
+        acceptance: 'pending',
+        asset: 'pending',
+        finance: 'pending',
+      },
+    });
+    db1.upsertCase(sentCase);
+    db1.upsertCase(unsentCase);
+
+    // 3. 模拟用户手动重新打开桌面软件（重新实例化 LocalDb）：已发事项恢复为 awaiting_approval，未发事项恢复为 pending！
+    const db2 = new LocalDb(dir);
+    expect(db2.getCase(sentCase.id)?.stageStatus.oa).toBe('awaiting_approval');
+    expect(db2.getCase(unsentCase.id)?.stageStatus.oa).toBe('pending');
+  });
 });

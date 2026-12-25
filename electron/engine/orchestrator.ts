@@ -116,6 +116,7 @@ function buildStageErrorInteraction(
  */
 export class WorkflowOrchestrator {
   private pollTimer: NodeJS.Timeout | null = null;
+  private startupPollTimer: NodeJS.Timeout | null = null;
   private isPolling = false;
   private runningCases = new Set<string>();
 
@@ -132,26 +133,42 @@ export class WorkflowOrchestrator {
     this.onEvent?.(evt);
   }
 
-  startApprovalPolling(): void {
+  startApprovalPolling(runInitialSoon = false): void {
     this.stopApprovalPolling();
     const settings = this.db.getSettings();
     if (settings.autoPollEnabled === false) return;
-    const ms = Math.max(0.5, settings.pollApprovalMinutes || 1) * 60 * 1000;
-    this.pollTimer = setInterval(() => {
+
+    const triggerPollIfWaiting = () => {
       if (this.isPolling) return;
       const hasWaiting = this.db
         .listCases()
         .some((c) => c.stageStatus.oa === 'awaiting_approval' || c.stageStatus.procurement === 'awaiting_approval');
       if (!hasWaiting) return;
       void this.pollAllWaitingApprovals();
-    }, ms);
+    };
+
+    const ms = Math.max(0.5, settings.pollApprovalMinutes || 1) * 60 * 1000;
+    this.pollTimer = setInterval(triggerPollIfWaiting, ms);
     this.pollTimer.unref?.();
+
+    // 软件关闭后用户手动重开时，延迟数秒自动发起一次断点中继巡检（无需傻等下一轮定时器）
+    if (runInitialSoon) {
+      this.startupPollTimer = setTimeout(() => {
+        this.startupPollTimer = null;
+        triggerPollIfWaiting();
+      }, 6000);
+      this.startupPollTimer.unref?.();
+    }
   }
 
   stopApprovalPolling(): void {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.startupPollTimer) {
+      clearTimeout(this.startupPollTimer);
+      this.startupPollTimer = null;
     }
   }
 
@@ -498,6 +515,7 @@ export class WorkflowOrchestrator {
     const current = this.db.getCase(caseId);
     if (!current) throw new Error(`未找到事项：${caseId}`);
     current.stageStatus[stage] = 'awaiting_approval';
+    if (stage === 'oa') current.oaSentConfirmed = true;
     current.pendingInteraction = null;
     const saved = this.db.upsertCase(current);
     this.db.appendLog({
@@ -746,12 +764,13 @@ export class WorkflowOrchestrator {
     }
 
     this.runningCases.add(caseId);
+    const prevStageStatus = current.stageStatus[nextStage];
     try {
       current.stageStatus[nextStage] = 'running';
       current.pendingInteraction = null;
       current.checkpoint = {
         stage: nextStage,
-        subStep: 'started',
+        subStep: prevStageStatus === 'awaiting_approval' ? 'resume_poll' : 'started',
         retryCount: (current.checkpoint?.retryCount || 0) + 1,
         updatedAt: new Date().toISOString(),
       };
@@ -778,11 +797,67 @@ export class WorkflowOrchestrator {
       const forceSubmit = Boolean(options?.forceSubmitCurrentStage);
       let res: PlaybookStageResult;
       try {
-        if (nextStage === 'oa') res = await runOaPlaybook(ctx, forceSubmit);
-        else if (nextStage === 'procurement') res = await runProcurementPlaybook(ctx, forceSubmit);
-        else if (nextStage === 'asset') res = await runAssetPlaybook(ctx, forceSubmit);
-        else if (nextStage === 'acceptance') res = await runAcceptancePlaybook(ctx, forceSubmit);
-        else res = await runFinancePlaybook(ctx, forceSubmit);
+        // 【防重复发起断点中继】：若 OA / 采购已处于等待审批中，点击「自动推进 / 断点续跑」直接巡检待办回流（加签/推会签）与已发进度，绝不重复新建模板！
+        if (
+          nextStage === 'oa' &&
+          prevStageStatus === 'awaiting_approval' &&
+          !options?.targetStage &&
+          !forceSubmit
+        ) {
+          const pollRes = await pollOaApprovalAndExport(ctx);
+          const nowIso = new Date().toISOString();
+          const patch: Partial<CaseData> = {
+            lastPollAt: nowIso,
+            lastPollSummary: pollRes.message,
+            ...(pollRes.foundInSent || pollRes.routedNextNode || pollRes.approved ? { oaSentConfirmed: true } : {}),
+            ...(pollRes.addSignDone ? { oaAddSignDone: true } : {}),
+            ...(pollRes.affairId ? { oaAffairId: pollRes.affairId } : {}),
+            ...(pollRes.currentApprover ? { oaCurrentApprover: pollRes.currentApprover } : {}),
+            ...(pollRes.stageNote ? { oaFlowStageNote: pollRes.stageNote } : {}),
+          };
+          if (pollRes.approved) {
+            res = { outcome: 'completed', message: pollRes.message, updatedCase: { ...patch, oaCurrentApprover: '已结束' } };
+          } else if (pollRes.needsManual) {
+            res = { outcome: 'needs_manual_approver', message: pollRes.message, updatedCase: patch };
+          } else {
+            res = { outcome: 'submitted_awaiting_approval', message: pollRes.message, updatedCase: patch };
+          }
+        } else if (
+          nextStage === 'procurement' &&
+          prevStageStatus === 'awaiting_approval' &&
+          !options?.targetStage &&
+          !forceSubmit
+        ) {
+          const pollRes = await pollProcurementApprovalAndExport(ctx);
+          const nowIso = new Date().toISOString();
+          if (pollRes.approved) {
+            res = {
+              outcome: 'completed',
+              message: pollRes.message,
+              updatedCase: {
+                lastPollAt: nowIso,
+                lastPollSummary: pollRes.message,
+                ...(pollRes.trackingNo ? { procurementTrackingNo: pollRes.trackingNo } : {}),
+              },
+            };
+          } else {
+            res = {
+              outcome: 'submitted_awaiting_approval',
+              message: pollRes.message,
+              updatedCase: { lastPollAt: nowIso, lastPollSummary: pollRes.message },
+            };
+          }
+        } else if (nextStage === 'oa') {
+          res = await runOaPlaybook(ctx, forceSubmit);
+        } else if (nextStage === 'procurement') {
+          res = await runProcurementPlaybook(ctx, forceSubmit);
+        } else if (nextStage === 'asset') {
+          res = await runAssetPlaybook(ctx, forceSubmit);
+        } else if (nextStage === 'acceptance') {
+          res = await runAcceptancePlaybook(ctx, forceSubmit);
+        } else {
+          res = await runFinancePlaybook(ctx, forceSubmit);
+        }
       } catch (err) {
         res = {
           outcome: 'error',
@@ -817,7 +892,7 @@ export class WorkflowOrchestrator {
           caseId,
           kind: 'oa_manual_approver',
           stage: nextStage,
-          title: '请在致远 OA「选择节点执行人」弹窗中确认审批人并点击确定',
+          title: '请在致远 OA 弹窗中确认加签/审批人员并点击确定',
           description: res.message,
           createdAt: new Date().toISOString(),
         };
@@ -900,10 +975,15 @@ export class WorkflowOrchestrator {
           const res = await pollOaApprovalAndExport(ctx);
           c.lastPollAt = nowIso;
           c.lastPollSummary = res.message;
+          if (res.foundInSent || res.routedNextNode || res.approved) c.oaSentConfirmed = true;
+          if (res.addSignDone) c.oaAddSignDone = true;
+          if (res.affairId) c.oaAffairId = res.affairId;
           if (res.currentApprover) c.oaCurrentApprover = res.currentApprover;
+          if (res.stageNote) c.oaFlowStageNote = res.stageNote;
           summaries.push(`${c.shortName || c.projectName}：${res.message}`);
 
           if (res.routedNextNode) {
+            c.pendingInteraction = null;
             this.db.upsertCase(c);
             this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
             this.emit({ type: 'notification', caseId: c.id, message: res.message });
@@ -911,9 +991,24 @@ export class WorkflowOrchestrator {
           } else if (res.approved) {
             c.stageStatus.oa = 'done';
             c.oaCurrentApprover = '已结束';
+            c.pendingInteraction = null;
             this.db.upsertCase(c);
             this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
             advanced.push(c.id);
+            this.emit({ type: 'notification', caseId: c.id, message: res.message });
+            this.emit({ type: 'case_updated', caseId: c.id });
+          } else if (res.needsManual) {
+            c.pendingInteraction = {
+              id: `oa_poll_pick_${Date.now()}`,
+              caseId: c.id,
+              kind: 'oa_manual_approver',
+              stage: 'oa',
+              title: '回流待办需您确认加签/下一节点人员',
+              description: res.message,
+              createdAt: nowIso,
+            };
+            this.db.upsertCase(c);
+            this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'warn', track: 'script', message: res.message });
             this.emit({ type: 'notification', caseId: c.id, message: res.message });
             this.emit({ type: 'case_updated', caseId: c.id });
           } else {

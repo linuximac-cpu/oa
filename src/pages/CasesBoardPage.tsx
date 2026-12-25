@@ -353,7 +353,13 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                         disabled={busy || detail.caseData.pendingInteraction?.kind === 'rule_proposal'}
                         onClick={() => void onAdvanceCase(detail.caseData.id)}
                       >
-                        <Play size={15} /> {busy ? '机器人正在操作...' : '自动推进下一环节'}
+                        <Play size={15} />{' '}
+                        {busy
+                          ? '机器人正在操作...'
+                          : detail.caseData.stageStatus.oa === 'awaiting_approval' ||
+                              detail.caseData.stageStatus.procurement === 'awaiting_approval'
+                            ? '断点续跑 / 巡检回流与进度'
+                            : '自动推进下一环节'}
                       </button>
                       {detail.caseData.archiveDirPath && (
                         <button className="btn" onClick={() => void onOpenPath(detail.caseData.archiveDirPath!)}>
@@ -370,7 +376,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     </div>
                   </div>
 
-                  {/* 五环节进度条（受阻卡片可点击直达解决方法，等审批环节实时显示当前待办人、上次巡检时间，并支持重新填报/重发） */}
+                  {/* 五环节进度条（受阻卡片可点击直达解决方法，等审批环节实时显示当前待办人、加签/流转状态与上次巡检时间） */}
                   <div className="pipeline">
                     {allOrderedStages.map((stageId) => {
                       const st = detail.caseData.stageStatus[stageId];
@@ -432,6 +438,19 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                   当前待办：{detail.caseData.oaCurrentApprover}
                                 </div>
                               )}
+                              {stageId === 'oa' && detail.caseData.oaFlowStageNote && (
+                                <div
+                                  style={{
+                                    fontSize: 10,
+                                    color: '#15803d',
+                                    textAlign: 'center',
+                                    maxWidth: 165,
+                                    lineHeight: 1.35,
+                                  }}
+                                >
+                                  {detail.caseData.oaFlowStageNote}
+                                </div>
+                              )}
                               {stageId === 'oa' && detail.caseData.lastPollAt && (
                                 <div
                                   style={{ fontSize: 10, color: '#64748b' }}
@@ -460,9 +479,9 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                   borderRadius: 6,
                                   cursor: busy ? 'not-allowed' : 'pointer',
                                 }}
-                                title="若系统中尚未实际发出，点此重新打开弹窗并自动填报/核对发送"
+                                title="会先自动核验 OA「待办工作」与「已发事项」确认确实未发出后，才重新打开模板填报（绝不重复建单）"
                               >
-                                未发出？重新填报 ↻
+                                核验/补发 ↻
                               </button>
                             </div>
                           )}

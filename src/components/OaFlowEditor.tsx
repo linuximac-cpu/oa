@@ -110,6 +110,7 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({
   // 本地受控输入字符串：绝不在失焦或输入中文顿号/逗号时清空输入框，100% 兼容 macOS / Windows 中文输入法！
   const [deputyInput, setDeputyInput] = useState(norm.deputyLeaderName || '');
   const [deptHeadInput, setDeptHeadInput] = useState(norm.deptHeadName || '');
+  const [addSignInput, setAddSignInput] = useState((norm.addSignNames || []).join('、'));
   const [countersignInput, setCountersignInput] = useState((norm.countersignNames || []).join('、'));
   const [customVpInput, setCustomVpInput] = useState(
     (norm.vicePresidentNames || []).filter((v) => !SCHOOL_VICE_PRESIDENTS.includes(v)).join('、')
@@ -127,6 +128,12 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({
     const extHead = norm.deptHeadName || '';
     if (extHead !== deptHeadInput.trim()) setDeptHeadInput(extHead);
   }, [norm.deptHeadName]);
+
+  useEffect(() => {
+    const curParsed = parsePersonNameList(addSignInput).join('、');
+    const extParsed = (norm.addSignNames || []).join('、');
+    if (extParsed !== curParsed) setAddSignInput(extParsed);
+  }, [norm.addSignName]);
 
   useEffect(() => {
     const curParsed = parsePersonNameList(countersignInput).join('、');
@@ -177,6 +184,24 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({
     });
   };
 
+  // 回流加签人员（可选；1人自动串发+勾选流程回到我，多人自动并发）
+  const handleAddSignTextChange = (text: string) => {
+    setAddSignInput(text);
+    const parsed = parsePersonNameList(text);
+    update({
+      addSignNames: parsed,
+      addSignName: parsed.join('、'),
+    });
+  };
+
+  const toggleAddSignHistory = (name: string) => {
+    const current = parsePersonNameList(addSignInput);
+    const next = current.includes(name) ? current.filter((x) => x !== name) : [...current, name];
+    const joined = next.join('、');
+    setAddSignInput(joined);
+    update({ addSignNames: next, addSignName: joined });
+  };
+
   // 并列多人输入（会签岗）：允许自然输入顿号/逗号/空格，绝不清空输入框
   const handleCountersignTextChange = (text: string) => {
     setCountersignInput(text);
@@ -216,12 +241,16 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({
   const deptHeadHistory = Array.from(
     new Set([...(oaHistory?.deptHeads || []), ...(norm.deptHeadName ? [norm.deptHeadName] : [])])
   ).filter(Boolean);
+  const addSignHistory = Array.from(
+    new Set([...(oaHistory?.addSigners || []), ...(norm.addSignNames || [])])
+  ).filter(Boolean);
   const countersignHistory = Array.from(
     new Set([...(oaHistory?.countersigners || []), ...(norm.countersignNames || [])])
   ).filter(Boolean);
   const customVpHistory = (oaHistory?.vicePresidents || []).filter(
     (v) => !SCHOOL_VICE_PRESIDENTS.includes(v)
   );
+  const parsedAddSigners = parsePersonNameList(addSignInput);
   const parsedCountersigners = parsePersonNameList(countersignInput);
 
   return (
@@ -261,7 +290,7 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({
         }}
       >
         <strong>流程顺序说明：</strong>
-        发起者 → 部门副职(单人)/空节点 → 部门正职(单人) → <em>回流发起者待办</em> → 会签岗(支持并列多人)/空节点 →
+        发起者 → 部门副职(单人)/空节点 → 部门正职(单人) → <em>回流发起者待办（可选先「加签」→ 再回流）</em> → 会签岗(支持并列多人)/空节点 →
         <em>回流发起者待办</em> → 分管校领导(支持并列多选)/空节点 → <em>回流发起者待办</em> → 党委副书记、院长/空节点 →
         <em>回流发起者待办</em> → 党委书记/空节点 → 结束。
       </div>
@@ -315,6 +344,41 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({
             onToggle={(name) => handleSingleDeptHeadChange(name)}
             onRemoveHistory={
               onRemoveHistoryItem ? (name) => void onRemoveHistoryItem('deptHeads', name) : undefined
+            }
+          />
+        </div>
+
+        {/* 2.5 流程回流后先「加签」（可选；1人自动串发+勾选流程回到我，多人自动并发） */}
+        <div className="field full">
+          <label>
+            回流后先「加签」人员（可选，如经费归口科室经办/副主任；留空则回流后直接推送下一环节会签岗）
+          </label>
+          <input
+            className="input"
+            value={addSignInput}
+            onChange={(e) => handleAddSignTextChange(e.target.value)}
+            placeholder="可选，如：李晋（输入1人自动选「串发+勾选流程回到我」；多人用顿号分隔自动选「并发」）"
+          />
+          {parsedAddSigners.length === 1 && (
+            <div style={{ fontSize: 12, color: '#0369a1', marginTop: 2 }}>
+              回流后将自动加签给 <strong>{parsedAddSigners[0]}</strong> → 选择<strong>「串发」</strong> + 勾选
+              <strong>「流程回到我」</strong> → 确定并提交，等其处理回流后再推会签岗。
+            </div>
+          )}
+          {parsedAddSigners.length > 1 && (
+            <div style={{ fontSize: 12, color: '#0369a1', marginTop: 2 }}>
+              回流后将自动加签给 <strong>{parsedAddSigners.join(' 、 ')}</strong>（共 {parsedAddSigners.length}{' '}
+              人）→ 选择<strong>「并发」</strong> → 确定并提交。
+            </div>
+          )}
+          <HistoryChipsRow
+            label="点击历史加签人快捷选填"
+            items={addSignHistory}
+            selectedValues={parsedAddSigners}
+            multi
+            onToggle={toggleAddSignHistory}
+            onRemoveHistory={
+              onRemoveHistoryItem ? (name) => void onRemoveHistoryItem('addSigners', name) : undefined
             }
           />
         </div>

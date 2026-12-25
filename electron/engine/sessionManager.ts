@@ -24,6 +24,8 @@ export interface DiscoveredPortalIcon {
 
 export interface WindowMatchCriteria {
   urlPatterns?: string[];
+  /** 若为 true，则仅允许主窗口 URL 命中至少一个 urlPatterns，防止普通列表页/主窗口仅靠正文关键字误命中弹窗 */
+  requireUrlPatternMatch?: boolean;
   titleKeywords?: string[];
   contentKeywords?: string[];
   requiredFieldLabels?: string[];
@@ -69,6 +71,7 @@ export class SessionManager {
   private context: BrowserContext | null = null;
   private portalPage: Page | null = null;
   private systemPages = new Map<PortalSystemId, Page>();
+  private systemHomeUrls = new Map<PortalSystemId, string>();
   private keepAliveTimer: NodeJS.Timeout | null = null;
   private lastActivityAt = 0;
 
@@ -76,7 +79,73 @@ export class SessionManager {
     private readonly db: LocalDb,
     private readonly secrets: SecretStore,
     private readonly onStatus?: (msg: string) => void
-  ) {}
+  ) {
+    this.loadSessionMeta();
+  }
+
+  private getSessionStatePath(): string {
+    return path.join(this.db.getDataDir(), 'session-state.json');
+  }
+
+  private getSessionMetaPath(): string {
+    return path.join(this.db.getDataDir(), 'session-meta.json');
+  }
+
+  private loadSessionMeta(): void {
+    try {
+      const metaPath = this.getSessionMetaPath();
+      if (!fs.existsSync(metaPath)) return;
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        systemHomeUrls?: Partial<Record<PortalSystemId, string>>;
+      };
+      if (parsed.systemHomeUrls) {
+        for (const [k, v] of Object.entries(parsed.systemHomeUrls)) {
+          if (v && /^https?:\/\//i.test(v)) {
+            this.systemHomeUrls.set(k as PortalSystemId, v);
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted meta
+    }
+  }
+
+  getSystemHomeUrl(system: PortalSystemId): string | undefined {
+    return this.systemHomeUrls.get(system);
+  }
+
+  rememberSystemHomeUrl(system: PortalSystemId, url: string): void {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    if (system === 'oa' && /newColl|printForm\.jsp|method=detail|method=summary|openFrom=listPending/i.test(url)) {
+      return;
+    }
+    this.systemHomeUrls.set(system, url);
+    try {
+      const obj: Record<string, string> = {};
+      for (const [k, v] of this.systemHomeUrls.entries()) obj[k] = v;
+      fs.writeFileSync(this.getSessionMetaPath(), JSON.stringify({ systemHomeUrls: obj }, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async saveSessionState(): Promise<void> {
+    if (!this.context) return;
+    try {
+      const statePath = this.getSessionStatePath();
+      await this.context.storageState({ path: statePath });
+      try {
+        fs.chmodSync(statePath, 0o600);
+      } catch {
+        // ignore chmod on Windows
+      }
+    } catch {
+      // non-fatal if context is closing
+    }
+  }
 
   private emit(msg: string): void {
     this.onStatus?.(msg);
@@ -122,17 +191,30 @@ export class SessionManager {
       });
     }
 
+    const statePath = this.getSessionStatePath();
+    const hasSavedState = fs.existsSync(statePath);
+
     try {
       this.context = await this.browser.newContext({
         viewport: { width: 1366, height: 860 },
         acceptDownloads: true,
         ignoreHTTPSErrors: true,
+        ...(hasSavedState ? { storageState: statePath } : {}),
       });
     } catch {
-      // 如果旧浏览器进程已不可新建上下文，重新启动新浏览器实例
-      await this.browser.close().catch(() => {});
-      this.browser = null;
-      return this.ensureBrowser();
+      try {
+        // 若旧 storageState 损坏则退回全新上下文
+        this.context = await this.browser.newContext({
+          viewport: { width: 1366, height: 860 },
+          acceptDownloads: true,
+          ignoreHTTPSErrors: true,
+        });
+      } catch {
+        // 如果旧浏览器进程已不可新建上下文，重新启动新浏览器实例
+        await this.browser.close().catch(() => {});
+        this.browser = null;
+        return this.ensureBrowser();
+      }
     }
 
     const activeCtx = this.context;
@@ -177,6 +259,7 @@ export class SessionManager {
 
   async close(): Promise<void> {
     this.stopKeepAlive();
+    await this.saveSessionState();
     this.systemPages.clear();
     this.portalPage = null;
     if (this.context) {
@@ -522,6 +605,7 @@ export class SessionManager {
     }
 
     this.lastActivityAt = Date.now();
+    await this.saveSessionState();
     this.emit('统一身份认证成功，已进入信息门户');
     return { ok: true, message: '已成功登录校内信息门户', page: this.portalPage };
   }
@@ -561,7 +645,7 @@ export class SessionManager {
   }
 
   /**
-   * 统一从信息门户进入目标业务系统（内置掉线检测与自动重登自愈）
+   * 统一从信息门户进入目标业务系统（内置掉线检测、误关窗口重开、软件重启断点续连与自动重登自愈）
    */
   async openSystem(system: PortalSystemId): Promise<SessionEnsureResult> {
     const existing = this.systemPages.get(system);
@@ -569,6 +653,8 @@ export class SessionManager {
       const expired = await this.isPageSessionExpired(existing);
       if (!expired) {
         this.lastActivityAt = Date.now();
+        this.rememberSystemHomeUrl(system, existing.url());
+        await existing.bringToFront().catch(() => {});
         return { ok: true, message: `复用已打开的 ${system} 活跃会话`, page: existing };
       }
       this.emit(`检测到 ${system} 会话因无操作离线，正在启动掉线自愈重登...`);
@@ -576,7 +662,7 @@ export class SessionManager {
       this.systemPages.delete(system);
     }
 
-    // 优先复用浏览器里已打开（含经办人手动点开）的对应系统主窗口（OA 排除临时新建/打印弹窗）
+    // 优先复用浏览器里已打开（含经办人手动点开或位于后台非主活动标签）的对应系统主窗口（OA 排除新建/详情/待办处理/打印弹窗）
     if (this.context) {
       const settingsNow = this.db.getSettings();
       const entryNow = settingsNow.portalSystems.find((s) => s.system === system);
@@ -584,14 +670,41 @@ export class SessionManager {
         const alreadyOpen = await this.findBestWindow({
           urlPatterns: [entryNow.directUrlHint],
           contentKeywords: entryNow.iconAliases.slice(0, 3),
-          excludeUrlPatterns: system === 'oa' ? ['newColl', 'printForm.jsp', 'method=detail'] : undefined,
+          excludeUrlPatterns:
+            system === 'oa'
+              ? ['newColl', 'printForm.jsp', 'method=detail', 'method=summary', 'openFrom=listPending']
+              : undefined,
         });
         if (alreadyOpen && !(await this.isPageSessionExpired(alreadyOpen))) {
           this.systemPages.set(system, alreadyOpen);
           this.lastActivityAt = Date.now();
+          this.rememberSystemHomeUrl(system, alreadyOpen.url());
           await alreadyOpen.bringToFront().catch(() => {});
           return { ok: true, message: `已自动识别并切换到打开中的 ${entryNow.displayName} 窗口`, page: alreadyOpen };
         }
+      }
+    }
+
+    // 若浏览器被误关或软件重启后存在持久化会话 Cookie 与上次主页地址，先尝试直连免重新扫码/校验码断点续连！
+    const savedHomeUrl = this.systemHomeUrls.get(system);
+    if (savedHomeUrl && fs.existsSync(this.getSessionStatePath())) {
+      try {
+        const ctx = await this.ensureBrowser();
+        const tryPage = await ctx.newPage();
+        await tryPage.goto(savedHomeUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 800));
+        if (!tryPage.isClosed() && !(await this.isPageSessionExpired(tryPage))) {
+          this.systemPages.set(system, tryPage);
+          this.lastActivityAt = Date.now();
+          this.rememberSystemHomeUrl(system, tryPage.url());
+          await tryPage.bringToFront().catch(() => {});
+          await this.saveSessionState();
+          this.emit(`已通过本地会话快照免重登恢复 ${system} 主窗口`);
+          return { ok: true, message: `已自动恢复 ${system} 主窗口（断点续连）`, page: tryPage };
+        }
+        await tryPage.close().catch(() => {});
+      } catch {
+        // fallback to normal portal login
       }
     }
 
@@ -669,6 +782,8 @@ export class SessionManager {
 
     this.systemPages.set(system, targetPage);
     this.lastActivityAt = Date.now();
+    this.rememberSystemHomeUrl(system, targetPage.url());
+    await this.saveSessionState();
     return {
       ok: true,
       recoveredFromTimeout: Boolean(existing),
@@ -694,6 +809,14 @@ export class SessionManager {
       const url = page.url() || '';
       if (!url || url === 'about:blank') continue;
       if (criteria.excludeUrlPatterns?.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))) {
+        continue;
+      }
+      if (
+        criteria.requireUrlPatternMatch &&
+        criteria.urlPatterns &&
+        criteria.urlPatterns.length > 0 &&
+        !criteria.urlPatterns.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))
+      ) {
         continue;
       }
       if (await this.isPageSessionExpired(page)) continue;
@@ -808,6 +931,7 @@ export class SessionManager {
     criteria: WindowMatchCriteria,
     timeoutMs = 7000
   ): Promise<Page | null> {
+    if (sourcePage.isClosed()) return null;
     const context = sourcePage.context();
     const popupPromise = context.waitForEvent('page', { timeout: timeoutMs }).catch(() => null);
 
@@ -822,22 +946,44 @@ export class SessionManager {
           };
           const nodes = Array.from(
             document.querySelectorAll<HTMLElement>(
-              'a, button, span, div, li, td, [role="button"], [onclick]'
+              'a, button, span, div, li, td, p, [role="button"], [onclick]'
             )
-          ).filter((el) => isVis(el));
+          ).filter((el) => {
+            if (!isVis(el)) return false;
+            const r = el.getBoundingClientRect();
+            // 排除整块外层大容器（避免误点整页/整卡片）
+            return r.height <= 110 && el.children.length <= 8;
+          });
 
           for (const targetText of texts) {
             const clean = targetText.replace(/\s+/g, '');
-            // 优先精确匹配最内层叶节点，避免点中大容器 div
-            const exact = nodes.filter((el) => {
-              const txt = (el.innerText || el.getAttribute('title') || '').replace(/\s+/g, '');
-              return txt === clean || (txt.includes(clean) && txt.length <= clean.length + 12);
+            if (!clean) continue;
+            const matched = nodes
+              .map((el) => {
+                const rawInner = (el.innerText || '').trim();
+                const txt = rawInner.replace(/\s+/g, '');
+                const titleAttr = (el.getAttribute('title') || '').replace(/\s+/g, '');
+                const exactHit = txt === clean || titleAttr === clean;
+                const partialHit =
+                  (txt.includes(clean) && txt.length <= 160 && rawInner.split('\n').length <= 3) ||
+                  (titleAttr.includes(clean) && titleAttr.length <= 160);
+                if (!exactHit && !partialHit) return null;
+                const isInteractive = /^(A|BUTTON)$/.test(el.tagName) || el.hasAttribute('onclick') || el.getAttribute('role') === 'button';
+                const effectiveLen = txt.length || titleAttr.length;
+                return { el, exactHit, isInteractive, children: el.children.length, effectiveLen };
+              })
+              .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+            matched.sort((a, b) => {
+              if (a.exactHit !== b.exactHit) return a.exactHit ? -1 : 1;
+              if (a.children !== b.children) return a.children - b.children;
+              if (a.isInteractive !== b.isInteractive) return a.isInteractive ? -1 : 1;
+              return a.effectiveLen - b.effectiveLen;
             });
-            // 取子元素最少（最精确）的命中节点
-            exact.sort((a, b) => a.children.length - b.children.length);
-            if (exact[0]) {
-              exact[0].scrollIntoView({ block: 'center' });
-              exact[0].click();
+
+            if (matched[0]) {
+              matched[0].el.scrollIntoView({ block: 'center' });
+              matched[0].el.click();
               return true;
             }
           }
@@ -850,16 +996,19 @@ export class SessionManager {
     if (!clicked) return null;
 
     const newPage = await popupPromise;
-    if (newPage) {
+    if (newPage && !newPage.isClosed()) {
       await newPage.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
       await newPage.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-      await newPage.waitForTimeout(600);
-      await newPage.bringToFront().catch(() => {});
-      return newPage;
+      await new Promise((r) => setTimeout(r, 600));
+      if (!newPage.isClosed()) {
+        await newPage.bringToFront().catch(() => {});
+        return newPage;
+      }
+      return null;
     }
 
-    await sourcePage.waitForTimeout(800);
-    return (await this.findBestWindow(criteria)) || sourcePage;
+    await new Promise((r) => setTimeout(r, 800));
+    return (await this.findBestWindow(criteria)) || (sourcePage.isClosed() ? null : sourcePage);
   }
 
   /**
