@@ -33,8 +33,14 @@ const oaApi = {
 
   // 事项全生命周期
   createCaseFromIntake: (input: Record<string, unknown>) => ipcRenderer.invoke('case:create-intake', input),
+  updateCaseBasics: (caseId: string, patch: Record<string, unknown>) =>
+    ipcRenderer.invoke('case:update-basics', caseId, patch),
   getCaseDetail: (caseId: string) => ipcRenderer.invoke('case:detail', caseId),
   deleteCase: (caseId: string) => ipcRenderer.invoke('case:delete', caseId),
+  deleteCaseAttachment: (caseId: string, attachmentId: string) =>
+    ipcRenderer.invoke('case:delete-attachment', caseId, attachmentId),
+  markStageAwaitingApproval: (caseId: string, stage: string) =>
+    ipcRenderer.invoke('case:mark-awaiting-approval', caseId, stage),
   updateCaseItem: (caseId: string, itemId: string, patch: Record<string, unknown>) =>
     ipcRenderer.invoke('case:update-item', caseId, itemId, patch),
   resolveRuleProposal: (caseId: string, confirmation: Record<string, unknown>) =>

@@ -1,12 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { FileUp, Image as ImageIcon, Sparkles, Users, Wand2, X } from 'lucide-react';
+import { ArrowLeft, FileText, FileUp, Image as ImageIcon, Save, Sparkles, Trash2, Users, Wand2, X } from 'lucide-react';
 import { createDefaultOaFlow, OaApprovalFlowConfig, UserMemoryProfile } from '../../packages/core';
 import { OaFlowEditor } from '../components/OaFlowEditor';
-import { PolishDraftResponse } from '../types/bridge';
+import { CaseDetailResponse, PolishDraftResponse } from '../types/bridge';
 
 interface NewCasePageProps {
   memoryProfile: UserMemoryProfile;
   busy: boolean;
+  canGoBack?: boolean;
+  onGoBack?: () => void;
+  editingCase?: CaseDetailResponse | null;
+  onCancelEdit?: () => void;
+  onOpenPath?: (p: string) => Promise<void>;
+  onDeleteAttachment?: (caseId: string, attachmentId: string) => Promise<void>;
   onPickFiles: (kind: 'images' | 'attachments') => Promise<string[]>;
   onSavePastedImage: (base64: string, ext?: string) => Promise<string | null>;
   onPolishDraft: (payload: {
@@ -30,7 +36,25 @@ interface NewCasePageProps {
     polishedOaBody?: string;
     polishedApplyReason?: string;
     oaFlow?: OaApprovalFlowConfig;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
+  onSaveEditedCase?: (
+    caseId: string,
+    patch: {
+      userRequest?: string;
+      projectName?: string;
+      shortName?: string;
+      oaTitle?: string;
+      oaBody?: string;
+      applyReason?: string;
+      fundingChannelText?: string;
+      isOwnDeptFunding?: boolean;
+      fundingCardId?: string;
+      supplierText?: string;
+      oaFlow?: OaApprovalFlowConfig;
+      newAttachmentPaths?: string[];
+      newImagePaths?: string[];
+    }
+  ) => Promise<void>;
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
@@ -65,10 +89,17 @@ const EXAMPLES = [
 export const NewCasePage: React.FC<NewCasePageProps> = ({
   memoryProfile,
   busy,
+  canGoBack,
+  onGoBack,
+  editingCase,
+  onCancelEdit,
+  onOpenPath,
+  onDeleteAttachment,
   onPickFiles,
   onSavePastedImage,
   onPolishDraft,
   onSubmitIntake,
+  onSaveEditedCase,
 }) => {
   const [userRequest, setUserRequest] = useState('');
   const [itemsRawText, setItemsRawText] = useState('');
@@ -80,20 +111,14 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
   const [attachmentPaths, setAttachmentPaths] = useState<string[]>([]);
   const [dragOverBox, setDragOverBox] = useState(false);
 
-  // 致远 OA 审批流程人员预选（记住到 memoryProfile.defaultOaFlow）
+  // 致远 OA 多人并列审批流程人员预选（记住到 memoryProfile.defaultOaFlow）
   const [oaFlow, setOaFlow] = useState<OaApprovalFlowConfig>(() =>
     createDefaultOaFlow(memoryProfile.defaultOaFlow)
   );
   const [oaFlowTouched, setOaFlowTouched] = useState(false);
   const [expandOaFlowForOwnDept, setExpandOaFlowForOwnDept] = useState(false);
 
-  useEffect(() => {
-    if (!oaFlowTouched && memoryProfile.defaultOaFlow) {
-      setOaFlow(createDefaultOaFlow(memoryProfile.defaultOaFlow));
-    }
-  }, [memoryProfile.defaultOaFlow, oaFlowTouched]);
-
-  // 大模型润色结果（可编辑）
+  // 大模型润色结果（可编辑；编辑已有事项时默认展开显示项目名/OA标题/正文全文）
   const [polishing, setPolishing] = useState(false);
   const [polishedProjectName, setPolishedProjectName] = useState('');
   const [polishedShortName, setPolishedShortName] = useState('');
@@ -101,6 +126,59 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
   const [polishedOaBody, setPolishedOaBody] = useState('');
   const [polishedApplyReason, setPolishedApplyReason] = useState('');
   const [showPolishedBox, setShowPolishedBox] = useState(false);
+
+  const isEditing = Boolean(editingCase);
+
+  useEffect(() => {
+    if (editingCase) {
+      const c = editingCase.caseData;
+      setUserRequest(c.rawUserRequest || c.applyReason || c.projectName || '');
+      setItemsRawText(
+        c.items
+          .map((it) => `${it.name} ${it.quantity}${it.unit} 单价${it.unitPrice}元${it.spec && it.spec !== '/' ? ` (${it.spec})` : ''}`)
+          .join('\n')
+      );
+      setFundingChannelText(c.fundingSource || '');
+      setIsOwnDeptFunding(c.isOwnDeptFunding);
+      setFundingCardId(c.fundingCardId || '');
+      setSupplierText(c.supplierName || '');
+      setImagePaths([]);
+      setAttachmentPaths([]);
+      setOaFlow(createDefaultOaFlow(c.oaFlow || memoryProfile.defaultOaFlow));
+      setOaFlowTouched(true);
+      setPolishedProjectName(c.projectName || '');
+      setPolishedShortName(c.shortName || '');
+      setPolishedOaTitle(c.oaTitle || '');
+      setPolishedOaBody(c.oaBody || '');
+      setPolishedApplyReason(c.applyReason || '');
+      setShowPolishedBox(true);
+    }
+  }, [editingCase?.caseData.id]);
+
+  useEffect(() => {
+    if (!isEditing && !oaFlowTouched && memoryProfile.defaultOaFlow) {
+      setOaFlow(createDefaultOaFlow(memoryProfile.defaultOaFlow));
+    }
+  }, [memoryProfile.defaultOaFlow, oaFlowTouched, isEditing]);
+
+  const resetCreateForm = () => {
+    setUserRequest('');
+    setItemsRawText('');
+    setFundingChannelText('');
+    setFundingCardId('');
+    setSupplierText('');
+    setImagePaths([]);
+    setAttachmentPaths([]);
+    setShowPolishedBox(false);
+    setPolishedProjectName('');
+    setPolishedShortName('');
+    setPolishedOaTitle('');
+    setPolishedOaBody('');
+    setPolishedApplyReason('');
+    setOaFlow(createDefaultOaFlow(memoryProfile.defaultOaFlow));
+    setOaFlowTouched(false);
+    setExpandOaFlowForOwnDept(false);
+  };
 
   const applyExample = (ex: (typeof EXAMPLES)[number]) => {
     setUserRequest(ex.userRequest);
@@ -190,9 +268,34 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
     <div style={{ maxWidth: 880 }}>
       <div className="page-header">
         <div>
-          <h1 className="page-title">发起新事项（极简入口）</h1>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {isEditing && onCancelEdit ? (
+              <button
+                className="btn"
+                style={{ padding: '5px 10px' }}
+                onClick={() => {
+                  resetCreateForm();
+                  onCancelEdit();
+                }}
+              >
+                <ArrowLeft size={14} /> 返回「我的事项」
+              </button>
+            ) : (
+              canGoBack &&
+              onGoBack && (
+                <button className="btn" style={{ padding: '5px 10px' }} onClick={onGoBack}>
+                  <ArrowLeft size={14} /> 返回上一层
+                </button>
+              )
+            )}
+            <h1 className="page-title">
+              {isEditing ? `修改事项信息：${editingCase!.caseData.projectName}` : '发起新事项（极简入口）'}
+            </h1>
+          </div>
           <p className="page-desc">
-            不需要记住致远 OA、采购、资产、财务的操作步骤。只需告诉机器人“买什么、怎么付”，或直接把工作簿/报价截图拖进来，其余全部自动推演并推进。
+            {isEditing
+              ? '可直接修改本事项的一句话说明、OA 标题与正文全文、资金渠道、附件以及多人审批领导，保存后立即返回办理看板。'
+              : '不需要记住致远 OA、采购、资产、财务的操作步骤。只需告诉机器人“买什么、怎么付”，或直接把工作簿/报价截图拖进来，其余全部自动推演并推进。'}
           </p>
         </div>
       </div>
@@ -235,11 +338,11 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
             }}
           >
             <div style={{ fontSize: 13, fontWeight: 700, color: '#5b21b6' }}>
-              ✨ AI 提炼与公文润色预览（可直接微调，提交后自动填入致远 OA 与采购系统）
+              ✨ 项目名称与致远 OA 请示正文（可直接修改全文，提交后同步填入致远 OA 与采购系统）
             </div>
             <div className="form-grid">
               <div className="field">
-                <label>提炼采购项目名称（同步用于自动归档命名）</label>
+                <label>采购项目名称（同步用于自动归档命名）</label>
                 <input
                   className="input"
                   value={polishedProjectName}
@@ -258,10 +361,11 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
                 />
               </div>
               <div className="field full">
-                <label>润色后 OA 请示正文 / 申购理由</label>
+                <label>致远 OA 请示正文全文 / 申购理由</label>
                 <textarea
                   className="textarea"
-                  style={{ minHeight: 84 }}
+                  rows={6}
+                  style={{ minHeight: 130, lineHeight: 1.65 }}
                   value={polishedOaBody}
                   onChange={(e) => {
                     setPolishedOaBody(e.target.value);
@@ -273,17 +377,19 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
           </div>
         )}
 
-        <div className="chip-row">
-          <span style={{ fontSize: 12, color: '#64748b', alignSelf: 'center' }}>新手快捷体验：</span>
-          {EXAMPLES.map((ex) => (
-            <button key={ex.label} type="button" className="chip" onClick={() => applyExample(ex)}>
-              {ex.label}
-            </button>
-          ))}
-        </div>
+        {!isEditing && (
+          <div className="chip-row">
+            <span style={{ fontSize: 12, color: '#64748b', alignSelf: 'center' }}>新手快捷体验：</span>
+            {EXAMPLES.map((ex) => (
+              <button key={ex.label} type="button" className="chip" onClick={() => applyExample(ex)}>
+                {ex.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* ② 采购明细 / 报价单（全面支持拖放文件 + Cmd+V 粘贴截图 + 工作簿自动分项解析） */}
+      {/* ② 采购明细 / 报价单与安全附件核对 */}
       <div
         className={`card drop-zone ${dragOverBox ? 'drag-over' : ''}`}
         onDragOver={(e) => {
@@ -294,8 +400,63 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
         onDrop={handleDropFiles}
       >
         <div className="card-title">
-          <FileUp size={17} color="#2563eb" /> ② 采购明细 / 报价单（支持直接拖入工作簿、截图、发票，或 Cmd+V 粘贴截图）
+          <FileUp size={17} color="#2563eb" /> ② 采购明细 / 报价单（支持拖入工作簿、截图、发票，内置 API Key 防误传安全拦截）
         </div>
+        {isEditing && editingCase && editingCase.attachments.length > 0 && (
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+              当前事项已归档附件（可点「打开核对」验证内容，或点删除移除错误文件）：
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {editingCase.attachments.map((att) => (
+                <div
+                  key={att.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    background: '#f8fafc',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: 8,
+                    padding: '6px 10px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <strong style={{ fontSize: 13 }}>{att.fileName}</strong>
+                    <span style={{ fontSize: 11, color: '#64748b', marginLeft: 8 }}>
+                      ({(att.size / 1024).toFixed(1)} KB)
+                    </span>
+                    {att.note && <div style={{ fontSize: 11, color: '#64748b' }}>{att.note}</div>}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {onOpenPath && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: '3px 9px', fontSize: 12 }}
+                        onClick={() => void onOpenPath(att.localPath)}
+                      >
+                        <FileText size={13} /> 打开核对
+                      </button>
+                    )}
+                    {onDeleteAttachment && (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        style={{ padding: '3px 8px', fontSize: 12 }}
+                        onClick={() => void onDeleteAttachment(editingCase.caseData.id, att.id)}
+                      >
+                        <Trash2 size={12} /> 删除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         <textarea
           className="textarea"
           value={itemsRawText}
@@ -305,7 +466,7 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
         />
         {dragOverBox && (
           <div style={{ marginTop: 8, fontSize: 13, fontWeight: 700, color: '#2563eb' }}>
-            📥 松开鼠标即可上传：工作簿将自动分项识别全部物品并按事项名改名归档！
+            📥 松开鼠标即可上传：工作簿将自动分项识别全部物品并按事项名改名归档（含敏感密钥文件自动安全拦截）！
           </div>
         )}
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 10 }}>
@@ -327,11 +488,11 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
               if (picked.length > 0) addLocalFiles(picked);
             }}
           >
-            <FileUp size={15} /> 附带采购明细工作簿(.xlsx) / 电子发票 / 预算明细 PDF
+            <FileUp size={15} /> {isEditing ? '追加/替换采购明细工作簿(.xlsx)或附件' : '附带采购明细工作簿(.xlsx) / 电子发票 / 预算明细 PDF'}
           </button>
         </div>
         <div className="drop-hint">
-          提示：拖入的 `.xlsx/.csv` 工作簿会自动判断是「采购明细表」还是「预算/其他附件」，逐行拆解所有物品并按事项名称规范改名保存。
+          安全提示：内置敏感密钥防火墙，若误拖入含 `apiKey` / `sk-...` / 私钥的 CSV 或文档将自动拦截，绝不导入或上传至校内系统。
         </div>
         {(imagePaths.length > 0 || attachmentPaths.length > 0) && (
           <div className="chip-row" style={{ marginTop: 10 }}>
@@ -420,12 +581,12 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
         </div>
       </div>
 
-      {/* ④ 致远 OA 审批流程人员预选（非本部门经费自动展开；本部门经费如满1万可手动展开） */}
+      {/* ④ 致远 OA 多人并列审批流程人员预选 */}
       {!isOwnDeptFunding || expandOaFlowForOwnDept ? (
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <div className="card-title" style={{ margin: 0 }}>
-              <Users size={17} color="#2563eb" /> ④ 致远 OA 审批流程人员预选（发起前填好，下次自动记住）
+              <Users size={17} color="#2563eb" /> ④ 致远 OA 审批流程人员预选（支持会签岗与各级领导并列多人，下次自动记住）
             </div>
             {isOwnDeptFunding && (
               <button
@@ -476,36 +637,77 @@ export const NewCasePage: React.FC<NewCasePageProps> = ({
       )}
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
-        <button
-          className="btn btn-primary btn-lg"
-          disabled={
-            busy ||
-            (!userRequest.trim() &&
-              !itemsRawText.trim() &&
-              imagePaths.length === 0 &&
-              attachmentPaths.length === 0)
-          }
-          onClick={() =>
-            void onSubmitIntake({
-              userRequest,
-              itemsRawText,
-              fundingChannelText,
-              isOwnDeptFunding,
-              supplierText,
-              fundingCardId: fundingCardId || undefined,
-              imagePaths,
-              attachmentPaths,
-              polishedProjectName: showPolishedBox ? polishedProjectName : undefined,
-              polishedShortName: showPolishedBox ? polishedShortName : undefined,
-              polishedOaTitle: showPolishedBox ? polishedOaTitle : undefined,
-              polishedOaBody: showPolishedBox ? polishedOaBody : undefined,
-              polishedApplyReason: showPolishedBox ? polishedApplyReason : undefined,
-              oaFlow: !isOwnDeptFunding || oaFlowTouched || expandOaFlowForOwnDept ? oaFlow : undefined,
-            })
-          }
-        >
-          <Wand2 size={18} /> {busy ? '正在解析工作簿并生成代办路线...' : '智能解析并生成代办路线'}
-        </button>
+        {isEditing && onCancelEdit && (
+          <button
+            type="button"
+            className="btn btn-lg"
+            disabled={busy}
+            onClick={() => {
+              resetCreateForm();
+              onCancelEdit();
+            }}
+          >
+            取消返回
+          </button>
+        )}
+        {isEditing && editingCase && onSaveEditedCase ? (
+          <button
+            className="btn btn-primary btn-lg"
+            disabled={busy}
+            onClick={async () => {
+              await onSaveEditedCase(editingCase.caseData.id, {
+                userRequest,
+                projectName: polishedProjectName || editingCase.caseData.projectName,
+                shortName: polishedShortName || editingCase.caseData.shortName,
+                oaTitle: polishedOaTitle,
+                oaBody: polishedOaBody,
+                applyReason: polishedApplyReason || userRequest,
+                fundingChannelText,
+                isOwnDeptFunding,
+                fundingCardId: fundingCardId || undefined,
+                supplierText,
+                oaFlow,
+                newAttachmentPaths: attachmentPaths,
+                newImagePaths: imagePaths,
+              });
+              resetCreateForm();
+            }}
+          >
+            <Save size={18} /> {busy ? '正在保存修改...' : '保存修改并返回办理看板'}
+          </button>
+        ) : (
+          <button
+            className="btn btn-primary btn-lg"
+            disabled={
+              busy ||
+              (!userRequest.trim() &&
+                !itemsRawText.trim() &&
+                imagePaths.length === 0 &&
+                attachmentPaths.length === 0)
+            }
+            onClick={async () => {
+              const ok = await onSubmitIntake({
+                userRequest,
+                itemsRawText,
+                fundingChannelText,
+                isOwnDeptFunding,
+                supplierText,
+                fundingCardId: fundingCardId || undefined,
+                imagePaths,
+                attachmentPaths,
+                polishedProjectName: showPolishedBox ? polishedProjectName : undefined,
+                polishedShortName: showPolishedBox ? polishedShortName : undefined,
+                polishedOaTitle: showPolishedBox ? polishedOaTitle : undefined,
+                polishedOaBody: showPolishedBox ? polishedOaBody : undefined,
+                polishedApplyReason: showPolishedBox ? polishedApplyReason : undefined,
+                oaFlow: !isOwnDeptFunding || oaFlowTouched || expandOaFlowForOwnDept ? oaFlow : undefined,
+              });
+              if (ok) resetCreateForm();
+            }}
+          >
+            <Wand2 size={18} /> {busy ? '正在解析工作簿并生成代办路线...' : '智能解析并生成代办路线'}
+          </button>
+        )}
       </div>
     </div>
   );

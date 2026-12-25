@@ -395,4 +395,74 @@ describe('3. 本地加密密钥库与阿里云通义千问中枢', () => {
     expect(imp.attachment.fileName).not.toBe('工作簿.xlsx');
     expect(imp.parsedItems?.length).toBe(2);
   });
+
+  it('敏感密钥防火墙严禁导入/上传含 apiKey 的 CSV（含伪装文件名），并验证多人并列审批人规范化与旧版 OA 策略自动迁移至 L3 审核', async () => {
+    const { detectSensitiveCredentialFile, normalizeOaFlow } = await import('../packages/core');
+    const { ArchiveManager } = await import('../electron/store/archiveManager');
+
+    const fakeApiKeyCsv =
+      'id,9908397\napiKey,sk-ws-H.TESTFAKEKEY1234567890ABCDEF\napiHost,ws-test.cn-beijing.maas.aliyuncs.com\ndashScope,https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1\n';
+
+    // 1. 直接文件名 + 内容拦截
+    const check1 = detectSensitiveCredentialFile('默认业务空间-apiKey-9908397.csv', fakeApiKeyCsv);
+    expect(check1.blocked).toBe(true);
+    expect(check1.reason).toContain('安全拦截');
+
+    // 2. 即使伪装成普通「采购明细.csv」，只要内容含 sk- / apiKey 也必须拦截！
+    const check2 = detectSensitiveCredentialFile('采购明细.csv', fakeApiKeyCsv);
+    expect(check2.blocked).toBe(true);
+
+    // 3. 合法采购明细表正常放行
+    const okCsv = '品名,数量,单位,单价\n手机袋,40,个,50\n';
+    expect(detectSensitiveCredentialFile('采购明细.csv', okCsv).blocked).toBe(false);
+
+    // 4. ArchiveManager.importExternalFile 强制抛错拦截，绝不落盘归档
+    const dir = makeTmpDir();
+    const db = new LocalDb(dir, path.join(dir, '归档'));
+    const archive = new ArchiveManager(db, { templatesDir: path.resolve('packages/core/templates') });
+    const badFile = path.join(dir, '默认业务空间-apiKey-9908397.csv');
+    fs.writeFileSync(badFile, fakeApiKeyCsv, 'utf8');
+    const c = db.upsertCase(createEmptyCase({ projectName: '测试事项' }));
+    await expect(archive.importExternalFile(c, badFile)).rejects.toThrow(/安全拦截/);
+    expect(db.listAttachments(c.id).length).toBe(0);
+
+    // 5. 多人并列审批人规范化
+    const flow = normalizeOaFlow({
+      deputyLeaderName: '侯阳青、蒋伟杰',
+      countersignNames: ['张三', '李四', '张三'],
+      vicePresidentNames: ['张兰英', '陈伟'],
+      needPresidentApproval: true,
+      presidentNames: ['王院长'],
+    });
+    expect(flow.deputyLeaderNames).toEqual(['侯阳青', '蒋伟杰']);
+    expect(flow.deputyLeaderName).toBe('侯阳青、蒋伟杰');
+    expect(flow.countersignNames).toEqual(['张三', '李四']);
+    expect(flow.vicePresidentNames).toEqual(['张兰英', '陈伟']);
+
+    // 6. 验证旧版数据库（无 oaConfirmPolicyMigrated 且 oa='L2_conditional'）加载时自动迁移到 L3_confirm
+    const legacyDir = makeTmpDir();
+    fs.writeFileSync(
+      path.join(legacyDir, 'fvti-oa-db.json'),
+      JSON.stringify({
+        version: 1,
+        settings: {
+          stageSubmitPolicy: {
+            oa: 'L2_conditional',
+            procurement: 'L2_conditional',
+            asset: 'L1_silent',
+            acceptance: 'L1_silent',
+            finance: 'L3_confirm',
+          },
+        },
+        cases: [],
+        attachments: [],
+        learnedRules: [],
+        learnedMappings: [],
+        logs: [],
+      }),
+      'utf8'
+    );
+    const migratedDb = new LocalDb(legacyDir);
+    expect(migratedDb.getSettings().stageSubmitPolicy.oa).toBe('L3_confirm');
+  });
 });

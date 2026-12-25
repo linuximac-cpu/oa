@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, FolderOpen, KeyRound, Save, Shield, Sparkles, Wifi } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, FolderOpen, KeyRound, Save, Shield, Sparkles, Wifi } from 'lucide-react';
 import {
   AppSettings,
   AutonomyLevel,
@@ -16,6 +16,8 @@ interface SettingsPageProps {
   settings: AppSettings;
   memoryProfile: UserMemoryProfile;
   busy: boolean;
+  canGoBack?: boolean;
+  onGoBack?: () => void;
   onSaveSettings: (payload: {
     settingsPatch: Partial<AppSettings>;
     ssoPassword?: string;
@@ -35,6 +37,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
   memoryProfile,
   busy,
+  canGoBack,
+  onGoBack,
   onSaveSettings,
   onSaveMemory,
   onTestLlm,
@@ -75,7 +79,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     <div style={{ maxWidth: 920 }}>
       <div className="page-header">
         <div>
-          <h1 className="page-title">一次配置（新人仅需填一次）</h1>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {canGoBack && onGoBack && (
+              <button className="btn" style={{ padding: '5px 10px' }} onClick={onGoBack}>
+                <ArrowLeft size={14} /> 返回上一层
+              </button>
+            )}
+            <h1 className="page-title">一次配置（新人仅需填一次）</h1>
+          </div>
           <p className="page-desc">
             账号密码与 API Key 仅通过本机操作系统钥匙串（Keychain / DPAPI）加密保存，绝不明文存储或外传。
           </p>

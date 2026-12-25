@@ -91,8 +91,28 @@ export interface OaDesktopBridge {
     polishedApplyReason?: string;
     oaFlow?: import('../../packages/core').OaApprovalFlowConfig;
   }): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan; intake: { aiSummary: string; usedLlm: boolean } }>;
+  updateCaseBasics(
+    caseId: string,
+    patch: {
+      userRequest?: string;
+      projectName?: string;
+      shortName?: string;
+      oaTitle?: string;
+      oaBody?: string;
+      applyReason?: string;
+      fundingChannelText?: string;
+      isOwnDeptFunding?: boolean;
+      fundingCardId?: string;
+      supplierText?: string;
+      oaFlow?: import('../../packages/core').OaApprovalFlowConfig;
+      newAttachmentPaths?: string[];
+      newImagePaths?: string[];
+    }
+  ): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan }>;
   getCaseDetail(caseId: string): Promise<CaseDetailResponse | null>;
   deleteCase(caseId: string): Promise<{ ok: boolean }>;
+  deleteCaseAttachment(caseId: string, attachmentId: string): Promise<{ ok: boolean }>;
+  markStageAwaitingApproval(caseId: string, stage: WorkflowStageId): Promise<CaseData>;
   updateCaseItem(
     caseId: string,
     itemId: string,

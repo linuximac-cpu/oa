@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
   Clock,
   Eye,
   FolderOpen,
+  Pencil,
   Play,
   RefreshCw,
   Trash2,
@@ -35,8 +37,13 @@ interface CasesBoardPageProps {
   selectedCaseId: string | null;
   detail: CaseDetailResponse | null;
   busy: boolean;
+  canGoBack?: boolean;
+  onGoBack?: () => void;
+  onEditCase: (caseId: string) => void;
   onSelectCase: (caseId: string) => void;
   onDeleteCase: (caseId: string) => Promise<void>;
+  onDeleteAttachment: (caseId: string, attachmentId: string) => Promise<void>;
+  onMarkAwaitingApproval: (caseId: string, stage: WorkflowStageId) => Promise<void>;
   onAdvanceCase: (
     caseId: string,
     opts?: {
@@ -88,8 +95,13 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   selectedCaseId,
   detail,
   busy,
+  canGoBack,
+  onGoBack,
+  onEditCase,
   onSelectCase,
   onDeleteCase,
+  onDeleteAttachment,
+  onMarkAwaitingApproval,
   onAdvanceCase,
   onPollApprovals,
   onResolveRule,
@@ -103,6 +115,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   onGoToSettings,
 }) => {
   const [attDragOver, setAttDragOver] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const allOrderedStages = (detail?.plan.orderedStages || []).concat(detail?.plan.skippedStages || []);
   const docPages = detail ? calcFinanceDocPageCount(detail.attachments) : null;
@@ -126,8 +139,17 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">我的代办事项</h1>
-          <p className="page-desc">像查快递一样实时查看每个事项的自动推进状态、归档单据与审批巡检进度（时间统一按北京时间显示）。</p>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {canGoBack && onGoBack && (
+              <button className="btn" style={{ padding: '5px 10px' }} onClick={onGoBack}>
+                <ArrowLeft size={14} /> 返回上一层
+              </button>
+            )}
+            <h1 className="page-title">我的代办事项</h1>
+          </div>
+          <p className="page-desc">
+            像查快递一样实时查看每个事项的自动推进状态、归档单据与审批巡检进度（左侧历史事项可逐一删除，右侧可返回修改信息）。
+          </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="btn" disabled={busy} onClick={() => void onPollApprovals()}>
@@ -149,6 +171,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
             {cases.map(({ caseData, plan }) => {
               const total = getEffectiveTotalAmount(caseData);
               const hasAttention = Boolean(caseData.pendingInteraction);
+              const isConfirmingDel = confirmDeleteId === caseData.id;
               return (
                 <div
                   key={caseData.id}
@@ -156,26 +179,81 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                   onClick={() => onSelectCase(caseData.id)}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                    <strong style={{ fontSize: 14 }}>{caseData.projectName || '未命名事项'}</strong>
+                    <strong style={{ fontSize: 14, flex: 1 }}>{caseData.projectName || '未命名事项'}</strong>
                     <span style={{ fontWeight: 700, color: '#2563eb', whiteSpace: 'nowrap' }}>
                       ¥{total.toFixed(0)}
                     </span>
                   </div>
                   <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>{plan.branchLabel}</div>
-                  <div className="chip-row" style={{ marginTop: 8 }}>
-                    <span className="badge badge-gray">{BUDGET_TIER_LABELS[plan.budgetTier]}</span>
-                    {hasAttention && (
-                      <span
-                        className={`badge ${
-                          caseData.pendingInteraction?.kind === 'stage_error' ? 'badge-danger' : 'badge-warn'
-                        }`}
-                      >
-                        {caseData.pendingInteraction?.kind === 'stage_error' ? '⚠ 受阻待处理' : '🔔 需要处理 1 步'}
-                      </span>
-                    )}
-                    {plan.appliedRules.length > 0 && (
-                      <span className="badge badge-purple">命中 {plan.appliedRules.length} 条扩展规则</span>
-                    )}
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 6,
+                      marginTop: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div className="chip-row" style={{ marginTop: 0 }}>
+                      <span className="badge badge-gray">{BUDGET_TIER_LABELS[plan.budgetTier]}</span>
+                      {hasAttention && (
+                        <span
+                          className={`badge ${
+                            caseData.pendingInteraction?.kind === 'stage_error' ? 'badge-danger' : 'badge-warn'
+                          }`}
+                        >
+                          {caseData.pendingInteraction?.kind === 'stage_error' ? '⚠ 受阻待处理' : '🔔 需要处理 1 步'}
+                        </span>
+                      )}
+                      {plan.appliedRules.length > 0 && (
+                        <span className="badge badge-purple">命中 {plan.appliedRules.length} 条扩展规则</span>
+                      )}
+                    </div>
+
+                    {/* 历史事项逐一删除（防误触二步确认） */}
+                    <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                      {isConfirmingDel ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            style={{ padding: '2px 7px', fontSize: 11 }}
+                            disabled={busy}
+                            onClick={async () => {
+                              setConfirmDeleteId(null);
+                              await onDeleteCase(caseData.id);
+                            }}
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: '2px 6px', fontSize: 11 }}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{
+                            padding: '3px 7px',
+                            fontSize: 11,
+                            color: '#dc2626',
+                            borderColor: '#fecaca',
+                            background: '#fff',
+                          }}
+                          title="删除该条历史代办事项（不删本机归档文件夹文件）"
+                          onClick={() => setConfirmDeleteId(caseData.id)}
+                        >
+                          <Trash2 size={12} /> 删除
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -201,6 +279,8 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     onOpenSystemUrl={onOpenSystemUrl}
                     onGoToSettings={onGoToSettings}
                     onRetryStage={() => onAdvanceCase(detail.caseData.id)}
+                    onMarkAwaitingApproval={(st) => onMarkAwaitingApproval(detail.caseData.id, st)}
+                    onEditCase={() => onEditCase(detail.caseData.id)}
                   />
                 )}
 
@@ -214,6 +294,14 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <button
+                        className="btn"
+                        disabled={busy}
+                        onClick={() => onEditCase(detail.caseData.id)}
+                        title="返回上一层发起表单界面修改本事项内容、附件或审批人"
+                      >
+                        <Pencil size={14} /> 返回修改事项信息
+                      </button>
+                      <button
                         className="btn btn-primary"
                         disabled={busy || detail.caseData.pendingInteraction?.kind === 'rule_proposal'}
                         onClick={() => void onAdvanceCase(detail.caseData.id)}
@@ -225,7 +313,11 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                           <FolderOpen size={15} /> 打开归档文件夹
                         </button>
                       )}
-                      <button className="btn btn-danger" onClick={() => void onDeleteCase(detail.caseData.id)}>
+                      <button
+                        className="btn btn-danger"
+                        title="删除当前事项"
+                        onClick={() => setConfirmDeleteId(detail.caseData.id)}
+                      >
                         <Trash2 size={14} />
                       </button>
                     </div>
@@ -465,9 +557,23 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                               <span className="badge badge-green">{att.status}</span>
                             </td>
                             <td>
-                              <button className="btn" style={{ padding: '4px 10px' }} onClick={() => void onOpenPath(att.localPath)}>
-                                打开
-                              </button>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <button
+                                  className="btn"
+                                  style={{ padding: '4px 10px' }}
+                                  onClick={() => void onOpenPath(att.localPath)}
+                                >
+                                  打开核对
+                                </button>
+                                <button
+                                  className="btn btn-danger"
+                                  style={{ padding: '4px 8px' }}
+                                  title="移除此附件（同时删除归档夹内副本）"
+                                  onClick={() => void onDeleteAttachment(detail.caseData.id, att.id)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))}

@@ -9,6 +9,7 @@ import {
   ItemKind,
   LearnedBusinessRule,
   LearnedFieldMapping,
+  OaApprovalFlowConfig,
   RuleConfirmationInput,
   UserMemoryProfile,
   WorkflowStageId,
@@ -23,6 +24,8 @@ type TabId = 'new' | 'cases' | 'rules' | 'settings';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('new');
+  const [tabHistory, setTabHistory] = useState<TabId[]>([]);
+  const [editingCaseDetail, setEditingCaseDetail] = useState<CaseDetailResponse | null>(null);
   const [settings, setSettings] = useState<AppSettings>(() => createDefaultSettings());
   const [memoryProfile, setMemoryProfile] = useState<UserMemoryProfile>(() => createDefaultMemoryProfile());
   const [cases, setCases] = useState<CaseListSummary[]>([]);
@@ -38,8 +41,34 @@ export default function App() {
     setToast(msg);
     setTimeout(() => {
       setToast((curr) => (curr === msg ? '' : curr));
-    }, 4500);
+    }, 5500);
   }, []);
+
+  const navigateTo = useCallback(
+    (nextTab: TabId, clearEdit = true) => {
+      if (clearEdit && nextTab !== 'new') {
+        setEditingCaseDetail(null);
+      }
+      if (nextTab === activeTab) return;
+      setTabHistory((prev) => [...prev.slice(-15), activeTab]);
+      setActiveTab(nextTab);
+    },
+    [activeTab]
+  );
+
+  const goBack = useCallback(() => {
+    if (editingCaseDetail) {
+      setEditingCaseDetail(null);
+      setActiveTab('cases');
+      return;
+    }
+    setTabHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setActiveTab(last);
+      return prev.slice(0, -1);
+    });
+  }, [editingCaseDetail]);
 
   const refreshAll = useCallback(
     async (focusCaseId?: string | null) => {
@@ -53,19 +82,27 @@ export default function App() {
       setLearnedMappings(boot.learnedMappings);
       setPortalOnline(boot.sessionSummary.portalOnline);
 
-      const nextId =
+      const candidateId =
         focusCaseId !== undefined
           ? focusCaseId
           : selectedCaseId || boot.cases[0]?.caseData.id || null;
-      setSelectedCaseId(nextId);
-      if (nextId) {
-        const d = await api.getCaseDetail(nextId);
+      const validId =
+        candidateId && boot.cases.some((c) => c.caseData.id === candidateId)
+          ? candidateId
+          : boot.cases[0]?.caseData.id || null;
+
+      setSelectedCaseId(validId);
+      if (validId) {
+        const d = await api.getCaseDetail(validId);
         setSelectedDetail(d);
+        if (editingCaseDetail && editingCaseDetail.caseData.id === validId && d) {
+          setEditingCaseDetail(d);
+        }
       } else {
         setSelectedDetail(null);
       }
     },
-    [selectedCaseId]
+    [selectedCaseId, editingCaseDetail]
   );
 
   useEffect(() => {
@@ -90,6 +127,14 @@ export default function App() {
     setSelectedDetail(d);
   };
 
+  const handleEditCase = async (caseId: string) => {
+    if (!window.oaApi) return;
+    const d = await window.oaApi.getCaseDetail(caseId);
+    if (!d) return;
+    setEditingCaseDetail(d);
+    navigateTo('new', false);
+  };
+
   const handleImportCasePaths = async (caseId: string, filePaths: string[], explicitKind?: string) => {
     if (!window.oaApi || filePaths.length === 0) return;
     setBusy(true);
@@ -98,12 +143,15 @@ export default function App() {
       await refreshAll(caseId);
       const names = res.map((r) => `${r.attachment.fileName}（${r.detectedCategoryLabel}）`).join('、');
       showToast(`已自动识别并规范改名归档：${names}`);
+    } catch (err) {
+      showToast(`${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
   };
 
   const attentionCount = cases.filter((c) => Boolean(c.caseData.pendingInteraction)).length;
+  const canGoBack = tabHistory.length > 0 || Boolean(editingCaseDetail);
 
   return (
     <div className="app-shell">
@@ -118,11 +166,17 @@ export default function App() {
           </div>
         </div>
 
-        <button className={`nav-btn ${activeTab === 'new' ? 'active' : ''}`} onClick={() => setActiveTab('new')}>
+        <button
+          className={`nav-btn ${activeTab === 'new' ? 'active' : ''}`}
+          onClick={() => {
+            setEditingCaseDetail(null);
+            navigateTo('new');
+          }}
+        >
           <PlusCircle size={17} /> 发起新事项
         </button>
 
-        <button className={`nav-btn ${activeTab === 'cases' ? 'active' : ''}`} onClick={() => setActiveTab('cases')}>
+        <button className={`nav-btn ${activeTab === 'cases' ? 'active' : ''}`} onClick={() => navigateTo('cases')}>
           <Inbox size={17} /> 我的事项
           {attentionCount > 0 ? (
             <span className="nav-badge" style={{ background: '#f59e0b' }}>
@@ -133,12 +187,12 @@ export default function App() {
           )}
         </button>
 
-        <button className={`nav-btn ${activeTab === 'rules' ? 'active' : ''}`} onClick={() => setActiveTab('rules')}>
+        <button className={`nav-btn ${activeTab === 'rules' ? 'active' : ''}`} onClick={() => navigateTo('rules')}>
           <BookOpen size={17} /> 校内规则库
           {learnedRules.length > 0 && <span className="nav-badge">{learnedRules.length}</span>}
         </button>
 
-        <button className={`nav-btn ${activeTab === 'settings' ? 'active' : ''}`} onClick={() => setActiveTab('settings')}>
+        <button className={`nav-btn ${activeTab === 'settings' ? 'active' : ''}`} onClick={() => navigateTo('settings')}>
           <Settings size={17} /> 一次配置
         </button>
 
@@ -155,10 +209,27 @@ export default function App() {
       </aside>
 
       <main className="main-area">
-        {activeTab === 'new' && (
+        {/* 保持发起新事项页常驻挂载，切到其他页再点「返回上一层」时绝不丢失已填草稿 */}
+        <div style={{ display: activeTab === 'new' ? 'block' : 'none' }}>
           <NewCasePage
             memoryProfile={memoryProfile}
             busy={busy}
+            canGoBack={canGoBack}
+            onGoBack={goBack}
+            editingCase={editingCaseDetail}
+            onCancelEdit={() => {
+              setEditingCaseDetail(null);
+              navigateTo('cases');
+            }}
+            onOpenPath={async (p) => {
+              const res = await window.oaApi?.openPath(p);
+              if (res && !res.ok) showToast(res.message);
+            }}
+            onDeleteAttachment={async (caseId, attachmentId) => {
+              await window.oaApi?.deleteCaseAttachment(caseId, attachmentId);
+              await refreshAll(caseId);
+              showToast('已删除该附件及其归档副本');
+            }}
             onPickFiles={async (kind) => {
               if (!window.oaApi) return [];
               return window.oaApi.pickFiles({
@@ -185,22 +256,39 @@ export default function App() {
             onSubmitIntake={async (payload) => {
               if (!window.oaApi) {
                 showToast('请通过 Electron 桌面客户端运行以启用完整自动化能力');
-                return;
+                return false;
               }
               setBusy(true);
               try {
                 const res = await window.oaApi.createCaseFromIntake(payload);
                 await refreshAll(res.caseData.id);
-                setActiveTab('cases');
+                navigateTo('cases');
                 showToast(res.intake.aiSummary);
+                return true;
               } catch (err) {
-                showToast(`解析失败：${err instanceof Error ? err.message : String(err)}`);
+                showToast(`${err instanceof Error ? err.message : String(err)}`);
+                return false;
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onSaveEditedCase={async (caseId, patch) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                await window.oaApi.updateCaseBasics(caseId, patch);
+                setEditingCaseDetail(null);
+                await refreshAll(caseId);
+                navigateTo('cases');
+                showToast('事项信息与审批人员修改已保存');
+              } catch (err) {
+                showToast(`${err instanceof Error ? err.message : String(err)}`);
               } finally {
                 setBusy(false);
               }
             }}
           />
-        )}
+        </div>
 
         {activeTab === 'cases' && (
           <CasesBoardPage
@@ -208,11 +296,25 @@ export default function App() {
             selectedCaseId={selectedCaseId}
             detail={selectedDetail}
             busy={busy}
+            canGoBack={canGoBack}
+            onGoBack={goBack}
+            onEditCase={(id) => void handleEditCase(id)}
             onSelectCase={(id) => void handleSelectCase(id)}
             onDeleteCase={async (id) => {
               await window.oaApi?.deleteCase(id);
-              await refreshAll(null);
-              showToast('已删除事项记录');
+              await refreshAll(selectedCaseId === id ? null : selectedCaseId);
+              showToast('已删除该条历史代办事项');
+            }}
+            onDeleteAttachment={async (caseId, attachmentId) => {
+              await window.oaApi?.deleteCaseAttachment(caseId, attachmentId);
+              await refreshAll(caseId);
+              showToast('已删除该附件及其归档副本');
+            }}
+            onMarkAwaitingApproval={async (caseId, stage) => {
+              if (!window.oaApi) return;
+              await window.oaApi.markStageAwaitingApproval(caseId, stage);
+              await refreshAll(caseId);
+              showToast('已标记为等待领导审批，后台将自动巡检进度');
             }}
             onAdvanceCase={async (
               id,
@@ -222,7 +324,7 @@ export default function App() {
                 oaSubmitEdits?: {
                   oaTitle?: string;
                   oaBody?: string;
-                  oaFlow?: import('../packages/core').OaApprovalFlowConfig;
+                  oaFlow?: OaApprovalFlowConfig;
                 };
               }
             ) => {
@@ -306,7 +408,7 @@ export default function App() {
               const res = await window.oaApi?.openSystemUrlInBrowser(url);
               if (res?.message) showToast(res.message);
             }}
-            onGoToSettings={() => setActiveTab('settings')}
+            onGoToSettings={() => navigateTo('settings')}
           />
         )}
 
@@ -315,6 +417,8 @@ export default function App() {
             learnedRules={learnedRules}
             learnedMappings={learnedMappings}
             busy={busy}
+            canGoBack={canGoBack}
+            onGoBack={goBack}
             onAddNaturalRule={async (text) => {
               if (!window.oaApi) return;
               setBusy(true);
@@ -354,6 +458,8 @@ export default function App() {
             settings={settings}
             memoryProfile={memoryProfile}
             busy={busy}
+            canGoBack={canGoBack}
+            onGoBack={goBack}
             onSaveSettings={async (payload) => {
               if (!window.oaApi) return;
               setBusy(true);

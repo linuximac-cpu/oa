@@ -15,6 +15,7 @@ import {
 
 export interface DatabaseSnapshot {
   version: 1;
+  oaConfirmPolicyMigrated?: boolean;
   settings: AppSettings;
   memoryProfile: UserMemoryProfile;
   cases: CaseData[];
@@ -52,6 +53,7 @@ export class LocalDb {
   private createInitialState(archiveRoot: string): DatabaseSnapshot {
     return {
       version: 1,
+      oaConfirmPolicyMigrated: true,
       settings: createDefaultSettings(archiveRoot),
       memoryProfile: createDefaultMemoryProfile(),
       cases: [],
@@ -69,16 +71,26 @@ export class LocalDb {
       try {
         const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as Partial<DatabaseSnapshot>;
         const defaults = createDefaultSettings(archiveRoot);
-        return {
+        const mergedPolicy = {
+          ...defaults.stageSubmitPolicy,
+          ...(parsed.settings?.stageSubmitPolicy || {}),
+        };
+        // 一次性安全迁移：旧版 v1.0.0/v1.0.1 默认将 OA 设为 L2_conditional，升级到 v1.0.3 自动切为 L3_confirm，确保填入后先供经办人审核正文与附件再发送
+        let needPersistMigration = false;
+        if (!parsed.oaConfirmPolicyMigrated) {
+          if (mergedPolicy.oa === 'L2_conditional') {
+            mergedPolicy.oa = 'L3_confirm';
+          }
+          needPersistMigration = true;
+        }
+        const loaded: DatabaseSnapshot = {
           version: 1,
+          oaConfirmPolicyMigrated: true,
           settings: {
             ...defaults,
             ...(parsed.settings || {}),
             llm: { ...defaults.llm, ...(parsed.settings?.llm || {}) },
-            stageSubmitPolicy: {
-              ...defaults.stageSubmitPolicy,
-              ...(parsed.settings?.stageSubmitPolicy || {}),
-            },
+            stageSubmitPolicy: mergedPolicy,
             portalSystems:
               parsed.settings?.portalSystems && parsed.settings.portalSystems.length > 0
                 ? parsed.settings.portalSystems
@@ -98,6 +110,14 @@ export class LocalDb {
           learnedMappings: Array.isArray(parsed.learnedMappings) ? parsed.learnedMappings : [],
           logs: Array.isArray(parsed.logs) ? parsed.logs : [],
         };
+        if (needPersistMigration) {
+          try {
+            fs.writeFileSync(this.dbPath, JSON.stringify(loaded, null, 2), 'utf8');
+          } catch {
+            // non-fatal
+          }
+        }
+        return loaded;
       } catch {
         // try backup
       }

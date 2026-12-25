@@ -237,34 +237,84 @@ export const SCHOOL_VICE_PRESIDENTS: readonly string[] = [
 ];
 
 /**
- * 致远 OA《校内请示报告文件传阅单》多节点审批人员配置
- * 流程顺序：发起者 → 部门主管(副职)/空节点 → 部门主管(正职) → 发起者[选会签] → 会签岗/空节点 →
- * 发起者[选分管校领导] → 分管校领导/空节点 → 发起者[选是否报院长] → 党委副书记、院长/空节点 →
+ * 将顿号/逗号/分号/换行分隔或数组形式的人员名单解析为去重姓名数组
+ */
+export function parsePersonNameList(raw?: string | string[]): string[] {
+  if (!raw) return [];
+  const pieces = Array.isArray(raw) ? raw : [raw];
+  const out: string[] = [];
+  for (const piece of pieces) {
+    for (const part of String(piece || '').split(/[、,，;；\r\n]+/)) {
+      const name = part.trim();
+      if (name && !out.includes(name)) out.push(name);
+    }
+  }
+  return out;
+}
+
+/**
+ * 致远 OA《校内请示报告文件传阅单》多节点、多人并列审批人员配置
+ * 流程顺序：发起者 → 部门主管(副职)[多人]/空节点 → 部门主管(正职)[多人] → 发起者[选会签] → 会签岗[多人]/空节点 →
+ * 发起者[选分管校领导] → 分管校领导[可并列多人]/空节点 → 发起者[选是否报院长] → 党委副书记、院长/空节点 →
  * 发起者[选是否报书记] → 党委书记/空节点 → 发起者 → END
  */
 export interface OaApprovalFlowConfig {
+  deputyLeaderNames?: string[];
   deputyLeaderName: string;
   skipDeputyLeader: boolean;
+  deptHeadNames?: string[];
   deptHeadName: string;
+  countersignNames?: string[];
   countersignName: string;
   skipCountersign: boolean;
+  vicePresidentNames?: string[];
   vicePresidentName: string;
   needPresidentApproval: boolean;
+  presidentNames?: string[];
   needSecretaryApproval: boolean;
+  secretaryNames?: string[];
+}
+
+export function normalizeOaFlow(partial?: Partial<OaApprovalFlowConfig>): OaApprovalFlowConfig {
+  const deputyLeaderNames =
+    partial?.deputyLeaderNames !== undefined
+      ? parsePersonNameList(partial.deputyLeaderNames)
+      : parsePersonNameList(partial?.deputyLeaderName);
+  const deptHeadNames =
+    partial?.deptHeadNames !== undefined
+      ? parsePersonNameList(partial.deptHeadNames)
+      : parsePersonNameList(partial?.deptHeadName);
+  const countersignNames =
+    partial?.countersignNames !== undefined
+      ? parsePersonNameList(partial.countersignNames)
+      : parsePersonNameList(partial?.countersignName);
+  const vicePresidentNames =
+    partial?.vicePresidentNames !== undefined
+      ? parsePersonNameList(partial.vicePresidentNames)
+      : parsePersonNameList(partial?.vicePresidentName);
+  const presidentNames = parsePersonNameList(partial?.presidentNames);
+  const secretaryNames = parsePersonNameList(partial?.secretaryNames);
+
+  return {
+    deputyLeaderNames,
+    deputyLeaderName: deputyLeaderNames.join('、'),
+    skipDeputyLeader: Boolean(partial?.skipDeputyLeader),
+    deptHeadNames,
+    deptHeadName: deptHeadNames.join('、'),
+    countersignNames,
+    countersignName: countersignNames.join('、'),
+    skipCountersign: Boolean(partial?.skipCountersign),
+    vicePresidentNames,
+    vicePresidentName: vicePresidentNames.join('、'),
+    needPresidentApproval: Boolean(partial?.needPresidentApproval),
+    presidentNames,
+    needSecretaryApproval: Boolean(partial?.needSecretaryApproval),
+    secretaryNames,
+  };
 }
 
 export function createDefaultOaFlow(partial?: Partial<OaApprovalFlowConfig>): OaApprovalFlowConfig {
-  return {
-    deputyLeaderName: '',
-    skipDeputyLeader: false,
-    deptHeadName: '',
-    countersignName: '',
-    skipCountersign: false,
-    vicePresidentName: '',
-    needPresidentApproval: false,
-    needSecretaryApproval: false,
-    ...partial,
-  };
+  return normalizeOaFlow(partial);
 }
 
 export interface PendingInteraction {
@@ -276,6 +326,7 @@ export interface PendingInteraction {
     | 'submit_confirm'
     | 'offline_files'
     | 'captcha_or_takeover'
+    | 'oa_manual_approver'
     | 'stage_error';
   stage: WorkflowStageId | 'intake';
   title: string;
@@ -286,11 +337,19 @@ export interface PendingInteraction {
     stageLabel: string;
     riskLevel: AutonomyLevel;
     keyFields: { label: string; value: string; confidence?: 'high' | 'medium' | 'low'; multiline?: boolean }[];
-    /** 致远 OA 专用：可查看全文并在线微调的标题、正文与审批人员 */
+    /** 致远 OA 专用：可查看全文并在线微调的标题、正文与多人审批人员 */
     oaFullTitle?: string;
     oaFullBody?: string;
     oaFlow?: OaApprovalFlowConfig;
     attachments: string[];
+    /** 带本地路径与体积的附件核对清单，支持提交前直接打开核验文件内容 */
+    attachmentItems?: {
+      id?: string;
+      fileName: string;
+      localPath: string;
+      sizeBytes?: number;
+      note?: string;
+    }[];
     screenshotPath?: string;
     warnings?: string[];
   };

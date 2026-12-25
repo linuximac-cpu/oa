@@ -40,6 +40,8 @@ interface InteractionPanelProps {
   onOpenSystemUrl: (url?: string) => Promise<void>;
   onGoToSettings: () => void;
   onRetryStage: () => Promise<void>;
+  onMarkAwaitingApproval?: (stage: 'oa' | 'procurement') => Promise<void>;
+  onEditCase?: () => void;
 }
 
 function extractDroppedPaths(files: FileList): string[] {
@@ -65,6 +67,8 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   onOpenSystemUrl,
   onGoToSettings,
   onRetryStage,
+  onMarkAwaitingApproval,
+  onEditCase,
 }) => {
   const [ruleName, setRuleName] = useState('');
   const [requireOa, setRequireOa] = useState<'yes' | 'default'>('default');
@@ -363,8 +367,53 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
               </tr>
             ))}
             <tr>
-              <th>自动携带附件</th>
-              <td>{sum.attachments.length > 0 ? sum.attachments.join('、') : '无'}</td>
+              <th>自动携带附件（请点击核对）</th>
+              <td>
+                {sum.attachmentItems && sum.attachmentItems.length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {sum.attachmentItems.map((att, idx) => (
+                      <div
+                        key={att.id || idx}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          background: '#f8fafc',
+                          border: '1px solid #e2e8f0',
+                          borderRadius: 6,
+                          padding: '5px 8px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div>
+                          <strong style={{ fontSize: 13 }}>{att.fileName}</strong>
+                          {att.sizeBytes !== undefined && (
+                            <span style={{ fontSize: 11, color: '#64748b', marginLeft: 6 }}>
+                              ({(att.sizeBytes / 1024).toFixed(1)} KB)
+                            </span>
+                          )}
+                          {att.note && (
+                            <div style={{ fontSize: 11, color: '#64748b' }}>{att.note}</div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: '3px 9px', fontSize: 12 }}
+                          onClick={() => void onOpenPath(att.localPath)}
+                        >
+                          <FileText size={13} /> 打开核对内容
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : sum.attachments.length > 0 ? (
+                  sum.attachments.join('、')
+                ) : (
+                  '无'
+                )}
+              </td>
             </tr>
           </tbody>
         </table>
@@ -412,13 +461,18 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
         )}
 
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button className="btn" onClick={() => void onFocusBrowser()}>
               <Eye size={15} /> 查看浏览器现场
             </button>
             {sum.screenshotPath && (
               <button className="btn" onClick={() => void onOpenPath(sum.screenshotPath!)}>
                 <FileText size={15} /> 查看填报截图
+              </button>
+            )}
+            {onEditCase && (
+              <button className="btn" onClick={onEditCase}>
+                返回上一层修改事项
               </button>
             )}
           </div>
@@ -437,7 +491,8 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
               )
             }
           >
-            <CheckCircle2 size={16} /> 核对无误，由机器人正式提交
+            <CheckCircle2 size={16} />{' '}
+            {isOaConfirm ? '内容与附件核对无误，自动勾选审批人并推送' : '核对无误，由机器人正式提交'}
           </button>
         </div>
       </div>
@@ -508,7 +563,43 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
     );
   }
 
-  // 6. 图形校验码 / 企业微信扫码人工接管卡
+  // 6. 致远 OA「选择节点执行人」人工确认协助卡（与登录校验码卡完全隔离，避免文案误导）
+  if (interaction.kind === 'oa_manual_approver') {
+    return (
+      <div className="interaction-banner" id="interaction-anchor">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+          <AlertTriangle size={18} color="#d97706" />
+          <strong style={{ fontSize: 15, color: '#92400e' }}>{interaction.title}</strong>
+          <span className="badge badge-warn">致远 OA 选人确认</span>
+        </div>
+        <p style={{ margin: '0 0 12px', fontSize: 13, color: '#78350f' }}>{interaction.description}</p>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+          <button className="btn btn-primary" onClick={() => void onFocusBrowser()}>
+            <Eye size={15} /> 切到致远 OA 弹窗点选审批人
+          </button>
+          {onMarkAwaitingApproval && (
+            <button
+              className="btn btn-success"
+              disabled={busy}
+              onClick={() => void onMarkAwaitingApproval('oa')}
+            >
+              <CheckCircle2 size={15} /> 我已在 OA 选人并点确定发送，进入等审批
+            </button>
+          )}
+          {onEditCase && (
+            <button className="btn" onClick={onEditCase}>
+              返回修改预填审批人名单
+            </button>
+          )}
+          <button className="btn" disabled={busy} onClick={() => void onRetryStage()}>
+            <RefreshCw size={15} /> 重新让机器人自动选人
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 7. 图形校验码 / 企业微信扫码人工接管卡
   return (
     <div className="interaction-banner" id="interaction-anchor">
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>

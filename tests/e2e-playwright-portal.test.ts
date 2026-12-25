@@ -748,4 +748,233 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
       fs.rmSync(sDir, { recursive: true, force: true });
     }
   }, 45000);
+
+  it('致远 A8 真实两级「选择节点执行人（分支复选框 + 点击此处选择人员 → 备选项/已选项双栏穿梭框）」多人并列自动勾选推送 + 严防误传 API Key CSV + 返回修改事项闭环', async () => {
+    let pushedResult: { title: string; executors: string[]; skippedEmpty: boolean } | null = null;
+    const srv = http.createServer((req, res) => {
+      const reqUrl = req.url || '/';
+      if (reqUrl === '/login') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <form method="POST" action="/do-login">
+            <input name="username" placeholder="请输入学号/工号" />
+            <input type="password" name="password" placeholder="请输入密码" />
+            <button type="submit">登 录</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/do-login') {
+        res.writeHead(302, { Location: '/portal' });
+        res.end();
+        return;
+      }
+      if (reqUrl === '/portal') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body><a href="/seeyon/main.do?method=main" target="_blank">协同办公</a></body></html>`);
+        return;
+      }
+      if (reqUrl.startsWith('/seeyon/main.do')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <div>我的模板</div>
+          <span onclick="window.open('/seeyon/collaboration/collaboration.do?method=newColl&from=templateNewColl', '_blank')">请示报告文件传阅单</span>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl.startsWith('/seeyon/collaboration/collaboration.do?method=newColl')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>请示报告文件传阅单</title></head><body>
+          <div>
+            <button id="btn_send" type="button" onclick="document.getElementById('l1_modal').style.display='block'">发送</button>
+            <button type="button" onclick="document.getElementById('f_up').click()">上传附件(最大100M)</button>
+            <input id="f_up" type="file" style="display:none" onchange="document.getElementById('att_out').innerText = this.files[0]?.name || ''" />
+          </div>
+          <h2>校内请示报告文件传阅单</h2>
+          <table>
+            <tr><td>文件标题</td><td><input id="t" /></td></tr>
+            <tr><td>正文</td><td><textarea id="b"></textarea></td></tr>
+            <tr><td>附件</td><td><div id="att_out"></div></td></tr>
+          </table>
+
+          <!-- Level 1: 真实致远 A8 分支和人员选项弹窗 -->
+          <div id="l1_modal" role="dialog" style="display:none; z-index:100; position:fixed; inset:40px; background:#fff; border:1px solid #ccc; padding:16px;">
+            <h3>选择节点执行人</h3>
+            <div><label><input type="checkbox" id="chk_all" /> 全选</label></div>
+            <div>分支和人员选项</div>
+            <table>
+              <tr id="row_deputy">
+                <td><input type="checkbox" id="chk_deputy" checked /></td>
+                <td>发起者部门主管(副职) [审批] (多人执行) 手动选择分支</td>
+                <td>执行人：<input id="pick_trigger" type="text" readonly value="<点击此处选择人员>" onclick="document.getElementById('l2_modal').style.display='block'" /></td>
+              </tr>
+              <tr id="row_empty">
+                <td><input type="checkbox" id="chk_empty" /></td>
+                <td>空节点 (单人执行) 手动选择分支</td>
+                <td></td>
+              </tr>
+            </table>
+            <button id="l1_ok" type="button" onclick="
+              fetch('/api/l1-submit', {
+                method:'POST',
+                body: JSON.stringify({
+                  title: document.getElementById('t').value,
+                  executors: window._chosen || [],
+                  skippedEmpty: document.getElementById('chk_empty').checked
+                })
+              }).then(() => {
+                document.getElementById('l1_modal').style.display='none';
+                document.getElementById('done_flag').innerText='发送成功';
+              });
+            ">确定</button>
+            <button type="button" onclick="document.getElementById('l1_modal').style.display='none'">取消</button>
+          </div>
+
+          <!-- Level 2: 真实致远 A8 备选项 / 已选项 双栏穿梭选人弹窗 -->
+          <div id="l2_modal" role="dialog" style="display:none; z-index:200; position:fixed; inset:80px; background:#fff; border:2px solid #2563eb; padding:16px;">
+            <h3>选择节点执行人</h3>
+            <div>人员：<input id="person_search" type="text" /></div>
+            <div style="display:flex; gap:12px; align-items:center; margin-top:8px;">
+              <div>
+                <div>备选项</div>
+                <select id="left_candidates" multiple size="6" style="width:260px; height:140px;">
+                  <option value="p1">侯阳青(信息工程学院--副院长（二级学院）)</option>
+                  <option value="p2">蒋伟杰(信息工程学院--副院长（副科级）)</option>
+                  <option value="p3">郑东亮(智能工程学院--学院党总支副书记)</option>
+                </select>
+              </div>
+              <div style="display:flex; flex-direction:column; gap:8px;">
+                <button id="btn_move_right" type="button" title="右移" onclick="
+                  const left = document.getElementById('left_candidates');
+                  const right = document.getElementById('right_selected');
+                  for (const opt of Array.from(left.selectedOptions)) {
+                    const clone = opt.cloneNode(true);
+                    right.appendChild(clone);
+                    opt.remove();
+                  }
+                ">→</button>
+                <button id="btn_move_left" type="button" title="左移">←</button>
+              </div>
+              <div>
+                <div>已选项</div>
+                <select id="right_selected" multiple size="6" style="width:260px; height:140px;"></select>
+              </div>
+            </div>
+            <div style="margin-top:10px;">
+              <button id="l2_ok" type="button" onclick="
+                const right = document.getElementById('right_selected');
+                const names = Array.from(right.options).map(o => o.text);
+                window._chosen = names;
+                document.getElementById('pick_trigger').value = names.join('、');
+                document.getElementById('l2_modal').style.display='none';
+              ">确定</button>
+              <button type="button" onclick="document.getElementById('l2_modal').style.display='none'">取消</button>
+            </div>
+          </div>
+          <div id="done_flag"></div>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/api/l1-submit') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          pushedResult = JSON.parse(body || '{}');
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end('404');
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address();
+    const base = addr && typeof addr === 'object' ? `http://127.0.0.1:${addr.port}` : '';
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-seeyon-l2-'));
+    const db = new LocalDb(dir, path.join(dir, '归档'));
+    const secrets = new SecretStore(dir);
+    db.updateSettings({ ssoLoginUrl: `${base}/login`, ssoUsername: '2026008', headlessMode: true });
+    secrets.setSecret('ssoPassword', 'pass123');
+
+    const archive = new ArchiveManager(db, {
+      templatesDir: path.resolve('packages/core/templates'),
+      pdfJsDir: path.resolve('public/pdfjs'),
+    });
+    const qwen = new QwenClient(() => ({ llm: db.getSettings().llm, apiKey: '' }));
+    const sess = new SessionManager(db, secrets);
+    const agent = new PageAgent(db, qwen);
+    const orch = new WorkflowOrchestrator(db, archive, qwen, sess, agent);
+
+    // 1. 先验证安全防火墙：误传阿里云 API Key CSV 时必须直接报错拦截！
+    const badApiKeyPath = path.join(dir, '默认业务空间-apiKey-9908397.csv');
+    fs.writeFileSync(badApiKeyPath, 'id,9908397\napiKey,sk-ws-H.FAKEKEY99999999999999999\n', 'utf8');
+
+    const goodCsvPath = path.join(dir, '采购清单.csv');
+    fs.writeFileSync(goodCsvPath, '品名,规格,数量,单位,单价\n手机袋,30格,40,个,50\n', 'utf8');
+
+    try {
+      await expect(
+        orch.createCaseFromIntake({
+          userRequest: '采购实训室手机袋',
+          fundingChannelText: '学校专项经费',
+          isOwnDeptFunding: false,
+          attachmentPaths: [badApiKeyPath],
+        })
+      ).rejects.toThrow(/安全拦截/);
+
+      // 2. 使用合法采购明细表创建事项，并预设并列两位副职领导「侯阳青、蒋伟杰」
+      const created = await orch.createCaseFromIntake({
+        userRequest: '采购实训室手机袋',
+        fundingChannelText: '学校专项经费',
+        isOwnDeptFunding: false,
+        attachmentPaths: [goodCsvPath],
+        oaFlow: {
+          deputyLeaderNames: ['侯阳青'],
+          deputyLeaderName: '侯阳青',
+          skipDeputyLeader: false,
+          deptHeadNames: ['王院长'],
+          deptHeadName: '王院长',
+          countersignNames: ['会签甲', '会签乙'],
+          countersignName: '会签甲、会签乙',
+          skipCountersign: false,
+          vicePresidentNames: ['张兰英', '陈伟'],
+          vicePresidentName: '张兰英、陈伟',
+          needPresidentApproval: false,
+          needSecretaryApproval: false,
+        },
+      });
+      const cid = created.caseData.id;
+
+      // 3. 验证「返回上一层修改事项信息」：新增第二位并列副职领导「蒋伟杰」
+      await orch.updateCaseBasics(cid, {
+        oaFlow: {
+          ...created.caseData.oaFlow!,
+          deputyLeaderNames: ['侯阳青', '蒋伟杰'],
+          deputyLeaderName: '侯阳青、蒋伟杰',
+        },
+      });
+
+      // 4. 首次推进 OA：默认 L3 暂停审核内容与附件（含 localPath 供点击打开复核），此时绝未发送！
+      const review = await orch.advanceCase(cid);
+      expect(review.result.outcome).toBe('needs_submit_confirm');
+      expect(pushedResult).toBeNull();
+      expect(review.caseData.pendingInteraction?.submitSummary?.attachmentItems?.[0]?.localPath).toBeTruthy();
+
+      // 5. 审核确认后正式发送：自动点发送 → Level 1 勾「部门主管(副职)」点「<点击此处选择人员>」→ Level 2 双栏穿梭框同时选入「侯阳青」和「蒋伟杰」→ 点两级「确定」推送！
+      const sent = await orch.advanceCase(cid, { forceSubmitCurrentStage: true });
+      expect(sent.result.outcome).toBe('submitted_awaiting_approval');
+      expect(pushedResult).not.toBeNull();
+      expect(pushedResult!.skippedEmpty).toBe(false);
+      expect(pushedResult!.executors.length).toBe(2);
+      expect(pushedResult!.executors.some((e) => e.includes('侯阳青'))).toBe(true);
+      expect(pushedResult!.executors.some((e) => e.includes('蒋伟杰'))).toBe(true);
+    } finally {
+      await sess.close();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45000);
 });

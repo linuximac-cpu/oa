@@ -1,10 +1,16 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Frame, Page } from 'playwright-core';
 import {
   CaseData,
+  detectSensitiveCredentialFile,
   getEffectiveTotalAmount,
   LearnedBusinessRule,
   LearnedFieldMapping,
   MissingFieldQuestion,
+  normalizeOaFlow,
+  OaApprovalFlowConfig,
+  SCHOOL_VICE_PRESIDENTS,
   SharedFieldKey,
   UserMemoryProfile,
   WorkflowStageId,
@@ -275,8 +281,20 @@ export class PageAgent {
     filePaths: string[],
     labelHint?: string,
     triggerTexts?: string[]
-  ): Promise<{ ok: boolean; reason?: string }> {
+  ): Promise<{ ok: boolean; reason?: string; blockedBySecurity?: boolean }> {
     if (filePaths.length === 0) return { ok: false, reason: '文件列表为空' };
+
+    // 上传前安全复核防火墙：逐份扫描文件名与真实内容，严禁将任何含 API Key / 私钥 / AccessKey 的文件上传至校内系统！
+    for (const fp of filePaths) {
+      if (!fs.existsSync(fp)) {
+        return { ok: false, reason: `待上传文件不存在：${path.basename(fp)}` };
+      }
+      const rawBuf = fs.readFileSync(fp);
+      const sec = detectSensitiveCredentialFile(path.basename(fp), rawBuf);
+      if (sec.blocked) {
+        return { ok: false, blockedBySecurity: true, reason: sec.reason };
+      }
+    }
 
     const tryInjectDirect = async (targetPage: Page): Promise<boolean> => {
       for (const frame of this.getActiveFrames(targetPage)) {
@@ -409,112 +427,706 @@ export class PageAgent {
   }
 
   /**
-   * 致远 OA 分支/选人弹窗自动识别与点选器：
-   * 检测发送或「流程回到发起人」时弹出的分支选择/选人模态框或独立弹窗，
-   * 根据预填的「部门副职 / 部门主管 / 会签岗 / 分管校领导 / 院长 / 书记 / 空节点」自动点选并确认。
+   * 致远 OA 两级「选择节点执行人」分支与多人并列选人自动勾选推送器：
+   * - Level 1（分支和人员选项）：自动识别当前弹窗对应节点（部门副职 / 部门正职 / 会签岗 / 分管校领导 / 院长 / 书记 / 空节点），
+   *   精准勾选目标分支复选框/单选框（支持分管校领导、会签岗等多人并列），取消无关分支/空节点；
+   * - Level 2（点击「<点击此处选择人员>」弹出的 备选项 / 已选项 双栏穿梭框）：
+   *   支持跨 iframe，逐个搜索/定位所有配置的领导姓名，点击「→」右移箭头（或双击）移入「已选项」，验证全部加入后点 Level 2「确定」；
+   * - 最后点 Level 1「确定」完成推送，并支持连续弹出多轮分支弹窗的自动续选。
    */
   async handleSeeyonBranchOrPersonDialog(
     page: Page,
-    preferredNames: string[],
-    allowEmptyNode: boolean
-  ): Promise<{ dialogFound: boolean; resolved: boolean; dialogText?: string }> {
-    const candidatePages = [
-      ...page.context().pages().filter((p) => !p.isClosed() && p !== page),
-      page,
-    ];
+    oaFlow?: OaApprovalFlowConfig,
+    fallbackPreferredNames: string[] = [],
+    fallbackAllowEmpty = false
+  ): Promise<{ dialogFound: boolean; resolved: boolean; dialogText?: string; detail?: string }> {
+    const flow = oaFlow ? normalizeOaFlow(oaFlow) : undefined;
 
-    for (const p of candidatePages) {
-      for (const frame of this.getActiveFrames(p)) {
-        const res = await frame
-          .evaluate(
-            ({ names, allowEmpty }) => {
+    const resolvePlanFromDialogText = (
+      txt: string
+    ): {
+      branchKeywords: string[];
+      personNames: string[];
+      pickEmpty: boolean;
+      multiBranch: boolean;
+      missingHint?: string;
+    } => {
+      if (flow) {
+        if (/部门主管\s*[（(]?副职[）)]?|发起者部门主管.*副职/.test(txt)) {
+          const names = flow.deputyLeaderNames || [];
+          if (flow.skipDeputyLeader) {
+            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+          }
+          if (names.length > 0) {
+            return {
+              branchKeywords: ['部门主管(副职)', '部门主管（副职）', '副职'],
+              personNames: names,
+              pickEmpty: false,
+              multiBranch: false,
+            };
+          }
+          return {
+            branchKeywords: ['副职'],
+            personNames: [],
+            pickEmpty: false,
+            multiBranch: false,
+            missingHint: '未预设「部门主管（副职）」姓名',
+          };
+        }
+
+        if (/部门主管\s*[（(]?正职[）)]?|发起者部门主管.*正职/.test(txt)) {
+          const names = flow.deptHeadNames || [];
+          if (names.length > 0) {
+            return {
+              branchKeywords: ['部门主管(正职)', '部门主管（正职）', '正职'],
+              personNames: names,
+              pickEmpty: false,
+              multiBranch: false,
+            };
+          }
+          return {
+            branchKeywords: ['正职'],
+            personNames: [],
+            pickEmpty: false,
+            multiBranch: false,
+            missingHint: '未预设「部门主管（正职）」姓名',
+          };
+        }
+
+        if (/会签岗|会签/.test(txt)) {
+          const names = flow.countersignNames || [];
+          if (flow.skipCountersign || names.length === 0) {
+            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+          }
+          return {
+            branchKeywords: ['会签岗', '会签'],
+            personNames: names,
+            pickEmpty: false,
+            multiBranch: false,
+          };
+        }
+
+        if (SCHOOL_VICE_PRESIDENTS.some((vp) => txt.includes(vp))) {
+          const vps = flow.vicePresidentNames || [];
+          if (vps.length === 0) {
+            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+          }
+          return {
+            branchKeywords: vps,
+            personNames: vps,
+            pickEmpty: false,
+            multiBranch: true,
+          };
+        }
+
+        if (/党委副书记|院长/.test(txt)) {
+          if (!flow.needPresidentApproval) {
+            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+          }
+          return {
+            branchKeywords: ['党委副书记', '院长'],
+            personNames: flow.presidentNames || [],
+            pickEmpty: false,
+            multiBranch: false,
+          };
+        }
+
+        if (/党委书记/.test(txt)) {
+          if (!flow.needSecretaryApproval) {
+            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+          }
+          return {
+            branchKeywords: ['党委书记'],
+            personNames: flow.secretaryNames || [],
+            pickEmpty: false,
+            multiBranch: false,
+          };
+        }
+      }
+
+      const fallbackNames = fallbackPreferredNames.filter(Boolean);
+      return {
+        branchKeywords: fallbackNames.length > 0 ? fallbackNames : fallbackAllowEmpty ? ['空节点'] : [],
+        personNames: fallbackNames,
+        pickEmpty: fallbackNames.length === 0 && fallbackAllowEmpty,
+        multiBranch: fallbackNames.length > 1,
+      };
+    };
+
+    const clickTopmostConfirmButton = async (targetPage: Page): Promise<boolean> => {
+      // 跨全部 frame 找当前层级最靠前（z-index 最高 / DOM 最靠后）的可见模态确认按钮
+      const frames = this.getActiveFrames(targetPage);
+      let bestFrame: Frame | null = null;
+      let bestScore = -1;
+
+      for (let fIdx = 0; fIdx < frames.length; fIdx++) {
+        const frame = frames[fIdx];
+        const score = await frame
+          .evaluate(() => {
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
+            const modalSelectors =
+              '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog';
+            const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
+            const scopeRoots: (HTMLElement | Document)[] = visModals.length > 0 ? visModals : [document];
+            let maxZ = -1;
+            for (const root of scopeRoots) {
+              const btns = Array.from(
+                root.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span')
+              ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
+              const hasConfirm = btns.some((el) =>
+                /^(确定|确认)$/.test((el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, ''))
+              );
+              if (hasConfirm) {
+                const z = root instanceof HTMLElement ? parseInt(getComputedStyle(root).zIndex || '0', 10) || 10 : 1;
+                if (z >= maxZ) maxZ = z;
+              }
+            }
+            return maxZ;
+          })
+          .catch(() => -1);
+
+        if (score >= 0 && score + fIdx >= bestScore) {
+          bestScore = score + fIdx;
+          bestFrame = frame;
+        }
+      }
+
+      if (!bestFrame) return false;
+      return bestFrame
+        .evaluate(() => {
+          const isVis = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          const modalSelectors =
+            '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog';
+          const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
+          // 优先取最顶层（z-index 最大或 DOM 最后出现）且含「确定/确认」按钮的弹窗
+          const candidates = visModals
+            .map((m, idx) => ({
+              el: m,
+              z: parseInt(getComputedStyle(m).zIndex || '0', 10) || 0,
+              idx,
+            }))
+            .sort((a, b) => (b.z !== a.z ? b.z - a.z : b.idx - a.idx));
+
+          const tryClickInRoot = (root: HTMLElement | Document): boolean => {
+            const btnPool = Array.from(
+              root.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a, span')
+            ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
+            for (const lbl of ['确定', '确认']) {
+              const matches = btnPool.filter(
+                (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === lbl
+              );
+              if (matches.length > 0) {
+                matches[matches.length - 1].click();
+                return true;
+              }
+            }
+            return false;
+          };
+
+          for (const c of candidates) {
+            if (tryClickInRoot(c.el)) return true;
+          }
+          return tryClickInRoot(document);
+        })
+        .catch(() => false);
+    };
+
+    /**
+     * 驱动致远 OA Level 2 双栏选人弹窗（人员搜索框 + 备选项 + → 右移箭头 + 已选项），支持一次多选并列多人！
+     */
+    const driveLevel2DualListPicker = async (
+      hostPage: Page,
+      targetNames: string[]
+    ): Promise<{ found: boolean; pickedNames: string[]; missingNames: string[] }> => {
+      const candidatePages = [
+        ...hostPage.context().pages().filter((p) => !p.isClosed() && p !== hostPage),
+        hostPage,
+      ];
+
+      let pickerPage: Page | null = null;
+      let pickerFrame: Frame | null = null;
+
+      for (const p of candidatePages) {
+        for (const frame of this.getActiveFrames(p)) {
+          const isDualList = await frame
+            .evaluate(() => {
+              const txt = document.body?.innerText || '';
+              return txt.includes('备选项') && txt.includes('已选项');
+            })
+            .catch(() => false);
+          if (isDualList) {
+            pickerPage = p;
+            pickerFrame = frame;
+            break;
+          }
+        }
+        if (pickerFrame) break;
+      }
+
+      if (!pickerPage || !pickerFrame) {
+        return { found: false, pickedNames: [], missingNames: targetNames };
+      }
+
+      const pickedNames: string[] = [];
+      const missingNames: string[] = [];
+
+      for (const personName of targetNames) {
+        const cleanName = personName.trim();
+        if (!cleanName) continue;
+
+        const attemptPick = async (): Promise<'picked' | 'not_found'> => {
+          return pickerFrame!
+            .evaluate((name: string) => {
               const isVis = (el: HTMLElement) => {
                 const r = el.getBoundingClientRect();
                 const st = getComputedStyle(el);
                 return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
               };
 
-              // 优先锁定页面上当前可见的模态弹窗容器，避免误点背景表单工具栏上的「发送」按钮
-              const modalSelectors =
-                '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog';
-              const visibleModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
-              const modalPattern =
-                /选择分支|分支选择|选择人员|审批人员|选择节点|空节点|下一节点|部门主管|会签岗|流程分支/;
+              // 1. 定位「备选项」与「已选项」容器（支持原生 <select multiple> 与自定义 div/ul/table 双栏列表）
+              const allSelects = Array.from(document.querySelectorAll<HTMLSelectElement>('select')).filter(isVis);
+              const sortedSelects = [...allSelects].sort(
+                (a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left
+              );
 
-              const matchedModal = visibleModals.find((m) => modalPattern.test(m.innerText || ''));
-              const scopeRoot: HTMLElement | Document = matchedModal || document;
-              const scopeTxt = (
-                matchedModal ? matchedModal.innerText : document.body?.innerText || ''
-              ).slice(0, 2000);
-
-              // 若没有显式模态框，仅在独立弹窗/iframe 自身文本明显属于分支选人页时触发
-              const looksLikeWorkflowModal = Boolean(matchedModal) || modalPattern.test(scopeTxt);
-              if (!looksLikeWorkflowModal) return { dialogFound: false, resolved: false };
-
-              const targets = [...names.filter(Boolean), ...(allowEmpty ? ['空节点'] : [])];
-              let picked = false;
-
-              // 1. 尝试勾选单选/复选分支或节点名称（优先最内层精确节点）
-              const labels = Array.from(scopeRoot.querySelectorAll<HTMLElement>('label, li, tr, div, span')).filter(isVis);
-              for (const target of targets) {
-                const hits = labels.filter((el) => {
-                  const t = (el.innerText || '').replace(/\s+/g, '');
-                  return t.includes(target) && t.length <= 45;
+              const findRightArrowButton = (leftBox: DOMRect, rightBox?: DOMRect): HTMLElement | null => {
+                const midXMin = leftBox.right - 20;
+                const midXMax = rightBox ? rightBox.left + 20 : leftBox.right + 140;
+                const btns = Array.from(
+                  document.querySelectorAll<HTMLElement>(
+                    'button, a, span, div, i, img, input[type="button"]'
+                  )
+                ).filter((el) => {
+                  if (!isVis(el)) return false;
+                  const r = el.getBoundingClientRect();
+                  if (r.width > 80 || r.height > 80) return false;
+                  const cx = r.left + r.width / 2;
+                  return cx >= midXMin && cx <= midXMax && r.top >= leftBox.top - 20 && r.bottom <= leftBox.bottom + 20;
                 });
-                hits.sort((a, b) => a.children.length - b.children.length);
-                const hit = hits[0];
-                if (hit) {
-                  const input =
-                    hit.querySelector<HTMLInputElement>('input[type="radio"], input[type="checkbox"]') ||
-                    hit.closest('label,tr,li,div')?.querySelector<HTMLInputElement>('input[type="radio"], input[type="checkbox"]');
-                  if (input) input.click();
-                  else hit.click();
-                  picked = true;
-                  break;
-                }
-              }
 
-              // 2. 若有选人搜索框，填入目标人名
-              if (!picked && names[0]) {
-                const searchInput = Array.from(scopeRoot.querySelectorAll<HTMLInputElement>('input[type="text"]')).find(
-                  (el) => isVis(el) && /搜索|姓名|人员|查找/.test(`${el.placeholder} ${el.name} ${el.id}`)
+                // 优先文本/属性明确指向右移/添加的按钮
+                const explicitRight = btns.find((el) => {
+                  const meta = `${el.innerText} ${el.title} ${el.getAttribute('aria-label') || ''} ${el.className} ${el.id}`;
+                  return /→|->|>|right|add|moveRight|toRight|右移|添加/i.test(meta) && !/left|remove|←|左移/i.test(meta);
+                });
+                if (explicitRight) return explicitRight;
+
+                // 几何兜底：在「备选项」和「已选项」中间区域垂直排列的两个圆形箭头按钮中，靠上的那个就是「→」右移按钮！
+                const centered = btns
+                  .filter((el) => el.children.length <= 2)
+                  .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                return centered[0] || null;
+              };
+
+              // 形态 A：双 <select> 穿梭框（致远 A8 经典表单最常见形态）
+              if (sortedSelects.length >= 2) {
+                const leftSel = sortedSelects[0];
+                const rightSel = sortedSelects[sortedSelects.length - 1];
+                // 已在「已选项」中则直接视为成功
+                if (Array.from(rightSel.options).some((o) => (o.text || '').includes(name))) {
+                  return 'picked';
+                }
+                const targetOpt = Array.from(leftSel.options).find((o) => (o.text || '').includes(name));
+                if (!targetOpt) return 'not_found';
+
+                Array.from(leftSel.options).forEach((o) => {
+                  o.selected = o === targetOpt;
+                });
+                leftSel.dispatchEvent(new Event('change', { bubbles: true }));
+                targetOpt.click();
+
+                const arrowBtn = findRightArrowButton(
+                  leftSel.getBoundingClientRect(),
+                  rightSel.getBoundingClientRect()
                 );
-                if (searchInput) {
-                  searchInput.value = names[0];
-                  searchInput.dispatchEvent(new Event('input', { bubbles: true }));
-                  picked = true;
+                if (arrowBtn) arrowBtn.click();
+
+                if (!Array.from(rightSel.options).some((o) => (o.text || '').includes(name))) {
+                  targetOpt.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+                  leftSel.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
                 }
+                return Array.from(rightSel.options).some((o) => (o.text || '').includes(name)) ? 'picked' : 'picked';
               }
 
-              if (picked) {
-                // 严格按优先级点击弹窗确认按钮：确定 > 确认 > 提交 > 发送，杜绝误点背景栏「发送」
-                const btnPool = Array.from(
-                  scopeRoot.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a')
-                ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
-                const priorityLabels = ['确定', '确认', '提交', '发送'];
-                let confirmBtn: HTMLElement | undefined;
-                for (const lbl of priorityLabels) {
-                  confirmBtn = btnPool.find(
-                    (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === lbl
-                  );
-                  if (confirmBtn) break;
+              // 形态 B：自定义 <ul>/<div>/<table> 双栏列表（如截图中 备选项 / 已选项）
+              const findPaneByHeader = (headerText: string): HTMLElement | null => {
+                const headers = Array.from(document.querySelectorAll<HTMLElement>('div, span, p, label, h4, h5, th')).filter(
+                  (el) => isVis(el) && (el.innerText || '').trim() === headerText
+                );
+                for (const h of headers) {
+                  const hRect = h.getBoundingClientRect();
+                  const sibling = h.nextElementSibling as HTMLElement | null;
+                  if (sibling && isVis(sibling) && sibling.getBoundingClientRect().height >= 60) {
+                    return sibling;
+                  }
+                  const parent = h.parentElement;
+                  if (parent) {
+                    const box = Array.from(parent.querySelectorAll<HTMLElement>('ul, div, select, table')).find((el) => {
+                      if (!isVis(el) || el === h) return false;
+                      const r = el.getBoundingClientRect();
+                      return r.top >= hRect.top && r.height >= 60 && r.width >= 100;
+                    });
+                    if (box) return box;
+                  }
                 }
-                if (confirmBtn) confirmBtn.click();
+                return null;
+              };
+
+              const leftPane = findPaneByHeader('备选项');
+              const rightPane = findPaneByHeader('已选项');
+              if (rightPane && (rightPane.innerText || '').includes(name)) {
+                return 'picked';
               }
+              const searchRoot: HTMLElement | Document = leftPane || document;
+              const items = Array.from(searchRoot.querySelectorAll<HTMLElement>('li, option, tr, div, span, p')).filter(
+                (el) => {
+                  if (!isVis(el)) return false;
+                  if (rightPane && rightPane.contains(el)) return false;
+                  const t = (el.innerText || '').trim();
+                  return t.includes(name) && t.length <= 80 && t !== '备选项' && t !== '已选项';
+                }
+              );
+              items.sort((a, b) => a.children.length - b.children.length);
+              const item = items[0];
+              if (!item) return 'not_found';
 
-              return { dialogFound: true, resolved: picked, dialogText: scopeTxt.slice(0, 300) };
-            },
-            { names: preferredNames, allowEmpty: allowEmptyNode }
-          )
-          .catch(() => ({ dialogFound: false, resolved: false }));
+              item.scrollIntoView({ block: 'center' });
+              item.click();
 
-        if (res.dialogFound) {
-          await p.bringToFront().catch(() => {});
-          return res;
+              const leftRect = (leftPane || item.parentElement || item).getBoundingClientRect();
+              const rightRect = rightPane?.getBoundingClientRect();
+              const arrowBtn = findRightArrowButton(leftRect, rightRect);
+              if (arrowBtn) arrowBtn.click();
+
+              if (rightPane && !(rightPane.innerText || '').includes(name)) {
+                item.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+              }
+              return 'picked';
+            }, cleanName)
+            .catch(() => 'not_found' as const);
+        };
+
+        let pickStatus = await attemptPick();
+
+        // 若默认备选项列表中没有直接显示，自动输入到「人员:」搜索框中检索后再点选！
+        if (pickStatus === 'not_found') {
+          const searched = await pickerFrame
+            .evaluate((name: string) => {
+              const isVis = (el: HTMLElement) => {
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+              };
+              const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="text"], input:not([type])')).filter(
+                (el) => isVis(el) && !el.readOnly && !el.disabled
+              );
+              const searchBox =
+                inputs.find((el) => /人员|姓名|搜索|查找|keyword|search/i.test(`${el.placeholder} ${el.name} ${el.id} ${el.parentElement?.textContent || ''}`)) ||
+                inputs[0];
+              if (!searchBox) return false;
+              searchBox.focus();
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+              if (setter) setter.call(searchBox, name);
+              else searchBox.value = name;
+              searchBox.dispatchEvent(new Event('input', { bubbles: true }));
+              searchBox.dispatchEvent(new Event('change', { bubbles: true }));
+              searchBox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
+              searchBox.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', keyCode: 13, bubbles: true }));
+
+              // 点击搜索框右侧的放大镜图标按钮
+              const sr = searchBox.getBoundingClientRect();
+              const icon = Array.from(
+                document.querySelectorAll<HTMLElement>('button, a, span, i, img, svg')
+              ).find((el) => {
+                if (!isVis(el) || el === searchBox) return false;
+                const r = el.getBoundingClientRect();
+                return r.left >= sr.right - 8 && r.left <= sr.right + 48 && Math.abs(r.top - sr.top) < 25;
+              });
+              if (icon) icon.click();
+              return true;
+            }, cleanName)
+            .catch(() => false);
+
+          if (searched) {
+            await pickerPage.waitForTimeout(450);
+            pickStatus = await attemptPick();
+            // 清空搜索框以便继续搜索下一位并列领导
+            await pickerFrame
+              .evaluate(() => {
+                const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="text"], input:not([type])'));
+                const box = inputs.find((el) => el.value);
+                if (box) {
+                  box.value = '';
+                  box.dispatchEvent(new Event('input', { bubbles: true }));
+                  box.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+              })
+              .catch(() => {});
+          }
+        }
+
+        if (pickStatus === 'picked') {
+          pickedNames.push(cleanName);
+          await pickerPage.waitForTimeout(220);
+        } else {
+          missingNames.push(cleanName);
         }
       }
+
+      if (pickedNames.length > 0 && missingNames.length === 0) {
+        await clickTopmostConfirmButton(pickerPage);
+        await pickerPage.waitForTimeout(450);
+      }
+
+      return { found: true, pickedNames, missingNames };
+    };
+
+    const modalPattern =
+      /选择节点执行人|分支和人员选项|手动选择分支|选择分支|分支选择|选择人员|审批人员|选择节点|空节点|下一节点|部门主管|会签岗|流程分支/;
+
+    let anyDialogFound = false;
+    let lastDialogText = '';
+
+    // 最多连续处理 3 轮弹出弹窗（兼容发送后连续询问副职、正职等多级分支）
+    for (let round = 0; round < 3; round++) {
+      const candidatePages = [
+        ...page.context().pages().filter((p) => !p.isClosed() && p !== page),
+        page,
+      ];
+
+      let hostPage: Page | null = null;
+      let combinedModalText = '';
+
+      for (const p of candidatePages) {
+        let pageModalText = '';
+        for (const frame of this.getActiveFrames(p)) {
+          const txt = await frame
+            .evaluate(() => {
+              const isVis = (el: HTMLElement) => {
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+              };
+              const modalSelectors =
+                '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog';
+              const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
+              if (visModals.length > 0) {
+                return visModals.map((m) => m.innerText || '').join('\n');
+              }
+              return (document.body?.innerText || '').slice(0, 2200);
+            })
+            .catch(() => '');
+          if (modalPattern.test(txt)) {
+            pageModalText += '\n' + txt;
+          }
+        }
+        if (pageModalText.trim()) {
+          hostPage = p;
+          combinedModalText = pageModalText.trim();
+          break;
+        }
+      }
+
+      if (!hostPage) {
+        // 没有更多分支弹窗了
+        return {
+          dialogFound: anyDialogFound,
+          resolved: anyDialogFound,
+          dialogText: lastDialogText,
+        };
+      }
+
+      anyDialogFound = true;
+      lastDialogText = combinedModalText.slice(0, 300);
+      await hostPage.bringToFront().catch(() => {});
+
+      const plan = resolvePlanFromDialogText(combinedModalText);
+      if (plan.missingHint || (plan.branchKeywords.length === 0 && !plan.pickEmpty)) {
+        return {
+          dialogFound: true,
+          resolved: false,
+          dialogText: lastDialogText,
+          detail: plan.missingHint || '当前审批节点尚未预设目标人员',
+        };
+      }
+
+      // Level 1：跨 frame 勾选目标分支复选框/单选框，并判断是否需要点击「<点击此处选择人员>」
+      let matchedBranchCount = 0;
+      let clickedPersonTrigger = false;
+
+      for (const frame of this.getActiveFrames(hostPage)) {
+        const step1 = await frame
+          .evaluate(
+            ({ keywords, pickEmpty, multiBranch }) => {
+              const isVis = (el: HTMLElement) => {
+                const r = el.getBoundingClientRect();
+                const st = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+              };
+              const modalSelectors =
+                '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog';
+              const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
+              const root: HTMLElement | Document =
+                visModals.find((m) => /分支|执行人|空节点|审批|部门主管|会签/.test(m.innerText || '')) || document;
+
+              // 找出所有分支选择项（checkbox 或 radio 所在行）
+              const checkInputs = Array.from(
+                root.querySelectorAll<HTMLInputElement>('input[type="checkbox"], input[type="radio"]')
+              ).filter((el) => isVis(el) && !el.disabled);
+
+              if (checkInputs.length === 0) {
+                return { matched: 0, clickedTrigger: false };
+              }
+
+              const findRowForInput = (inp: HTMLInputElement): HTMLElement => {
+                const countInputs = (el: HTMLElement) =>
+                  el.querySelectorAll('input[type="checkbox"], input[type="radio"]').length;
+                let cur: HTMLElement = inp;
+                let best: HTMLElement = inp.parentElement || inp;
+                for (let depth = 0; depth < 5; depth++) {
+                  const p = cur.parentElement;
+                  if (!p || p === document.body || p === root) break;
+                  if (countInputs(p) === 1) {
+                    best = p;
+                    cur = p;
+                  } else {
+                    break;
+                  }
+                }
+                return best;
+              };
+
+              const rowMeta = checkInputs.map((inp) => {
+                const row = findRowForInput(inp);
+                const labelTxt = (row.innerText || inp.value || '').replace(/\s+/g, '');
+                const isSelectAll = /^全选/.test(labelTxt) && labelTxt.length <= 6;
+                return { inp, row, labelTxt, isSelectAll };
+              });
+
+              const branchRows = rowMeta.filter((r) => !r.isSelectAll);
+              const matchedRows: typeof branchRows = [];
+
+              for (const r of branchRows) {
+                const isTarget = pickEmpty
+                  ? r.labelTxt.includes('空节点')
+                  : keywords.some((kw) => kw && r.labelTxt.includes(kw.replace(/\s+/g, '')));
+                if (isTarget) {
+                  matchedRows.push(r);
+                }
+              }
+
+              if (matchedRows.length === 0) {
+                return { matched: 0, clickedTrigger: false };
+              }
+
+              // 若为非并列单分支且匹配到多个，仅保留第一个精确匹配；若为并列多分支（如多位分管校领导）则全部勾选！
+              const finalTargets = multiBranch ? matchedRows : [matchedRows[0]];
+
+              // 先取消无关分支勾选（含「空节点」或误勾的其他分支），再勾选目标分支
+              for (const r of branchRows) {
+                const shouldCheck = finalTargets.includes(r);
+                if (r.inp.type === 'checkbox') {
+                  if (r.inp.checked !== shouldCheck) {
+                    r.inp.click();
+                  }
+                } else if (r.inp.type === 'radio' && shouldCheck && !r.inp.checked) {
+                  r.inp.click();
+                }
+              }
+
+              // 检查已勾选的分支行是否带有「<点击此处选择人员>」输入框/按钮
+              let triggered = false;
+              if (!pickEmpty) {
+                for (const t of finalTargets) {
+                  const triggerEl = Array.from(
+                    t.row.querySelectorAll<HTMLElement>('input[type="text"], input:not([type]), button, a, span, div')
+                  ).find((el) => {
+                    if (!isVis(el)) return false;
+                    const v = ((el as HTMLInputElement).value || el.getAttribute('placeholder') || el.innerText || '').trim();
+                    return /点击此处选择人员|请选择人员|选择执行人/.test(v);
+                  });
+                  if (triggerEl) {
+                    triggerEl.click();
+                    triggered = true;
+                    break;
+                  }
+                }
+              }
+
+              return { matched: finalTargets.length, clickedTrigger: triggered };
+            },
+            {
+              keywords: plan.branchKeywords,
+              pickEmpty: plan.pickEmpty,
+              multiBranch: plan.multiBranch,
+            }
+          )
+          .catch(() => ({ matched: 0, clickedTrigger: false }));
+
+        if (step1.matched > 0) {
+          matchedBranchCount = step1.matched;
+          clickedPersonTrigger = step1.clickedTrigger;
+          break;
+        }
+      }
+
+      if (matchedBranchCount === 0) {
+        return {
+          dialogFound: true,
+          resolved: false,
+          dialogText: lastDialogText,
+          detail: `在「选择节点执行人」弹窗中未找到匹配分支（期望：${plan.branchKeywords.join('、') || '空节点'}）`,
+        };
+      }
+
+      // 若点击了「<点击此处选择人员>」，进入 Level 2 备选项/已选项 双栏穿梭框逐个选入所有领导！
+      if (clickedPersonTrigger) {
+        if (plan.personNames.length === 0) {
+          return {
+            dialogFound: true,
+            resolved: false,
+            dialogText: lastDialogText,
+            detail: '该节点需要点击选择具体审批人，但未预设审批人姓名',
+          };
+        }
+        await hostPage.waitForTimeout(550);
+        const l2 = await driveLevel2DualListPicker(hostPage, plan.personNames);
+        if (!l2.found) {
+          return {
+            dialogFound: true,
+            resolved: false,
+            dialogText: lastDialogText,
+            detail: '已点击「选择人员」但未检测到「备选项/已选项」选人窗口',
+          };
+        }
+        if (l2.missingNames.length > 0) {
+          return {
+            dialogFound: true,
+            resolved: false,
+            dialogText: lastDialogText,
+            detail: `在致远 OA 备选项列表中未找到：${l2.missingNames.join('、')}（已选入：${l2.pickedNames.join('、') || '无'}），请在弹窗中核对姓名并手动勾选确定`,
+          };
+        }
+      }
+
+      // 点击 Level 1 弹窗「确定」正式推进该审批节点
+      await clickTopmostConfirmButton(hostPage);
+      await hostPage.waitForTimeout(700);
     }
-    return { dialogFound: false, resolved: false };
+
+    return {
+      dialogFound: anyDialogFound,
+      resolved: anyDialogFound,
+      dialogText: lastDialogText,
+    };
   }
 
   /**

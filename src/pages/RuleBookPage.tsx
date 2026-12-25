@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
-import { BookOpen, Download, PlusCircle, Sparkles, Trash2, Upload } from 'lucide-react';
+import { ArrowLeft, BookOpen, Download, PlusCircle, Sparkles, Trash2, Upload } from 'lucide-react';
 import { LearnedBusinessRule, LearnedFieldMapping } from '../../packages/core';
 
 interface RuleBookPageProps {
   learnedRules: LearnedBusinessRule[];
   learnedMappings: LearnedFieldMapping[];
   busy: boolean;
+  canGoBack?: boolean;
+  onGoBack?: () => void;
   onAddNaturalRule: (text: string) => Promise<void>;
   onToggleRule: (ruleId: string, enabled: boolean) => Promise<void>;
   onDeleteRule: (ruleId: string) => Promise<void>;
@@ -24,6 +26,8 @@ export const RuleBookPage: React.FC<RuleBookPageProps> = ({
   learnedRules,
   learnedMappings,
   busy,
+  canGoBack,
+  onGoBack,
   onAddNaturalRule,
   onToggleRule,
   onDeleteRule,
@@ -36,7 +40,14 @@ export const RuleBookPage: React.FC<RuleBookPageProps> = ({
     <div style={{ maxWidth: 960 }}>
       <div className="page-header">
         <div>
-          <h1 className="page-title">校内业务规则库（可自学习 & 团队共享）</h1>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {canGoBack && onGoBack && (
+              <button className="btn" style={{ padding: '5px 10px' }} onClick={onGoBack}>
+                <ArrowLeft size={14} /> 返回上一层
+              </button>
+            )}
+            <h1 className="page-title">校内业务规则库（可自学习 & 团队共享）</h1>
+          </div>
           <p className="page-desc">
             遇到 1 万元以上或其他新业务场景时，系统询问并经您确认后会自动记入这里；也可直接用大白话教机器人新规则，或导出分享给新人。
           </p>

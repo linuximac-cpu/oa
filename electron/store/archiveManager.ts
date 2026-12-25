@@ -6,6 +6,7 @@ import {
   buildArchiveFolderName,
   CaseData,
   countPdfPages,
+  detectSensitiveCredentialFile,
   formatBeijingFileStamp,
   formatBeijingYearMonth,
   generateFastAcceptanceDocx,
@@ -116,8 +117,13 @@ export class ArchiveManager {
       replaceExistingOfKind?: boolean;
     }
   ): Promise<AttachmentMeta> {
-    const dir = this.ensureCaseArchiveDir(caseData);
     const nodeBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    const secCheck = detectSensitiveCredentialFile(extra?.originalName || '', nodeBuf);
+    if (secCheck.blocked) {
+      throw new Error(secCheck.reason || '安全拦截：禁止归档包含敏感密钥或 API Key 的文件');
+    }
+
+    const dir = this.ensureCaseArchiveDir(caseData);
     const { fileName } = getStandardAttachmentName(kind, caseData.shortName || caseData.projectName, extra);
     const targetPath = path.join(dir, fileName);
     fs.writeFileSync(targetPath, nodeBuf);
@@ -156,7 +162,26 @@ export class ArchiveManager {
   }
 
   /**
+   * 删除单条事项附件（同步移除数据库记录；若文件位于本事项归档文件夹内也一并清理）
+   */
+  removeAttachment(caseId: string, attachmentId: string): boolean {
+    const att = this.db.listAttachments(caseId).find((a) => a.id === attachmentId);
+    if (!att) return false;
+    this.db.deleteAttachment(attachmentId);
+    const c = this.db.getCase(caseId);
+    if (c?.archiveDirPath && att.localPath && att.localPath.startsWith(c.archiveDirPath)) {
+      try {
+        if (fs.existsSync(att.localPath)) fs.unlinkSync(att.localPath);
+      } catch {
+        // non-fatal unlink error
+      }
+    }
+    return true;
+  }
+
+  /**
    * 经办人拖入或选择本地文件（工作簿 Excel/CSV、电子发票 PDF、签章验收单、报价图、实物照等）：
+   * 0. 敏感密钥防火墙：严禁导入含 apiKey / sk- / AccessKey / 私钥的文件；
    * 1. 自动识别工作簿是否为「采购明细表」（若是则拆解全部物品并命名为 `{项目简称}采购明细.xlsx`）；
    * 2. 自动识别电子发票 PDF 并离线解析；
    * 3. 全部附件均按事项名称规范改名后保存至事项归档夹。
@@ -176,6 +201,12 @@ export class ArchiveManager {
     const buf = fs.readFileSync(sourceFilePath);
     const origName = path.basename(sourceFilePath);
     const ext = path.extname(origName).toLowerCase();
+
+    // 0. 强制执行敏感密钥防泄漏拦截，杜绝误导入阿里云 API Key CSV 等敏感凭据
+    const secCheck = detectSensitiveCredentialFile(origName, buf);
+    if (secCheck.blocked) {
+      throw new Error(secCheck.reason || `安全拦截：禁止导入敏感密钥文件「${origName}」`);
+    }
 
     let kind: AttachmentKind = explicitKind || 'other';
     let customLabel: string | undefined;

@@ -157,6 +157,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('case:create-intake', (_e, input) => orchestrator.createCaseFromIntake(input));
 
+  ipcMain.handle('case:update-basics', (_e, caseId: string, patch) =>
+    orchestrator.updateCaseBasics(caseId, patch)
+  );
+
   ipcMain.handle('case:detail', (_e, caseId: string) => {
     const caseData = db.getCase(caseId);
     if (!caseData) return null;
@@ -172,6 +176,16 @@ function registerIpcHandlers(): void {
     db.deleteCase(caseId);
     return { ok: true };
   });
+
+  ipcMain.handle('case:delete-attachment', (_e, caseId: string, attachmentId: string) => {
+    const ok = archive.removeAttachment(caseId, attachmentId);
+    broadcastEvent({ type: 'case_updated', caseId });
+    return { ok };
+  });
+
+  ipcMain.handle('case:mark-awaiting-approval', (_e, caseId: string, stage: WorkflowStageId) =>
+    orchestrator.markStageAwaitingApproval(caseId, stage)
+  );
 
   ipcMain.handle(
     'case:update-item',

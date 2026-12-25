@@ -10,6 +10,7 @@ import {
   getEffectiveTotalAmount,
   LearnedBusinessRule,
   MissingFieldQuestion,
+  normalizeOaFlow,
   PendingInteraction,
   UserMemoryProfile,
   WorkflowStageId,
@@ -40,6 +41,7 @@ export interface PlaybookStageResult {
     | 'needs_input'
     | 'needs_offline_files'
     | 'needs_captcha'
+    | 'needs_manual_approver'
     | 'error';
   message: string;
   updatedCase?: Partial<CaseData>;
@@ -227,6 +229,15 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
         '附件',
         ['上传附件(最大100M)', '上传附件', '添加附件']
       );
+      if (upRes.blockedBySecurity) {
+        return {
+          outcome: 'error',
+          message:
+            upRes.reason ||
+            '安全拦截：检测到待上传附件中包含敏感 API Key / 密钥信息，已强制中止上传！请在下方附件列表中删除该文件并重新上传正确的采购明细表。',
+          fillLogs,
+        };
+      }
       fillLogs.push({
         label: `OA 附件上传（${pendingToUpload.length}份）`,
         value: pendingToUpload.map((a) => a.fileName).join('、'),
@@ -272,15 +283,24 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
     };
   }
 
-  const oaFlow = ctx.caseData.oaFlow || ctx.memory.defaultOaFlow;
+  const rawFlow = ctx.caseData.oaFlow || ctx.memory.defaultOaFlow;
+  const oaFlow = rawFlow ? normalizeOaFlow(rawFlow) : undefined;
   const flowSummary = oaFlow
     ? [
-        oaFlow.skipDeputyLeader ? '部门副职：跳过(空节点)' : `部门副职：${oaFlow.deputyLeaderName || '系统默认/待选'}`,
-        `部门主管(正职)：${oaFlow.deptHeadName || '系统默认/待选'}`,
-        oaFlow.skipCountersign ? '会签岗：跳过(空节点)' : `会签岗：${oaFlow.countersignName || '流程回发起人时再选'}`,
-        `分管校领导：${oaFlow.vicePresidentName || '跳过(空节点)'}`,
-        oaFlow.needPresidentApproval ? '党委副书记/院长：需要' : '',
-        oaFlow.needSecretaryApproval ? '党委书记：需要' : '',
+        oaFlow.skipDeputyLeader
+          ? '部门副职：跳过(空节点)'
+          : `部门副职：${(oaFlow.deputyLeaderNames || []).join('、') || '系统默认/待选'}`,
+        `部门主管(正职)：${(oaFlow.deptHeadNames || []).join('、') || '系统默认/待选'}`,
+        oaFlow.skipCountersign
+          ? '会签岗：跳过(空节点)'
+          : `会签岗：${(oaFlow.countersignNames || []).join('、') || '流程回发起人时再选'}`,
+        `分管校领导：${(oaFlow.vicePresidentNames || []).join('、') || '跳过(空节点)'}`,
+        oaFlow.needPresidentApproval
+          ? `党委副书记/院长：${(oaFlow.presidentNames || []).join('、') || '需要'}`
+          : '',
+        oaFlow.needSecretaryApproval
+          ? `党委书记：${(oaFlow.secretaryNames || []).join('、') || '需要'}`
+          : '',
       ]
         .filter(Boolean)
         .join(' → ')
@@ -290,7 +310,7 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
   if (!canSilent) {
     return {
       outcome: 'needs_submit_confirm',
-      message: '致远 OA 请示单已自动填入弹窗，请核对正文全文与审批人员后一键发送',
+      message: '致远 OA 请示单已自动填入弹窗，请先审核正文全文、复核附件内容与审批人员，确认后再一键勾选推送',
       updatedCase: {
         oaTitle: titleVal,
         oaBody: bodyVal,
@@ -306,8 +326,9 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
         caseId: ctx.caseData.id,
         kind: 'submit_confirm',
         stage: 'oa',
-        title: '核对致远 OA 请示审批单（正文全文 & 审批人员）',
-        description: '以下标题、正文全文与附件已自动填入致远 OA 传阅单弹窗，您可在下方微调正文或预选各级审批人员后点击正式发送。',
+        title: '审核致远 OA 请示报告（核对正文全文、附件内容与多节点审批领导）',
+        description:
+          '机器人已将标题、正文全文和附件填入致远 OA 弹窗（尚未发送）。请仔细核对正文并可点击附件直接打开复核内容，确认无误后点击下方绿色按钮，机器人将自动点击「发送」并按下方设定的审批领导自动勾选填入推送。',
         submitSummary: {
           stageLabel: '环节一：致远 OA 请示审批',
           riskLevel: ctx.submitPolicy,
@@ -322,6 +343,13 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
             { label: '请示正文全文', value: bodyVal, confidence: 'high', multiline: true },
           ],
           attachments: oaAttachments.map((a) => a.fileName),
+          attachmentItems: oaAttachments.map((a) => ({
+            id: a.id,
+            fileName: a.fileName,
+            localPath: a.localPath,
+            sizeBytes: a.size,
+            note: a.note,
+          })),
           screenshotPath: shot,
           warnings,
         },
@@ -330,7 +358,7 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
     };
   }
 
-  // 点击「发送」并严格校验是否弹出分支选人窗口或真实发送成功
+  // 点击「发送」并严格校验是否弹出两级「选择节点执行人」分支与多人选人弹窗
   const clickedSend = await ctx.agent.clickByTexts(formPage, ['发送', '发 送', '提交审批', '提交']);
   if (!clickedSend) {
     const errShot = await captureScreenshot(ctx, formPage, 'oa', 'oa_send_btn_missing');
@@ -344,21 +372,24 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
 
   await formPage.waitForTimeout(900);
 
-  // 自动处理发送后可能弹出的「选择分支 / 部门副职 / 部门主管 / 选人弹窗」
+  // 自动驱动致远 OA 两级「选择节点执行人（分支和人员选项 → 备选项/已选项）」多人勾选与推送
   if (!formPage.isClosed()) {
     const preferredAtSend = [
-      oaFlow && !oaFlow.skipDeputyLeader ? oaFlow.deputyLeaderName : '',
-      oaFlow?.deptHeadName || '',
+      ...(oaFlow && !oaFlow.skipDeputyLeader ? oaFlow.deputyLeaderNames || [] : []),
+      ...(oaFlow?.deptHeadNames || []),
     ].filter(Boolean);
     const branchRes = await ctx.agent.handleSeeyonBranchOrPersonDialog(
       formPage,
+      oaFlow,
       preferredAtSend,
-      Boolean(oaFlow?.skipDeputyLeader || !oaFlow?.deputyLeaderName)
+      Boolean(oaFlow?.skipDeputyLeader || preferredAtSend.length === 0)
     );
     if (branchRes.dialogFound && !branchRes.resolved) {
+      const waitShot = await captureScreenshot(ctx, formPage, 'oa', 'oa_approver_manual');
       return {
-        outcome: 'needs_captcha',
-        message: `致远 OA 弹出了流程分支/选人窗口（${branchRes.dialogText?.slice(0, 80) || '请选择部门副职或审批人'}），请在弹出的浏览器窗口点选审批人并确认发送后，回到本软件继续。`,
+        outcome: 'needs_manual_approver',
+        message: `${branchRes.detail || '致远 OA 弹出了「选择节点执行人」窗口，需您确认勾选审批人员'}。请在弹出的致远 OA 浏览器弹窗内点选审批人并点「确定」推送，完成后回到本软件点击「已选人并发送，进入等审批」。`,
+        screenshotPath: waitShot,
       };
     }
     await formPage.waitForTimeout(600);
@@ -397,11 +428,11 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
   const afterShot = !formPage.isClosed()
     ? await captureScreenshot(ctx, formPage, 'oa', 'oa_submitted')
     : undefined;
-  ctx.log('success', 'script', `致远 OA《${titleVal}》已确认发送，进入后台审批与回退选人巡检`, afterShot);
+  ctx.log('success', 'script', `致远 OA《${titleVal}》已按预设审批人员自动勾选推送，进入后台审批巡检`, afterShot);
 
   return {
     outcome: 'submitted_awaiting_approval',
-    message: '致远 OA 请示审批已真实发送！后台将自动巡检「待办工作（流程回到发起人选下环节审批人）」与「已发事项（已结束导出 PDF）」。',
+    message: '致远 OA 请示审批已按预设审批领导自动勾选并真实发送！后台将自动巡检「待办工作（回流选下一节点人员）」与「已发事项（已结束导出 PDF）」。',
     updatedCase: {
       oaTitle: titleVal,
       oaBody: bodyVal,
@@ -417,7 +448,7 @@ export async function runOaPlaybook(ctx: PlaybookContext, forceSubmitNow = false
 
 /**
  * 巡检致远 OA 审批状态：
- * 1. 若流程回到了发起人自己的「待办事项」（发起者[协同] 节点），自动打开弹窗并按预设审批人（会签/分管校领导/院长/书记/空节点）选择下一环节推进；
+ * 1. 若流程回到了发起人自己的「待办事项」（发起者[协同] 节点），自动打开弹窗并按预设审批人（会签/分管校领导/院长/书记/空节点）多人勾选推进；
  * 2. 若在「已发事项」中看到该事项当前待办人为「已结束 / 已办结」，自动打开详情 → 点打印 → 捕获 printForm.jsp 弹窗 → 静默 CDP 导 PDF 归档！
  */
 export async function pollOaApprovalAndExport(
@@ -434,7 +465,8 @@ export async function pollOaApprovalAndExport(
   }
 
   const titleKey = (ctx.caseData.oaTitle || ctx.caseData.projectName).slice(0, 10);
-  const flow = ctx.caseData.oaFlow || ctx.memory.defaultOaFlow;
+  const rawFlow = ctx.caseData.oaFlow || ctx.memory.defaultOaFlow;
+  const flow = rawFlow ? normalizeOaFlow(rawFlow) : undefined;
 
   // 1. 穿透主文档与全部 iframe 检查是否回到发起人的「待办工作 / 待办事项」（即需要选择下一环节审批人）
   let returnedToInitiator = false;
@@ -468,13 +500,14 @@ export async function pollOaApprovalAndExport(
       await ctx.agent.clickByTexts(todoPopup, ['提交', '同意', '发送']).catch(() => false);
       await todoPopup.waitForTimeout(700);
       const nextPreferred = [
-        !flow.skipCountersign ? flow.countersignName : '',
-        flow.vicePresidentName || '',
-        flow.needPresidentApproval ? '党委副书记' : '',
-        flow.needSecretaryApproval ? '党委书记' : '',
+        ...(!flow.skipCountersign ? flow.countersignNames || [] : []),
+        ...(flow.vicePresidentNames || []),
+        ...(flow.needPresidentApproval ? flow.presidentNames || ['党委副书记'] : []),
+        ...(flow.needSecretaryApproval ? flow.secretaryNames || ['党委书记'] : []),
       ].filter(Boolean);
       const branchRes = await ctx.agent.handleSeeyonBranchOrPersonDialog(
         todoPopup,
+        flow,
         nextPreferred,
         true
       );

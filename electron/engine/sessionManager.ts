@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { Browser, BrowserContext, chromium, Page } from 'playwright-core';
 import { AppSettings, PortalSystemEntry } from '../../packages/core';
 import { LocalDb } from '../store/localDb';
@@ -109,6 +111,31 @@ export class SessionManager {
       acceptDownloads: true,
       ignoreHTTPSErrors: true,
     });
+
+    // 在可视窗口模式下，用户于自动化浏览器内点击「下载」复核附件时，自动将其按真实文件名保存到系统「下载」夹（避免落入 Playwright 临时目录引发误判）
+    if (!settings.headlessMode) {
+      this.context.on('page', (openedPage) => {
+        openedPage.on('download', async (download) => {
+          try {
+            const suggested = (download.suggestedFilename() || `oa_download_${Date.now()}`).replace(/[\\/:*?"<>|]+/g, '_');
+            const downloadsDir = path.join(os.homedir(), 'Downloads');
+            fs.mkdirSync(downloadsDir, { recursive: true });
+            const ext = path.extname(suggested);
+            const stem = ext ? suggested.slice(0, -ext.length) : suggested;
+            let target = path.join(downloadsDir, suggested);
+            let idx = 1;
+            while (fs.existsSync(target) && idx < 50) {
+              target = path.join(downloadsDir, `${stem}(${idx})${ext}`);
+              idx++;
+            }
+            await download.saveAs(target);
+            this.emit(`已将浏览器下载文件保存至「下载」夹：${path.basename(target)}`);
+          } catch {
+            // ignore canceled downloads
+          }
+        });
+      });
+    }
 
     this.portalPage = null;
     this.systemPages.clear();

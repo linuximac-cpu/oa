@@ -9,3 +9,4 @@ export * from './docxGenerator';
 export * from './invoiceParser';
 export * from './pdfUtils';
 export * from './oaExtractor';
+export * from './securityGuard';

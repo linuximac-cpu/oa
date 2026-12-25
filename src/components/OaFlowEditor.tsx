@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
-import { Users } from 'lucide-react';
-import { OaApprovalFlowConfig, SCHOOL_VICE_PRESIDENTS } from '../../packages/core';
+import { Plus, Users, X } from 'lucide-react';
+import {
+  normalizeOaFlow,
+  OaApprovalFlowConfig,
+  parsePersonNameList,
+  SCHOOL_VICE_PRESIDENTS,
+} from '../../packages/core';
 
 interface OaFlowEditorProps {
   value: OaApprovalFlowConfig;
@@ -8,18 +13,117 @@ interface OaFlowEditorProps {
   compact?: boolean;
 }
 
-export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, compact = false }) => {
-  const isCustomVp =
-    Boolean(value.vicePresidentName) && !SCHOOL_VICE_PRESIDENTS.includes(value.vicePresidentName);
-  const [customVpMode, setCustomVpMode] = useState(isCustomVp);
+interface MultiPersonInputProps {
+  names: string[];
+  disabled?: boolean;
+  placeholder: string;
+  onChange: (nextNames: string[]) => void;
+}
 
-  const selectVpValue = customVpMode
-    ? '__custom__'
-    : SCHOOL_VICE_PRESIDENTS.includes(value.vicePresidentName)
-      ? value.vicePresidentName
-      : value.vicePresidentName
-        ? '__custom__'
-        : '';
+const MultiPersonTagInput: React.FC<MultiPersonInputProps> = ({
+  names,
+  disabled = false,
+  placeholder,
+  onChange,
+}) => {
+  const [draft, setDraft] = useState('');
+
+  const commitDraft = (raw: string) => {
+    const incoming = parsePersonNameList(raw);
+    if (incoming.length === 0) return;
+    const merged = Array.from(new Set([...names, ...incoming]));
+    onChange(merged);
+    setDraft('');
+  };
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+        opacity: disabled ? 0.6 : 1,
+      }}
+    >
+      {names.length > 0 && (
+        <div className="chip-row" style={{ marginTop: 0, gap: 6 }}>
+          {names.map((name) => (
+            <span
+              key={name}
+              className="badge badge-blue"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '3px 8px',
+                fontSize: 12,
+              }}
+            >
+              {name}
+              {!disabled && (
+                <X
+                  size={12}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => onChange(names.filter((n) => n !== name))}
+                />
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+      <div style={{ display: 'flex', gap: 6 }}>
+        <input
+          className="input"
+          disabled={disabled}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ',' || e.key === '，' || e.key === '、') {
+              e.preventDefault();
+              commitDraft(draft);
+            }
+          }}
+          onBlur={() => commitDraft(draft)}
+          placeholder={disabled ? '已设为走空节点' : placeholder}
+        />
+        {!disabled && (
+          <button
+            type="button"
+            className="btn"
+            style={{ padding: '6px 10px', flexShrink: 0 }}
+            onClick={() => commitDraft(draft)}
+            title="添加到并列审批人名单（也可用顿号或回车一次添加多人）"
+          >
+            <Plus size={14} /> 添加
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, compact = false }) => {
+  const norm = normalizeOaFlow(value);
+  const [customVpDraft, setCustomVpDraft] = useState('');
+
+  const update = (patch: Partial<OaApprovalFlowConfig>) => {
+    onChange(normalizeOaFlow({ ...norm, ...patch }));
+  };
+
+  const vpNames = norm.vicePresidentNames || [];
+  const toggleVp = (vp: string) => {
+    const next = vpNames.includes(vp) ? vpNames.filter((x) => x !== vp) : [...vpNames, vp];
+    update({ vicePresidentNames: next });
+  };
+
+  const addCustomVps = () => {
+    const incoming = parsePersonNameList(customVpDraft);
+    if (incoming.length === 0) return;
+    update({ vicePresidentNames: Array.from(new Set([...vpNames, ...incoming])) });
+    setCustomVpDraft('');
+  };
+
+  const customVps = vpNames.filter((v) => !SCHOOL_VICE_PRESIDENTS.includes(v));
 
   return (
     <div
@@ -42,7 +146,7 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
         }}
       >
         <Users size={15} color="#2563eb" />
-        <span>致远 OA 各节点审批人员设置</span>
+        <span>致远 OA 各节点审批人员设置（支持会签岗及各级领导岗位并列多人）</span>
       </div>
 
       <div
@@ -57,137 +161,170 @@ export const OaFlowEditor: React.FC<OaFlowEditorProps> = ({ value, onChange, com
           lineHeight: 1.55,
         }}
       >
-        <strong>流程节点顺序：</strong>
-        发起者 → 部门副职/空节点 → 部门主管(正职) → <em>回流发起者</em> → 会签岗/空节点 → <em>回流发起者</em> →
-        分管校领导/空节点 → <em>回流发起者</em> → 党委副书记、院长/空节点 → <em>回流发起者</em> → 党委书记/空节点 →
-        结束。每当流程回到您的「待办」时，巡检机器人会自动按此处设定为您选定下一节点人员或空节点。
+        <strong>流程顺序与自动选人说明：</strong>
+        发起者 → 部门副职(可多人)/空节点 → 部门正职(可多人) → <em>回流发起者</em> → 会签岗(可多人)/空节点 →
+        <em>回流发起者</em> → 分管校领导(可并列多人)/空节点 → <em>回流发起者</em> → 党委副书记、院长/空节点 →
+        <em>回流发起者</em> → 党委书记/空节点 → 结束。支持用顿号/逗号/回车一次填入多位并列审批领导，机器人将在致远「选择节点执行人」两级弹窗中逐一勾选推入「已选项」。
       </div>
 
       <div className="form-grid" style={{ gap: compact ? 10 : 14 }}>
-        {/* 部门主管（副职） */}
+        {/* 1. 部门主管（副职）— 支持并列多人 */}
         <div className="field">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <label>1. 部门主管（副职）</label>
+            <label>1. 部门主管（副职 · 支持并列多人）</label>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>
               <input
                 type="checkbox"
-                checked={value.skipDeputyLeader}
-                onChange={(e) =>
-                  onChange({
-                    ...value,
-                    skipDeputyLeader: e.target.checked,
-                  })
-                }
+                checked={norm.skipDeputyLeader}
+                onChange={(e) => update({ skipDeputyLeader: e.target.checked })}
               />
               跳过（走空节点）
             </label>
           </div>
-          <input
-            className="input"
-            disabled={value.skipDeputyLeader}
-            value={value.deputyLeaderName}
-            onChange={(e) => onChange({ ...value, deputyLeaderName: e.target.value.trim() })}
-            placeholder={value.skipDeputyLeader ? '已设为走空节点' : '如：丁仁杰（留空则沿用 OA 模板默认）'}
+          <MultiPersonTagInput
+            names={norm.deputyLeaderNames || []}
+            disabled={norm.skipDeputyLeader}
+            placeholder="输入姓名回车或顿号分隔，如：侯阳青、蒋伟杰"
+            onChange={(nextNames) => update({ deputyLeaderNames: nextNames })}
           />
         </div>
 
-        {/* 部门主管（正职） */}
+        {/* 2. 部门主管（正职）— 支持并列多人 */}
         <div className="field">
-          <label>2. 部门主管（正职 / 负责人）</label>
-          <input
-            className="input"
-            value={value.deptHeadName}
-            onChange={(e) => onChange({ ...value, deptHeadName: e.target.value.trim() })}
-            placeholder="请输入部门正职领导姓名（如学院院长/处长）"
+          <label>2. 部门主管（正职 / 负责人 · 支持多人）</label>
+          <MultiPersonTagInput
+            names={norm.deptHeadNames || []}
+            placeholder="输入部门正职领导姓名，回车或点击添加"
+            onChange={(nextNames) => update({ deptHeadNames: nextNames })}
           />
         </div>
 
-        {/* 会签岗 */}
-        <div className="field">
+        {/* 3. 会签岗 — 支持并列多人 */}
+        <div className="field full">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <label>3. 会签岗审批人（回流后选择）</label>
+            <label>3. 会签岗审批人（支持并列多人，流程回流至发起人时自动勾选）</label>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>
               <input
                 type="checkbox"
-                checked={value.skipCountersign}
-                onChange={(e) =>
-                  onChange({
-                    ...value,
-                    skipCountersign: e.target.checked,
-                  })
-                }
+                checked={norm.skipCountersign}
+                onChange={(e) => update({ skipCountersign: e.target.checked })}
               />
-              无需会签（空节点）
+              无需会签（走空节点）
             </label>
           </div>
-          <input
-            className="input"
-            disabled={value.skipCountersign}
-            value={value.countersignName}
-            onChange={(e) => onChange({ ...value, countersignName: e.target.value.trim() })}
-            placeholder={value.skipCountersign ? '已设为走空节点' : '如：经费归口/相关会签部门负责人姓名'}
+          <MultiPersonTagInput
+            names={norm.countersignNames || []}
+            disabled={norm.skipCountersign}
+            placeholder="输入多位会签人员姓名（顿号或逗号分隔），如：张三、李四"
+            onChange={(nextNames) => update({ countersignNames: nextNames })}
           />
         </div>
 
-        {/* 分管校领导 */}
-        <div className="field">
-          <label>4. 分管校领导（回流后选择）</label>
-          <select
-            className="select"
-            value={selectVpValue}
-            onChange={(e) => {
-              const v = e.target.value;
-              if (v === '__custom__') {
-                setCustomVpMode(true);
-                if (SCHOOL_VICE_PRESIDENTS.includes(value.vicePresidentName)) {
-                  onChange({ ...value, vicePresidentName: '' });
-                }
-              } else {
-                setCustomVpMode(false);
-                onChange({ ...value, vicePresidentName: v });
-              }
-            }}
-          >
-            <option value="">跳过分管校领导（走空节点）</option>
-            {SCHOOL_VICE_PRESIDENTS.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
+        {/* 4. 分管校领导 — 支持多选并列多人 */}
+        <div className="field full">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+            <label>4. 分管校领导（点击可并列多选；全不选则自动走「空节点」）</label>
+            {vpNames.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '2px 8px', fontSize: 12 }}
+                onClick={() => update({ vicePresidentNames: [] })}
+              >
+                清空（改为跳过/空节点）
+              </button>
+            )}
+          </div>
+          <div className="chip-row" style={{ marginTop: 4, gap: 8 }}>
+            {SCHOOL_VICE_PRESIDENTS.map((vp) => {
+              const selected = vpNames.includes(vp);
+              return (
+                <button
+                  key={vp}
+                  type="button"
+                  className={`chip ${selected ? 'selected' : ''}`}
+                  style={
+                    selected
+                      ? { background: '#2563eb', color: '#fff', borderColor: '#2563eb', fontWeight: 600 }
+                      : undefined
+                  }
+                  onClick={() => toggleVp(vp)}
+                >
+                  {selected ? '✓ ' : '+ '}
+                  {vp}
+                </button>
+              );
+            })}
+            {customVps.map((vp) => (
+              <span
+                key={vp}
+                className="badge badge-blue"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 9px' }}
+              >
+                ✓ {vp}
+                <X
+                  size={12}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => update({ vicePresidentNames: vpNames.filter((x) => x !== vp) })}
+                />
+              </span>
             ))}
-            <option value="__custom__">其他校领导（手动输入姓名）</option>
-          </select>
-          {selectVpValue === '__custom__' && (
+          </div>
+          <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
             <input
               className="input"
-              style={{ marginTop: 6 }}
-              value={value.vicePresidentName}
-              onChange={(e) => onChange({ ...value, vicePresidentName: e.target.value.trim() })}
-              placeholder="请输入分管校领导姓名"
+              value={customVpDraft}
+              onChange={(e) => setCustomVpDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addCustomVps();
+                }
+              }}
+              onBlur={addCustomVps}
+              placeholder="如需补充名单外的其他校领导，在此输入姓名并回车（可多人）"
+            />
+            <button type="button" className="btn" style={{ padding: '6px 10px', flexShrink: 0 }} onClick={addCustomVps}>
+              <Plus size={14} /> 添加
+            </button>
+          </div>
+        </div>
+
+        {/* 5. 党委副书记、院长 & 党委书记（均支持按需指定多人） */}
+        <div className="field">
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={norm.needPresidentApproval}
+              onChange={(e) => update({ needPresidentApproval: e.target.checked })}
+            />
+            5. 报「党委副书记、院长」审批（未勾选走空节点）
+          </label>
+          {norm.needPresidentApproval && (
+            <MultiPersonTagInput
+              names={norm.presidentNames || []}
+              placeholder="可选：指定具体人员姓名（留空则按分支默认）"
+              onChange={(nextNames) => update({ presidentNames: nextNames })}
             />
           )}
         </div>
 
-        {/* 党委副书记、院长 & 党委书记 */}
-        <div className="field full">
-          <label>5. 后续校级主要领导节点（未勾选则自动选「空节点」直通办结）</label>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 18, paddingTop: 4 }}>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={value.needPresidentApproval}
-                onChange={(e) => onChange({ ...value, needPresidentApproval: e.target.checked })}
-              />
-              报「党委副书记、院长」审批
-            </label>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={value.needSecretaryApproval}
-                onChange={(e) => onChange({ ...value, needSecretaryApproval: e.target.checked })}
-              />
-              报「党委书记」审批
-            </label>
-          </div>
+        <div className="field">
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={norm.needSecretaryApproval}
+              onChange={(e) => update({ needSecretaryApproval: e.target.checked })}
+            />
+            6. 报「党委书记」审批（未勾选走空节点）
+          </label>
+          {norm.needSecretaryApproval && (
+            <MultiPersonTagInput
+              names={norm.secretaryNames || []}
+              placeholder="可选：指定具体人员姓名（留空则按分支默认）"
+              onChange={(nextNames) => update({ secretaryNames: nextNames })}
+            />
+          )}
         </div>
       </div>
     </div>

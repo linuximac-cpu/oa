@@ -5,12 +5,15 @@ import {
   CaseData,
   compileRuleFromUserConfirmation,
   createEmptyCase,
+  detectSensitiveCredentialFile,
   EnhancedWorkflowPlan,
   evaluateWorkflowWithRules,
   GoodsSubType,
   inferBudgetTier,
   ItemKind,
   LearnedBusinessRule,
+  normalizeOaFlow,
+  OaApprovalFlowConfig,
   parseCsvText,
   parseXlsxBuffer,
   PendingInteraction,
@@ -217,6 +220,17 @@ export class WorkflowOrchestrator {
     const memory = this.db.getMemoryProfile();
     const learnedRules = this.db.listLearnedRules();
 
+    // 0. 强制安全体检：在建档前先逐一扫描全部待上传附件/图片，严禁导入包含 API Key / 私钥的敏感文件！
+    const allPreFiles = [...(input.attachmentPaths || []), ...(input.imagePaths || [])];
+    for (const fp of allPreFiles) {
+      if (!fp || !fs.existsSync(fp)) continue;
+      const rawBuf = fs.readFileSync(fp);
+      const sec = detectSensitiveCredentialFile(path.basename(fp), rawBuf);
+      if (sec.blocked) {
+        throw new Error(sec.reason || `安全拦截：禁止导入含敏感密钥的文件「${path.basename(fp)}」`);
+      }
+    }
+
     // 1. 先解析上传的 .xlsx / .csv 工作簿，拿到精确的逐行物品列表
     const preParsed = await this.extractSpreadsheetItemsFromPaths(input.attachmentPaths || []);
 
@@ -237,22 +251,16 @@ export class WorkflowOrchestrator {
     const oaTitle = input.polishedOaTitle?.trim() || intake.oaTitle;
     const oaBody = input.polishedOaBody?.trim() || intake.oaBody;
     const applyReason = input.polishedApplyReason?.trim() || intake.applyReason;
-    const mergedOaFlow = {
-      ...(memory.defaultOaFlow || {
-        deputyLeaderName: '',
-        skipDeputyLeader: false,
-        deptHeadName: '',
-        countersignName: '',
-        skipCountersign: false,
-        vicePresidentName: '',
-        needPresidentApproval: false,
-        needSecretaryApproval: false,
-      }),
-      ...(input.oaFlow || {}),
-    };
+    const baseOaFlow = normalizeOaFlow(memory.defaultOaFlow);
+    const mergedOaFlow = input.oaFlow ? normalizeOaFlow(input.oaFlow) : baseOaFlow;
 
-    // 将用户填写的部门副职、部门主管、分管校领导沉淀为默认记忆，下次不用重复填
-    if (mergedOaFlow.deputyLeaderName || mergedOaFlow.deptHeadName || mergedOaFlow.vicePresidentName) {
+    // 将用户填写的部门副职、部门主管、会签岗、分管校领导沉淀为默认记忆，下次不用重复填
+    if (
+      (mergedOaFlow.deputyLeaderNames?.length || 0) > 0 ||
+      (mergedOaFlow.deptHeadNames?.length || 0) > 0 ||
+      (mergedOaFlow.countersignNames?.length || 0) > 0 ||
+      (mergedOaFlow.vicePresidentNames?.length || 0) > 0
+    ) {
       this.db.updateMemoryProfile({ defaultOaFlow: mergedOaFlow });
     }
 
@@ -275,7 +283,7 @@ export class WorkflowOrchestrator {
       supplierName: intake.supplierName,
       supplierContact: intake.supplierContact,
       supplierPhone: intake.supplierPhone,
-      reviewerName: mergedOaFlow.deputyLeaderName || memory.reviewers[0] || '',
+      reviewerName: mergedOaFlow.deputyLeaderNames?.[0] || memory.reviewers[0] || '',
       items: intake.items,
       budgetTier: inferBudgetTier(total),
     });
@@ -316,20 +324,16 @@ export class WorkflowOrchestrator {
     this.archive.ensureCaseArchiveDir(saved);
 
     // 2. 自动识别并按事项名称规范改名归档全部前置文件（工作簿、报价截图、发票、纪要等）
-    const allFiles = [...(input.attachmentPaths || []), ...(input.imagePaths || [])];
-    for (const filePath of allFiles) {
-      try {
-        const imp = await this.archive.importExternalFile(saved, filePath);
-        this.db.appendLog({
-          caseId: saved.id,
-          stage: 'intake',
-          level: 'info',
-          track: 'rule',
-          message: `附件已自动识别为「${imp.detectedCategoryLabel}」，并按事项名规范归档为：${imp.attachment.fileName}`,
-        });
-      } catch {
-        // ignore missing temp file
-      }
+    for (const filePath of allPreFiles) {
+      if (!filePath || !fs.existsSync(filePath)) continue;
+      const imp = await this.archive.importExternalFile(saved, filePath);
+      this.db.appendLog({
+        caseId: saved.id,
+        stage: 'intake',
+        level: 'info',
+        track: 'rule',
+        message: `附件已自动识别为「${imp.detectedCategoryLabel}」，并按事项名规范归档为：${imp.attachment.fileName}`,
+      });
     }
 
     this.db.appendLog({
@@ -343,6 +347,120 @@ export class WorkflowOrchestrator {
     const finalCase = this.db.getCase(saved.id) || saved;
     this.emit({ type: 'case_updated', caseId: finalCase.id });
     return { caseData: finalCase, plan, intake };
+  }
+
+  /**
+   * 支持从「我的事项」返回上一层修改已有事项的基本信息、请示标题/正文、经费归属、OA 多人审批配置及追加附件
+   */
+  async updateCaseBasics(
+    caseId: string,
+    patch: {
+      userRequest?: string;
+      projectName?: string;
+      shortName?: string;
+      oaTitle?: string;
+      oaBody?: string;
+      applyReason?: string;
+      fundingChannelText?: string;
+      isOwnDeptFunding?: boolean;
+      fundingCardId?: string;
+      supplierText?: string;
+      oaFlow?: OaApprovalFlowConfig;
+      newAttachmentPaths?: string[];
+      newImagePaths?: string[];
+    }
+  ): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan }> {
+    const current = this.db.getCase(caseId);
+    if (!current) throw new Error(`未找到事项：${caseId}`);
+
+    const newFiles = [...(patch.newAttachmentPaths || []), ...(patch.newImagePaths || [])];
+    for (const fp of newFiles) {
+      if (!fp || !fs.existsSync(fp)) continue;
+      const sec = detectSensitiveCredentialFile(path.basename(fp), fs.readFileSync(fp));
+      if (sec.blocked) {
+        throw new Error(sec.reason || `安全拦截：禁止导入敏感密钥文件「${path.basename(fp)}」`);
+      }
+    }
+
+    if (patch.userRequest !== undefined) current.rawUserRequest = patch.userRequest;
+    if (patch.projectName !== undefined && patch.projectName.trim()) {
+      current.projectName = patch.projectName.trim();
+    }
+    if (patch.shortName !== undefined && patch.shortName.trim()) {
+      current.shortName = patch.shortName.trim();
+    } else if (patch.projectName?.trim() && !current.shortName) {
+      current.shortName = patch.projectName.trim().slice(0, 14);
+    }
+    if (patch.oaTitle !== undefined) current.oaTitle = patch.oaTitle;
+    if (patch.oaBody !== undefined) current.oaBody = patch.oaBody;
+    if (patch.applyReason !== undefined) current.applyReason = patch.applyReason;
+    if (patch.fundingChannelText !== undefined) current.fundingSource = patch.fundingChannelText;
+    if (patch.isOwnDeptFunding !== undefined) current.isOwnDeptFunding = patch.isOwnDeptFunding;
+    if (patch.fundingCardId !== undefined) current.fundingCardId = patch.fundingCardId || undefined;
+    if (patch.supplierText !== undefined) current.supplierName = patch.supplierText;
+    if (patch.oaFlow) {
+      const normalized = normalizeOaFlow(patch.oaFlow);
+      current.oaFlow = normalized;
+      current.reviewerName = normalized.deputyLeaderNames?.[0] || current.reviewerName;
+      this.db.updateMemoryProfile({ defaultOaFlow: normalized });
+    }
+
+    const total = current.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+    current.budgetTier = inferBudgetTier(total);
+
+    const plan = this.getCasePlan(current);
+    this.syncStageSkeleton(current, plan);
+    const saved = this.db.upsertCase(current);
+
+    for (const fp of newFiles) {
+      if (!fp || !fs.existsSync(fp)) continue;
+      const imp = await this.archive.importExternalFile(saved, fp);
+      if (imp.parsedItems && imp.parsedItems.length > 0) {
+        const refreshed = this.db.getCase(caseId) || saved;
+        refreshed.items = imp.parsedItems;
+        const newTotal = imp.parsedItems.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+        refreshed.budgetTier = inferBudgetTier(newTotal);
+        this.db.upsertCase(refreshed);
+      }
+      this.db.appendLog({
+        caseId,
+        stage: 'intake',
+        level: 'info',
+        track: 'user',
+        message: `编辑事项时追加附件「${imp.attachment.fileName}」（${imp.detectedCategoryLabel}）`,
+      });
+    }
+
+    const finalCase = this.db.getCase(caseId) || saved;
+    const finalPlan = this.getCasePlan(finalCase);
+    this.syncStageSkeleton(finalCase, finalPlan);
+    const persisted = this.db.upsertCase(finalCase);
+    this.db.appendLog({
+      caseId,
+      stage: 'intake',
+      level: 'info',
+      track: 'user',
+      message: `已保存对事项「${persisted.projectName}」的信息与审批人修改`,
+    });
+    this.emit({ type: 'case_updated', caseId });
+    return { caseData: persisted, plan: finalPlan };
+  }
+
+  markStageAwaitingApproval(caseId: string, stage: WorkflowStageId): CaseData {
+    const current = this.db.getCase(caseId);
+    if (!current) throw new Error(`未找到事项：${caseId}`);
+    current.stageStatus[stage] = 'awaiting_approval';
+    current.pendingInteraction = null;
+    const saved = this.db.upsertCase(current);
+    this.db.appendLog({
+      caseId,
+      stage,
+      level: 'success',
+      track: 'user',
+      message: `经办人确认已在浏览器完成选人并发送，${STAGE_LABELS[stage]} 进入审批巡检`,
+    });
+    this.emit({ type: 'case_updated', caseId });
+    return saved;
   }
 
   /**
@@ -534,8 +652,9 @@ export class WorkflowOrchestrator {
       if (options.oaSubmitEdits.oaTitle !== undefined) current.oaTitle = options.oaSubmitEdits.oaTitle;
       if (options.oaSubmitEdits.oaBody !== undefined) current.oaBody = options.oaSubmitEdits.oaBody;
       if (options.oaSubmitEdits.oaFlow) {
-        current.oaFlow = options.oaSubmitEdits.oaFlow;
-        this.db.updateMemoryProfile({ defaultOaFlow: options.oaSubmitEdits.oaFlow });
+        const normalized = normalizeOaFlow(options.oaSubmitEdits.oaFlow);
+        current.oaFlow = normalized;
+        this.db.updateMemoryProfile({ defaultOaFlow: normalized });
       }
       this.db.upsertCase(current);
     }
@@ -625,6 +744,17 @@ export class WorkflowOrchestrator {
       } else if (res.outcome === 'needs_offline_files') {
         latest.stageStatus[nextStage] = 'awaiting_offline_files';
         latest.pendingInteraction = res.pendingInteraction || null;
+      } else if (res.outcome === 'needs_manual_approver') {
+        latest.stageStatus[nextStage] = 'awaiting_input';
+        latest.pendingInteraction = {
+          id: `oa_pick_${Date.now()}`,
+          caseId,
+          kind: 'oa_manual_approver',
+          stage: nextStage,
+          title: '请在致远 OA「选择节点执行人」弹窗中确认审批人并点击确定',
+          description: res.message,
+          createdAt: new Date().toISOString(),
+        };
       } else if (res.outcome === 'needs_captcha') {
         latest.stageStatus[nextStage] = 'awaiting_input';
         latest.pendingInteraction = {
