@@ -1444,15 +1444,19 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
             </div>
           </div>
 
-          <!-- 真实致远新版组织架构选人弹窗（图3 & 图4） -->
+          <!-- 真实致远新版组织架构选人弹窗（精准复刻截图：左侧窄框+同行远端放大镜 em 图标、上方部门树+下方人员框、右侧已选+头像+干扰放大镜） -->
           <div id="org_picker" role="dialog" style="display:none; z-index:100; position:fixed; inset:30px; background:#fff; border:1px solid #ccc; padding:16px; width:760px;">
             <div><strong>福州职业技术大学</strong></div>
             <div><span>最近</span> <span>部门</span> <span>组</span> <span>岗位</span></div>
             <div style="display:flex; gap:16px; margin-top:10px;">
-              <div style="width:360px;">
-                <div style="display:flex; align-items:center; gap:6px;">
-                  <input id="org_search" type="text" style="width:260px;" onkeydown="if(event.key==='Enter') window.doOrgSearch()" />
-                  <button id="org_search_btn" type="button" onclick="window.doOrgSearch()">🔍</button>
+              <div style="width:380px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; border:1px solid #ddd; padding:2px 6px;">
+                  <input id="org_search" type="text" style="width:120px; border:none; outline:none;" />
+                  <em id="org_search_icon" class="ico16 search_16" style="display:inline-block; width:20px; height:20px; cursor:pointer; text-align:center;" onclick="window.doOrgSearch()">🔍</em>
+                </div>
+                <div style="margin-top:6px; font-size:12px; color:#555;">
+                  <div><input type="checkbox" /> 教学部门</div>
+                  <div><input type="checkbox" /> 信息工程学院</div>
                 </div>
                 <div style="margin-top:8px;">● 人员 ○ 岗位</div>
                 <div id="org_results" style="margin-top:8px;">
@@ -1461,8 +1465,11 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
                 </div>
               </div>
               <div style="width:320px; border-left:1px solid #eee; padding-left:12px;">
-                <div id="selected_hdr">已选0个</div>
-                <div id="selected_list"></div>
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                  <span id="selected_hdr">已选0个</span>
+                  <span><input type="checkbox" checked /> 头像 <em class="ico16 search_16 right-decoy" style="display:inline-block;width:18px;height:18px;" onclick="window._decoyClicked=true">🔍</em></span>
+                </div>
+                <div id="selected_list" style="margin-top:8px;"></div>
               </div>
             </div>
             <div style="margin-top:12px; text-align:right;">
@@ -1542,9 +1549,9 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
 
           <script>
             const ALL_STAFF = [
-              { name: '李晋', title: '副主任' },
-              { name: '张华', title: '科长' },
-              { name: '黄伟', title: '教师' }
+              { name: '李晋', title: '副主任', dept: '实验实训中心' },
+              { name: '张华', title: '科长', dept: '教务处' },
+              { name: '黄伟', title: '教师', dept: '信息工程学院' }
             ];
             window._orgPicked = [];
             window.togglePick = function(cb) {
@@ -1555,17 +1562,22 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
                 window._orgPicked = window._orgPicked.filter(x => x !== name);
               }
               document.getElementById('selected_hdr').innerText = '已选' + window._orgPicked.length + '个';
-              document.getElementById('selected_list').innerHTML = window._orgPicked.map(n => '<div>' + n + '</div>').join('');
+              document.getElementById('selected_list').innerHTML = window._orgPicked.map(n => {
+                const st = ALL_STAFF.find(x => x.name === n);
+                return '<div><strong>' + n + '</strong><div>' + (st ? st.title + '/' + st.dept : '') + '</div></div>';
+              }).join('');
             };
             window.doOrgSearch = function() {
               const q = (document.getElementById('org_search').value || '').trim();
-              const hits = ALL_STAFF.filter(s => !q || s.name.includes(q));
-              document.getElementById('org_results').innerHTML =
-                '<label style="display:block;"><input type="checkbox" id="cb_all" /> 全选</label>' +
-                hits.map(s => {
-                  const ck = window._orgPicked.includes(s.name) ? 'checked' : '';
-                  return '<label style="display:block;"><input type="checkbox" class="person-cb" data-name="' + s.name + '" ' + ck + ' onchange="window.togglePick(this)" /> ' + s.name + ' ' + s.title + '</label>';
-                }).join('');
+              setTimeout(() => {
+                const hits = ALL_STAFF.filter(s => !q || s.name.includes(q));
+                document.getElementById('org_results').innerHTML =
+                  '<label style="display:block;"><input type="checkbox" id="cb_all" /> 全选</label>' +
+                  hits.map(s => {
+                    const ck = window._orgPicked.includes(s.name) ? 'checked' : '';
+                    return '<label style="display:block;"><input type="checkbox" class="person-cb" data-name="' + s.name + '" ' + ck + ' onchange="window.togglePick(this)" /> ' + s.name + ' ' + s.title + '</label>';
+                  }).join('');
+              }, 420);
             };
           </script>
         </body></html>`);
