@@ -120,7 +120,7 @@ function isWriteLikeIntent(intentKey: string): boolean {
  * 1. 先尝试 0 Token 回放「站点交互经验库（LearnedUiAction）」，并强制经过业务结果校验；
  * 2. 回放失败或尚无经验时，每轮截屏前均跨全部子框架复查敏感登录/密码页边界，严防重定向或子框架泄漏；
  * 3. 提交类意图强制要求只读业务验证器，拒绝模型空转误判「done」并将无效操作沉淀入库；
- * 4. 人工示范先以 candidate 候选态保存，经真实业务验证通过后自动升级为 verified 正式经验。
+ * 4. 人工示范只在当次业务核验通过后保存为正式经验，其他示范隔离为停用的候选。
  */
 export class VisualRescueAgent {
   constructor(
@@ -161,7 +161,7 @@ export class VisualRescueAgent {
           }
           return false;
         })
-        .catch(() => false);
+        .catch(() => true);
       if (hasSensitive) return true;
     }
     return false;
@@ -701,7 +701,7 @@ export class VisualRescueAgent {
 
   /**
    * 尝试 0 Token 回放「站点交互经验库」中已沉淀的操作配方，并强制经过业务结果校验！
-   * - 跨 pageSignature 经验与人工示范 candidate 候选经验必须提供 verifySuccess 业务验证器才允许回放；
+   * - 仅同一页面签名下已验证且启用的正式经验可自动回放；
    * - 提交/写入类意图无 verifySuccess 时拒绝盲目回放；
    * - 绝不在未执行 verifySuccess 前因页面关闭而直接判成功。
    */
@@ -727,26 +727,18 @@ export class VisualRescueAgent {
     }
 
     const sig = buildUiPageSignature(params.page.url());
-    const all = this.db
+    if (await this.isSensitiveAuthPage(params.page)) {
+      return { replayed: false, failReason: '登录或密码页禁止回放' };
+    }
+    const ordered = this.db
       .listLearnedUiActions(params.system, params.intentKey)
-      .filter((a) => a.enabled && a.steps.length > 0);
-    if (all.length === 0) return { replayed: false };
-
-    // 优先匹配相同 pageSignature；跨签名经验与 candidate 候选经验仅在具备明确业务验证器时才允许尝试核验回放
-    const exactSig = all.filter((a) => a.pageSignature === sig);
-    const crossSig = params.verifySuccess ? all.filter((a) => a.pageSignature !== sig) : [];
-    const ordered = [...exactSig, ...crossSig].filter((a) => {
-      if (a.verificationState === 'candidate' && !params.verifySuccess) {
-        return false;
-      }
-      return true;
-    });
+      .filter((a) => a.enabled && a.verificationState === 'verified' && a.pageSignature === sig && a.steps.length > 0);
     if (ordered.length === 0) return { replayed: false };
 
-    const beforeText = await this.collectAllVisibleText(params.page);
     const writeControlRe = /^(?:提交|发送|确认提交|同意|加签|提交申请|提交审批|提交入库|提交验收|正式提交|保存并提交|删除|作废|驳回|退回)$/;
 
     for (const recipe of ordered) {
+      if (params.writeSent?.()) break;
       let stepFailed = false;
       let failDetail = '';
 
@@ -863,13 +855,6 @@ export class VisualRescueAgent {
           this.db.markUiActionOutcome(recipe.id, false);
           return { replayed: false, failReason: `预期出现的内容尚未出现：${recipe.verifyHint.expectTextPresent.join('、')}` };
         }
-        const newlySatisfied =
-          Boolean(recipe.verifyHint.expectTextPresent?.some((t) => t && !beforeText.includes(t) && allText.includes(t))) ||
-          Boolean(recipe.verifyHint.expectTextGone?.some((t) => t && beforeText.includes(t) && !allText.includes(t)));
-        if (!newlySatisfied && recipe.verificationState === 'candidate') {
-          this.db.markUiActionOutcome(recipe.id, false);
-          return { replayed: false, failReason: '候选经验回放未产生可核验的前后业务变化' };
-        }
       } else {
         this.db.markUiActionOutcome(recipe.id, false);
         return { replayed: false, failReason: '该经验缺少可核验的业务后置条件，拒绝盲目判定回放成功' };
@@ -899,7 +884,7 @@ export class VisualRescueAgent {
    * 3. 仅当业务验证器（或非写入类意图中新增满足的客观 verifyHint）真实通过后，才允许返回成功并沉淀至站点经验库！
    */
   async rescueOrReplay(req: VisualRescueRequest): Promise<VisualRescueResult> {
-    if (req.readOnly || !(req.requireValidator || isWriteLikeIntent(req.intentKey))) {
+    if (req.readOnly) {
       return this.runRescue(req, () => false);
     }
     // 写动作一旦发出，只允许执行原有核验器，禁止后续步骤或下一轮再次点击。
@@ -1139,6 +1124,11 @@ export class VisualRescueAgent {
       const pageUrl = req.page.url();
       const pageTitle = await req.page.title().catch(() => '');
 
+      // 截屏和读取标题均为异步操作，发送图片和页面文字前重新检查全部 frame。
+      if (await this.isSensitiveAuthPage(req.page)) {
+        return { ok: false, via: 'none', usedLlm: usedAnyLlm, stepsExecuted: recordedSteps.length,
+          reason: '截屏期间出现登录或密码输入区，已丢弃截图并终止云端读屏' };
+      }
       usedAnyLlm = true;
       const decision = await this.qwen.planNextVisualUiAction({
         system: req.system,
@@ -1314,7 +1304,7 @@ export class VisualRescueAgent {
   /**
    * 「我来示范点一次（Teach-by-Demo）」：
    * 监听用户在当前页面（跨全部 frame）亲手点击的正确按钮/控件，提取稳定多特征锚点。
-   * 若提供 verifySuccess 并在点击后立即核验通过，保存为 verified；否则先存为 candidate 候选态，待下次经真实业务结果核验通过后自动启用升级！
+   * 若提供 verifySuccess 并在点击后立即核验通过，保存为 verified；否则先存为 candidate 候选态，不参与自动回放。
    */
   async recordUserDemonstration(params: {
     page: Page;
@@ -1506,7 +1496,7 @@ export class VisualRescueAgent {
       lastCorrectionNote:
         verificationState === 'verified'
           ? `用户亲手示范点击「${labelHint}」并已当场通过业务结果核验`
-          : `用户示范点击「${labelHint}」（已暂存为候选经验，待首次业务核验通过后正式启用）`,
+          : `用户示范点击「${labelHint}」（已暂存为候选经验，须在可核验业务结果时重新示范）`,
     });
 
     return {
@@ -1515,7 +1505,7 @@ export class VisualRescueAgent {
       message:
         verificationState === 'verified'
           ? `已学会您的示范操作「点击 ${labelHint}」并通过业务核验，已沉淀至「站点经验库」！`
-          : `已记录您的示范操作「点击 ${labelHint}」为候选经验，下次经真实业务结果核验通过后自动正式启用！`,
+          : `已记录您的示范操作「点击 ${labelHint}」为候选经验，未启用。请在可核验业务结果时重新示范。`,
     };
   }
 }

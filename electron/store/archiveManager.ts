@@ -145,13 +145,13 @@ export class ArchiveManager {
     if (extra?.guardCaseVersion) this.db.requireCurrentCase(caseData);
     const dir = this.ensureCaseArchiveDir(caseData);
     const { fileName } = getStandardAttachmentName(kind, caseData.shortName || caseData.projectName, extra);
-    const targetPath = path.join(dir, fileName);
+    let targetPath = path.join(dir, fileName);
 
     const mimeType = guessMimeType(fileName);
     const isPdf = mimeType === 'application/pdf';
     const sha256 = crypto.createHash('sha256').update(nodeBuf).digest('hex');
 
-    // 先写同目录临时文件并校验字节数与 PDF 页数，验证完全通过后再原子 rename 替换目标文件（中断/失败绝不破坏旧件！）
+    // 先校验同目录临时文件，归档只接受可解析的 PDF，禁止以估算页数判定有效。
     const tmpPath = path.join(dir, `.${fileName}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
     let pageCount = 0;
     try {
@@ -160,9 +160,15 @@ export class ArchiveManager {
       if (stat.size !== nodeBuf.byteLength) {
         throw new Error(`临时文件写入不完整（预期 ${nodeBuf.byteLength} 字节，实际 ${stat.size} 字节）`);
       }
-      pageCount = isPdf ? await countPdfPages(Uint8Array.from(nodeBuf).buffer) : 0;
+      const staged = fs.readFileSync(tmpPath);
+      if (crypto.createHash('sha256').update(staged).digest('hex') !== sha256) {
+        throw new Error('临时文件校验失败');
+      }
+      if (isPdf) {
+        if (!staged.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new Error('PDF 文件头无效，已拒绝归档');
+        pageCount = await countPdfPages(Uint8Array.from(staged).buffer, { strict: true });
+      }
       if (extra?.guardCaseVersion) this.db.requireCurrentCase(caseData);
-      fs.renameSync(tmpPath, targetPath);
     } catch (err) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -177,7 +183,7 @@ export class ArchiveManager {
       ? existingList.find((a) => a.kind === kind && a.itemKey === extra.itemKey)
       : extra?.replaceExistingOfKind
         ? existingList.find((a) => a.kind === kind && !a.itemKey)
-        : existingList.find((a) => a.localPath === targetPath);
+        : existingList.find((a) => a.fileName === fileName && a.kind === kind);
 
     const flags = defaultAttachmentFlags(kind);
     const now = new Date().toISOString();
@@ -204,7 +210,24 @@ export class ArchiveManager {
       itemKey: extra?.itemKey ?? existing?.itemKey,
     };
 
-    return this.db.upsertAttachment(meta);
+    // 旧路径保持不可变。先发布独立文件，再用 LocalDb 的原子持久化切换有效版本。
+    // 中途退出时原记录仍指向旧件，不会把新内容误作原件。
+    let versionDir: string | undefined;
+    let published = false;
+    try {
+      if (fs.existsSync(targetPath)) {
+        versionDir = fs.mkdtempSync(path.join(dir, 'v' + nextArchiveVersion + '-'));
+        targetPath = path.join(versionDir, fileName);
+        meta.localPath = targetPath;
+      }
+      fs.renameSync(tmpPath, targetPath);
+      published = true;
+      return this.db.upsertAttachment(meta);
+    } catch (err) {
+      fs.rmSync(published ? targetPath : tmpPath, { force: true });
+      if (versionDir) fs.rmdirSync(versionDir);
+      throw err;
+    }
   }
 
   /**

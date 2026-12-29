@@ -9,7 +9,7 @@ export {
 /**
  * 精准统计 PDF 页数（优先 pdfjs-dist legacy，失败时回退纯二进制启发式统计）
  */
-export async function countPdfPages(buffer: ArrayBuffer): Promise<number> {
+export async function countPdfPages(buffer: ArrayBuffer, options?: { strict?: boolean }): Promise<number> {
   try {
     const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
     const task = pdfjs.getDocument({
@@ -18,11 +18,19 @@ export async function countPdfPages(buffer: ArrayBuffer): Promise<number> {
       useSystemFonts: true,
     });
     const doc = await task.promise;
-    const numPages = doc.numPages;
-    await doc.destroy();
-    if (numPages > 0) return numPages;
-  } catch {
-    // 回退到启发式解析
+    try {
+      const numPages = doc.numPages;
+      if (numPages <= 0) throw new Error('没有有效页面');
+      if (options?.strict) {
+        for (let i = 1; i <= numPages; i++) await doc.getPage(i);
+      }
+      return numPages;
+    } finally {
+      await doc.destroy();
+    }
+  } catch (err) {
+    if (options?.strict) throw new Error('PDF 解析失败，已拒绝归档：' + String(err));
+    // 仅非归档的页数估算允许启发式回退。
   }
 
   return countPdfPagesHeuristic(buffer);
@@ -65,6 +73,7 @@ export interface PdfTextExtractResult {
 export function normalizePdfMatchText(raw: string): string {
   return String(raw || '')
     .normalize('NFKC')
+    .replace(/⻅/g, '见')
     .replace(/\s+/g, '')
     .trim();
 }
@@ -184,6 +193,12 @@ export async function validateExportedPdf(
     };
   }
 
+  if (extracted.pageCount > (options?.maxPages ?? 50)) {
+    return {
+      ok: false, pageCount: extracted.pageCount, byteLength, textLength, textPreview, matchedKeywords: [],
+      reason: `${docLabel}超过页数上限，未完整检查全部页面`,
+    };
+  }
   if (extracted.pageCount <= 0) {
     return {
       ok: false,

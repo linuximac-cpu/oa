@@ -119,6 +119,10 @@ function serveBasicSsoAndPortal(req: http.IncomingMessage, res: http.ServerRespo
   return false;
 }
 
+const oaPrintToolbar = '<div class="print-toolbar"><button onclick="window.print()">打印</button>' +
+  ['标题', '发起人', '发起时间', '正文', '附言', '原协同意见', '处理人意见区', '转发意见', '流程日志']
+    .map((label) => '<label><input type="checkbox">' + label + '</label>').join('') + '</div>';
+
 describe('5. Codex 审计 14 项反例与 P0–P1 核心契约回归套件', () => {
   it('P0-01 [O2]：重抓已完成甲单 PDF 与只读核验时，绝不触碰同时打开的乙单待办弹窗，零写请求且绝不窜改甲单 affairId', async () => {
     let caseBSubmitClicks = 0;
@@ -358,10 +362,15 @@ describe('5. Codex 审计 14 项反例与 P0–P1 核心契约回归套件', () 
       expect(dir1).not.toBe(dir2);
 
       // 3. 原子归档写入：先写入有效旧件记录 SHA-256，再触发失败写入（0 字节 / 敏感内容）→ 旧件内容与 SHA-256 丝毫未变且无残留 .tmp 文件
-      const validPdfHeader = Buffer.from(
-        '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n' + 'A'.repeat(200),
-        'utf8'
-      );
+      db.updateSettings({ headlessMode: true });
+      const session = new SessionManager(db, new SecretStore(tmpDir));
+      const validPdfHeader = await (async () => {
+        try {
+          const page = await (await session.ensureBrowser()).newPage();
+          await page.setContent('<h1>审批完成</h1>');
+          return await page.pdf();
+        } finally { await session.close(); }
+      })();
       const savedV1 = await archive.saveBufferToArchive(c1, 'oa_approval_pdf', validPdfHeader, {
         replaceExistingOfKind: true,
         note: '旧版有效归档',
@@ -523,7 +532,7 @@ describe('5. Codex 审计 14 项反例与 P0–P1 核心契约回归套件', () 
           ${
             stuck
               ? '<div class="seeyon-loading grey-mask"></div>'
-              : '<h2>校内请示报告文件传阅单</h2><p>标题：O4审批结束归档失败测试请示</p><p>处理意见：同意</p>'
+              : oaPrintToolbar + '<h2>校内请示报告文件传阅单</h2><p>标题：O4审批结束归档失败测试请示</p><p>原协同意见：提交</p><p>处理意见：同意</p>'
           }
         </body></html>`);
         return;
