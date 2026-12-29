@@ -58,16 +58,23 @@ oa/
 
 ## 版本更新记录
 
+### v1.3.0（2026-12-29）
+- **响应独立代码审计（见 `docs/codex_review.md`），完成 P0 → P1 → P2 全部 10 项底层可靠性重构**：
+  - **P0-01 只读操作与写操作彻底隔离**：独立 `verifyOaStatusReadOnly` / `reexportOaPdfReadOnly` / `verifyProcurementStatusReadOnly` / `reexportProcurementPdfReadOnly` 接口；重抓 PDF 与只读核验严禁扫描或点击待办弹窗、严禁触发加签/提交/同意/新建模板；前端看板将原「核验/补发」拆分为「只读核验」与二步确认的「确认未发后补发」。
+  - **P0-02 窗口、列表行与导出文档强身份绑定**：区分 OA 流程 `summaryId` 与节点 `affairId`，冲突编号强制拒绝；多条同名不可区分记录返回待核实（不盲取首行）；仅在命中行内点击，移除整页判完结与无关旧窗口兜底，杜绝跨单归档与跨单取号。
+  - **P0-03 并发互斥、版本乐观锁与防重提**：`WorkflowOrchestrator` 为 `advanceCase` / `pollAllWaitingApprovals` / `reexportStagePdf` / `verifyCaseStageReadOnly` 共享事项互斥锁并串行化单浏览器上下文；`LocalDb` 增加 `CaseData.version` 乐观锁（拒绝旧快照 `STALE_CASE_VERSION` 覆盖）与原子 `patchCase`；后台巡检单项异常不再阻塞其余事项；写请求已发出但超时未知时禁止视觉模型立即重击提交。
+  - **P0-04 OA 审批进度与归档状态分离**：独立记录 `oaApprovalState` / `oaArchiveState` / `oaArchiveError`；回流推进后列表未同步时强制清除旧会签人并作废过期已核验（保留历史轨迹），显示「已推进，待同步」；列表巡检支持跨 frame 与异步延迟行稳定等待；「已结束」但 PDF 质检失败时统一置为「已结束，归档失败」（阻断下游推进并保留「重抓 PDF ↻」入口）。
+  - **P0-05 两次「打印」精确回读与全页 NFKC PDF 质检**：`handleSeeyonPrintSettingsDialog` 兼容现场 9 项 `printForm.jsp` 工具栏（独立 `<label>` 与共用长父 `<div>` 均精确定位，反选其余 6 项，仅保留「正文 / 原协同意见 / 处理人意见区」并核验第二次「打印」）与旧版「打印设置」弹窗；选项缺失/歧义或按钮禁用时中止打印；`extractPdfText` 默认覆盖最多 50 页并做 Unicode NFKC 规范化（兼容康熙部首字形如 `项⽬`）。
+  - **P0-06 采购表单容器强隔离与状态生命周期**：严格排除查询/筛选栏（含带标签多条件筛选控件）与历史表头；入口弹窗双组（档位 + 类别）回读确认；提交前留存列表基线并校验业务 POST 回执与本单新状态，将 `draft` / `preparing` / `rejected` / `withdrawn` / `in_review` / `approved` 分开处理，绝不将历史行或列表页冒充申请表。
+  - **P0-07 资产 / 验收 / 财务强凭证核验与断点续跑**：修复资产 L3 未确认时跳过提交却误报完成的控制流缺陷，新增按明细断点（`assetCompletedItems`）与分单命名防覆盖；验收强制提交前后差分校验并禁止把录入页存成《办结通知书》；财务补齐发票查验、Step 4 上传与正式提交真实回执核验（L3 确认只授权点击，不替代回执检查），状态文案如实显示「已提交待审」。
+  - **P1-08 & P1-09 视觉自愈验证、敏感页全轮复查与原子归档**：写入类视觉意图强制要求只读验证器，拒绝模型无变化 `done` 沉淀无效经验；人工示范（Teach-by-Demo）先存为 `candidate` 候选态，经业务验证后方可启用；每轮截屏与表单 AI 补位统一调用跨 frame `isSensitiveAuthPage` 拦截登录/密码子框架；结构化 `StageVerificationRecord` 记录业务键/操作号/证据来源/历史轨迹；归档采用同月同简称目录隔离与临时文件校验后原子 `rename`，失败时保留旧件 SHA-256 不变。
+  - **P2-10 独立审计回归套件与场景边界说明**：新增 `tests/audit-regressions.test.ts` 覆盖全部 14 项审计反例与并发/归档/候选态验收项；全量自动化测试扩展至 28 项（均基于本地仿真页面与模拟模型验证；真实校园系统现场上线仍建议先只读对账、小范围对照手工打印核验后再放开写操作，尤其需现场确认二次打印输出载体与字形排版）。
+
 ### v1.2.0（2026-12-29）
-- **引擎架构级升级：「结果核验驱动」三道闸门闭环（彻底杜绝假阳性「等领导审批 / 已完成」与失灵的视觉自愈）**：
-  - 将原 `clickOrRescue` 全面重构为 **`actAndVerifyOrRescue`（结果核验驱动执行器）**：所有关键点击/跳转/提交步骤必须绑定客观后置结果校验 `verify`；即便常规脚本返回点击成功，只要客观结果未达成（如误点无效控件或界面无响应），立即判定假阳性并强制唤醒通义千问视觉读屏自愈（同步传入 `verifySuccess`），且**只有客观结果核验通过后才允许沉淀至「站点经验库」与推进状态栏**；严禁丢弃返回值盲跑或伪造成功。
-  - **收紧常规脚本防误匹配护栏**：`PageAgent.fillByLabels` 新增搜索/筛选栏自动隔离，严禁将列表页搜索框（如「我的采购项目」右上角筛选框）误判为表单字段「项目名称」填写；`PageAgent.clickByTexts` 彻底剔除 `thead / th` 表头单元格与「提交时间 / 保存条件」等非动作名词，杜绝把表头「提交时间」误当成「提交」按钮点击；同步收紧 `shouldSilentSubmit` 静默提交门槛（核心必填项真实填报未达标绝不放行静默提交）。
-- **致远 OA 空节点自动连过、实时同步「已发事项」与「打印设置」质检导出**：
-  - `handleSeeyonBranchOrPersonDialog` 如实回传实际处理的节点名称与是否跳过「空节点」，`handleReturnedOaTodoPopup` 彻底修复会签岗后跳过空节点时把状态倒写回会签岗人员的问题；`pollOaApprovalAndExport` 支持在一轮巡检内**连续自动连过多个后续空节点（最多 5 轮）**，并在每次回流推进后即时刷新「协同工作 → 已发事项」同步最新待办人/「已结束」状态。
-  - 修复 `inspectOaSentList` 对顶部「协同工作」菜单同步 `mouseover + click` 导致悬停下拉关闭的问题，改用 Playwright 原生 `hover()` 展开下拉再点「已发事项」，强校验表格加载，失败时自动唤醒视觉自愈（`oa.open_sent_list`）并沉淀经验库；行匹配优先按 `affairId` 与发起日期过滤，防止同名历史旧单串行。
-  - 新增 `PageAgent.handleSeeyonPrintSettingsDialog`、`SessionManager.waitForPageReadyForPdf` / `exportVerifiedPdf` 与 `packages/core/pdfUtils.ts` 的 `extractPdfText` / `validateExportedPdf`：自动等待详情页与打印预览页全屏灰色 loading 遮罩/转圈动画完全消散，自动在致远「打印设置」弹窗勾选「表单 / 正文 / 处理意见」并点「确定」，导出后复用 `pdfjs-dist` 核验 PDF 正文文本与关键词；**灰屏/空白/错误页 PDF 强制拦截绝不归档且不标完成**，同时在前端新增「重抓 PDF ↻」一键重导按钮。
-- **采购管理系统（及资产 / 验收 / 财务）三道核验闸门全覆盖**：
-  - `runProcurementPlaybook` 严格隔离「我的采购项目」列表页与真实「采购申请填报表单页」，支持自动点击「发起采购申请」并处理「1万以下直购备案 / 货物类 / 服务类」入口选择弹窗；未进入表单立即触发视觉自愈（`procurement.open_apply_form`）并在受阻时中止，绝不误填列表搜索框；提交后强校验追踪号/提交回执/列表审核中记录后才将状态栏更新为「等领导审批」；修复 `pollProcurementApprovalAndExport` 无匹配行时误扫全页历史记录的缺陷，并将三道核验闸门与核验依据展示同步覆盖至资产入库、采购验收与财务报销全环节。
+> 边界说明：本版本引入了初步后置验证、空节点连过与打印设置处理，但经独立审计确认在跨单窗口绑定、多条件筛选隔离、资产 L3 控制流、共用父容器打印工具栏及无验证器视觉沉淀等方面存在边界漏洞，上述问题已于 v1.3.0 逐项修复。
+- **结果核验驱动执行器初版**：引入 `actAndVerifyOrRescue`、初步搜索栏与表头防误点护栏，以及 `shouldSilentSubmit` 最小填报门槛。
+- **致远 OA 空节点连过与打印设置初版**：支持会签岗后连续空节点跳过、原生 `hover()` 进入已发事项、`waitForPageReadyForPdf` 灰屏遮罩等待与旧版「打印设置」弹窗及 `pdfjs-dist` 文本提取检查。
+- **采购及下游环节核验框架初版**：增加采购列表与表单区分、入口选择弹窗处理及各环节初步核验摘要展示（具体强隔离与回执核验已于 v1.3.0 补齐）。
 
 ### v1.1.0（2026-12-25）
 - **架构级升级：通义千问视觉读屏自愈（`qwen-vl-max` Set-of-Mark）+「站点交互经验库」自动纠偏沉淀**：
