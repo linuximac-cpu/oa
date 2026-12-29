@@ -1,11 +1,13 @@
 import { Page, Response as PwResponse } from 'playwright-core';
 import {
+  AssetCompletedItemRecord,
   AttachmentMeta,
   AutonomyLevel,
   calcFinanceDocPageCount,
   calcWarrantyDate,
   CaseData,
   EnhancedWorkflowPlan,
+  extractPdfText,
   formatBeijingDate,
   getEffectiveTotalAmount,
   LearnedBusinessRule,
@@ -13,6 +15,7 @@ import {
   normalizeOaFlow,
   OaApprovalLifecycleState,
   PendingInteraction,
+  PendingSubmitRecord,
   ProcurementLifecycleState,
   StageVerificationRecord,
   UserMemoryProfile,
@@ -90,6 +93,16 @@ function shouldSilentSubmit(
 
 const safeSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+function stripUrlHash(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return (rawUrl || '').split('#')[0];
+  }
+}
+
 export function buildVerificationPatch(
   existing: CaseData['stageVerification'],
   stage: WorkflowStageId,
@@ -163,7 +176,7 @@ interface WriteNetworkObservation {
 }
 
 /**
- * 观察目标页面发出的真实 HTTP POST/PUT/PATCH 业务写请求（区分「后端真实受理」与「仅前端点计数器的空按钮」，并在写请求已发出时阻止重复重击！）
+ * 观察目标页面发出的真实 HTTP POST/PUT/PATCH 业务写请求（区分「后端真实 2xx 受理」与「仅前端点计数器的空按钮」，并在写请求已发出时阻止重复重击！）
  */
 function attachWriteResponseObserver(page: Page): WriteNetworkObservation {
   const obs: WriteNetworkObservation = {
@@ -201,7 +214,7 @@ function attachWriteResponseObserver(page: Page): WriteNetworkObservation {
       /"(?:ok|success)"\s*:\s*false|"code"\s*:\s*[1-9]\d*|提交失败|保存失败|校验失败|错误/i.test(snippet);
     if (looksFailed) {
       obs.failedWriteResponses.push({ url: u, status, bodySnippet: snippet });
-    } else if (status >= 200 && status < 400) {
+    } else if (status >= 200 && status < 300) {
       obs.okWriteResponses.push({ url: u, status, bodySnippet: snippet });
     }
   };
@@ -272,7 +285,7 @@ async function detectPageValidationError(page: Page): Promise<string> {
 /**
  * 「结果核验驱动」动作执行器（v1.3.0 防重复提交 + 强制业务校验版）：
  * 1. 提交/写入类动作强制要求提供只读 `verify` 验证器；
- * 2. 若点击常规按钮后已真实发出 HTTP 写请求但结果超时未明，严禁让视觉模型立刻再点一次提交（防重复送审）；
+ * 2. 若点击常规按钮后已真实发出 HTTP 写请求但结果超时未明，严禁让视觉模型立即再点一次提交（防重复送审）；
  * 3. 若未发出真实写请求（如误点假按钮或未找到按钮），才唤醒「站点经验库 0 Token 回放 → 通义千问视觉读屏自愈」，
  *    并复用同一 `verify` 验证器确保只有客观达成后才沉淀经验库！
  */
@@ -296,6 +309,8 @@ async function actAndVerifyOrRescue(
   ok: boolean;
   via: 'script' | 'learned_experience' | 'qwen_vl_rescue' | 'none';
   writeRequestSent?: boolean;
+  writeRejected?: boolean;
+  httpStatus?: number;
   reason?: string;
 }> {
   const isWrite = Boolean(cfg.isWriteAction || /(submit|send|approve|addsign|push)/i.test(cfg.intentKey));
@@ -335,25 +350,33 @@ async function actAndVerifyOrRescue(
         return { ok: true, via: 'script' };
       }
       if (await pollVerify(4, 380)) {
-        return { ok: true, via: 'script', writeRequestSent: Boolean(netObs?.anyWriteRequested) };
+        return {
+          ok: true,
+          via: 'script',
+          writeRequestSent: Boolean(netObs?.anyWriteRequested),
+          httpStatus: netObs?.okWriteResponses[0]?.status,
+        };
       }
-      // 关键防重护栏：若是提交/写入类动作，且点击后已经真实发出了 POST/PUT 写请求但结果未知/超时，严禁让视觉模型立即再点提交！
+      // 关键防重护栏：若是提交/写入类动作，且点击后已经真实发出了 POST/PUT 写请求但结果未知/超时（如 HTTP 202），严禁让视觉模型立即再点提交！
       if (isWrite && netObs?.anyWriteRequested) {
         const failedResp = netObs.failedWriteResponses[0];
+        const okResp = netObs.okWriteResponses[0];
         ctx.log(
           'warn',
           'script',
           failedResp
             ? `已发出提交请求但服务端返回异常（HTTP ${failedResp.status}），已中止重试并等待核实`
-            : `已点击「${texts[0]}」且检测到网络写请求已发出，但未在等待窗口内核验到明确回执；为防止重复提交，禁止自动重击，请执行只读查证`
+            : `已点击「${texts[0]}」且检测到网络写请求已发出${okResp ? `（HTTP ${okResp.status}）` : ''}，但未在等待窗口内核验到明确回执；为防止重复提交，禁止自动重击，请执行只读查证`
         );
         return {
           ok: false,
           via: 'none',
           writeRequestSent: true,
+          writeRejected: Boolean(failedResp),
+          httpStatus: failedResp?.status ?? okResp?.status,
           reason: failedResp
             ? `提交请求返回异常（HTTP ${failedResp.status}：${failedResp.bodySnippet.slice(0, 60)}）`
-            : '提交请求已发出但回执未确认（防重复提交保护：禁止再次点击，请只读查证来源系统）',
+            : `提交请求已发出${okResp ? `（HTTP ${okResp.status}）` : ''}但回执未确认（防重复提交保护：禁止再次点击，请只读查证来源系统）`,
         };
       }
       ctx.log(
@@ -406,8 +429,7 @@ async function captureScreenshot(ctx: PlaybookContext, page: Page, stage: Workfl
 }
 
 /**
- * 从事项名称/OA标题提取多组高区分度匹配关键词（自动去除「请示报告文件传阅单-」「信息工程学院关于」「的请示报告」等通用前后缀，
- * 兼顾致远表格中被省略号截断的标题与完整标题，并做 Unicode NFKC 规范化）。
+ * 从事项名称/OA标题提取高区分度匹配关键词（P0-02：去除通用前后缀但严禁将简称或截断短前缀混入已有完整标题的案件，防止同简称不同全称串单！）。
  */
 function buildOaMatchKeys(caseData: CaseData): string[] {
   const candidates: string[] = [];
@@ -424,29 +446,24 @@ function buildOaMatchKeys(caseData: CaseData): string[] {
 
   const aboutMatch = rawOaTitle.match(/关于(.+?)(?:的请示报告|请示报告|的请示|请示)?$/);
   if (aboutMatch?.[1]) {
-    const core = aboutMatch[1].trim();
-    pushKey(core);
-    if (core.length > 12) pushKey(core.slice(0, 12));
-    if (core.length > 8) pushKey(core.slice(0, 8));
+    pushKey(aboutMatch[1].trim());
   }
 
   if (rawOaTitle) {
     pushKey(rawOaTitle);
-    if (rawOaTitle.length > 16) pushKey(rawOaTitle.slice(0, 16));
-    if (rawOaTitle.length > 12) pushKey(rawOaTitle.slice(0, 12));
   }
   if (rawProj) {
     pushKey(rawProj);
-    if (rawProj.length > 12) pushKey(rawProj.slice(0, 12));
   }
-  if (rawShort) {
+  // 仅当完整 OA 标题与项目全称均缺失时才允许回退到简称
+  if (candidates.length === 0 && rawShort) {
     pushKey(rawShort);
   }
   return candidates;
 }
 
 /**
- * 提取用于严格身份核对的高区分度主标题键（优先完整标题/核心短语/项目全称，绝不使用「请示」「同意」等通用词）
+ * 提取用于严格身份核对的高区分度主标题键（P0-02：仅使用完整标题/核心全称/项目全称，绝不在已有全称时混入 shortName，防止同简称串单！）
  */
 function buildStrongOaIdentityKeys(caseData: CaseData): string[] {
   const keys: string[] = [];
@@ -462,7 +479,10 @@ function buildStrongOaIdentityKeys(caseData: CaseData): string[] {
   if (about?.[1]) push(about[1]);
   push(caseData.oaTitle);
   push(caseData.projectName);
-  push(caseData.shortName);
+  // 严禁在已有完整 OA 标题或项目全称时把 shortName 加入强身份键！
+  if (keys.length === 0) {
+    push(caseData.shortName);
+  }
   return keys;
 }
 
@@ -568,6 +588,7 @@ async function inspectOaSentList(
     summaryId?: string;
     strictIdMatch?: boolean;
     allowVisualRescue?: boolean;
+    readOnly?: boolean;
     waitForRowsMs?: number;
   }
 ): Promise<OaSentListInspectResult> {
@@ -589,8 +610,16 @@ async function inspectOaSentList(
   let sentListOpened = alreadyVisible;
 
   if (alreadyVisible) {
-    await ctx.agent.clickByTexts(oaMain, ['已发事项'], { exactOnly: true }).catch(() => false);
-    await safeSleep(450);
+    if (!options?.readOnly) {
+      const preUrl = oaMain.url();
+      await ctx.agent.clickByTexts(oaMain, ['已发事项'], { exactOnly: true }).catch(() => false);
+      await safeSleep(450);
+      if (!(await isOaSentListVisible(oaMain)) && !oaMain.isClosed() && oaMain.url() !== preUrl) {
+        await oaMain.goBack({ waitUntil: 'domcontentloaded', timeout: 5000 }).catch(() => {});
+        await safeSleep(350);
+      }
+      sentListOpened = await isOaSentListVisible(oaMain);
+    }
   } else {
     let clickedSent = await ctx.agent.clickByTexts(oaMain, ['已发事项'], { exactOnly: true }).catch(() => false);
     if (clickedSent) {
@@ -648,7 +677,7 @@ async function inspectOaSentList(
     }
   }
 
-  if (!sentListOpened && options?.allowVisualRescue !== false && !oaMain.isClosed()) {
+  if (!sentListOpened && !options?.readOnly && options?.allowVisualRescue !== false && !oaMain.isClosed()) {
     const looksLikeSeeyonPortal = await (async () => {
       if (/seeyon/i.test(oaMain.url() || '')) return true;
       for (const f of oaMain.frames().filter((fr) => !fr.isDetached())) {
@@ -2068,7 +2097,8 @@ export async function exportOaFinishedPdf(
   oaMain: Page,
   matchKeys: string[],
   affairId?: string,
-  summaryId?: string
+  summaryId?: string,
+  options?: { readOnly?: boolean }
 ): Promise<{
   ok: boolean;
   attachment?: AttachmentMeta;
@@ -2095,12 +2125,13 @@ export async function exportOaFinishedPdf(
   let usedToolbar9Mode = false;
   let checkedPrintLabels: string[] = [];
 
-  // 1. 仅当已打开的 print 窗口严格命中本单高区分度标题且无主键冲突时才允许复用（彻底杜绝 D1 把乙单打印页当甲单归档！）
+  // 1. 仅当已打开的 print 窗口严格命中本单完整标题、无主键冲突且（已知单号时）命中本单主键时才允许复用（彻底杜绝 P0-02 把无编号乙单打印页当甲单归档！）
   const existingPrintPage = await ctx.session.findBestWindow({
     urlPatterns: ['printForm.jsp', 'oa-print', 'print'],
     requireUrlPatternMatch: true,
     mustMatchAnyContentKeywords: titleRequiredGroup,
     rejectConflictingUrlParams: conflictParamArg,
+    requireUrlOrDomIdMatch: conflictParamArg,
     excludeContentPatterns: [/我的采购项目.*发起采购申请/, /已发事项.*当前待办人.*发起时间/],
     contentKeywords: ['校内请示报告文件传阅单', '请示', ...titleRequiredGroup],
   });
@@ -2108,7 +2139,7 @@ export async function exportOaFinishedPdf(
     printPage = existingPrintPage;
   }
 
-  // 2. 否则严格在「已发事项」命中本单的数据行内点击「打印表单 / 查看详情 / 本单标题」打开本单窗口！
+  // 2. 否则严格在「已发事项」命中本单完整标题/主键的数据行内点击「打印表单 / 查看详情 / 本单标题」打开本单窗口（严禁复用全局旧窗！）
   if (!printPage) {
     const opened = await ctx.session.clickAndCaptureTargetWindow(
       oaMain,
@@ -2121,6 +2152,7 @@ export async function exportOaFinishedPdf(
       7500,
       {
         allowFallbackToSource: false,
+        allowGlobalReuse: false,
         rowScopeIdHint: targetRowIdHint || undefined,
         rowScopeKeys: titleRequiredGroup,
       }
@@ -2214,8 +2246,8 @@ export async function exportOaFinishedPdf(
         }
       }
 
-      // 若常规点击未能打开打印预览页，唤醒通义千问视觉读屏自愈（意图 oa.open_print_form），但验证器必须强验证新窗口归属本单！
-      if (!printPage && !detailPage.isClosed() && (/seeyon|collaboration\.do/i.test(detailPage.url()) || !clickedPrint)) {
+      // 若常规点击未能打开打印预览页，仅在非只读模式下才唤醒通义千问视觉读屏自愈（P0-01：只读重抓严禁通用回放或模型介入！）
+      if (!options?.readOnly && !printPage && !detailPage.isClosed() && (/seeyon|collaboration\.do/i.test(detailPage.url()) || !clickedPrint)) {
         const beforeSet = new Set(detailPage.context().pages());
         const rescuePrint = await ctx.agent.rescueOrReplayUi({
           page: detailPage,
@@ -2410,6 +2442,8 @@ export interface OaPollResult {
   needsManual?: boolean;
   pdfExportFailed?: boolean;
   foundInSent?: boolean;
+  /** 查询入口不可达或未能打开目标列表（禁止把 lookupFailed 误当作 not_sent 放行补发！P0-01） */
+  lookupFailed?: boolean;
   ambiguous?: boolean;
   rejected?: boolean;
   withdrawn?: boolean;
@@ -2445,21 +2479,28 @@ async function openOrReuseOaMainWindow(ctx: PlaybookContext): Promise<{ ok: bool
 }
 
 /**
- * 100% 只读核验致远 OA「已发事项」进度：
- * 严禁打开待办弹窗、严禁点击任何提交/同意/加签按钮、严禁新建模板！
+ * 100% 只读核验致远 OA「已发事项」进度（P0-01 严禁回放任何候选写动作/视觉写入）：
+ * 严禁打开待办弹窗、严禁点击任何提交/同意/加签按钮、严禁新建模板、严禁在未打开已发列表时误报 not_sent！
  */
 export async function verifyOaStatusReadOnly(ctx: PlaybookContext): Promise<OaPollResult> {
   const matchKeys = buildOaMatchKeys(ctx.caseData);
   const mainRes = await openOrReuseOaMainWindow(ctx);
   if (!mainRes.ok || !mainRes.page) {
-    return { approved: false, oaApprovalState: 'unknown', message: mainRes.message || '未能连接致远 OA' };
+    return {
+      approved: false,
+      foundInSent: false,
+      lookupFailed: true,
+      oaApprovalState: 'unknown',
+      message: mainRes.message || '查单失败：未能连接致远 OA',
+    };
   }
   const oaMain = mainRes.page;
   const sentInfo = await inspectOaSentList(ctx, oaMain, matchKeys, {
     affairId: ctx.caseData.oaAffairId,
     summaryId: ctx.caseData.oaSummaryId,
     strictIdMatch: Boolean(ctx.caseData.oaSummaryId || ctx.caseData.oaAffairId),
-    allowVisualRescue: true,
+    allowVisualRescue: false,
+    readOnly: true,
   });
 
   if (sentInfo.conflictingIdRejected) {
@@ -2480,13 +2521,20 @@ export async function verifyOaStatusReadOnly(ctx: PlaybookContext): Promise<OaPo
     };
   }
   if (!sentInfo.found) {
+    if (!sentInfo.sentListOpened) {
+      return {
+        approved: false,
+        foundInSent: false,
+        lookupFailed: true,
+        oaApprovalState: 'unknown',
+        message: '查单失败：未能自动进入致远 OA「协同工作 → 已发事项」核验列表，无法确认来源系统状态（严禁据此补发）。',
+      };
+    }
     return {
       approved: false,
       foundInSent: false,
       oaApprovalState: ctx.caseData.oaSentConfirmed ? 'pending_sync' : 'not_sent',
-      message: sentInfo.sentListOpened
-        ? '只读核验完成：致远 OA「已发事项」中未查到本事项记录（确认未发出后可由您决定是否补发）。'
-        : '未能自动进入致远 OA「协同工作 → 已发事项」核验列表，请检查浏览器窗口。',
+      message: '只读核验完成：致远 OA「已发事项」中未查到本事项记录（确认未发出后可由您决定是否补发）。',
     };
   }
   if (sentInfo.rejected) {
@@ -2547,7 +2595,7 @@ export async function verifyOaStatusReadOnly(ctx: PlaybookContext): Promise<OaPo
 }
 
 /**
- * 100% 只读重抓致远 OA 已完结审批单 PDF（彻底隔离重抓与待办提交，根治 O2 误点乙单提交与窜改单号！）：
+ * 100% 只读重抓致远 OA 已完结审批单 PDF（彻底隔离重抓与待办提交，且严禁在只读路径触发视觉写回放！）：
  * 严禁扫描或点击任何待办弹窗（method=summary / openFrom=listPending），严禁执行提交/同意/加签操作！
  */
 export async function reexportOaPdfReadOnly(ctx: PlaybookContext): Promise<OaPollResult> {
@@ -2556,6 +2604,7 @@ export async function reexportOaPdfReadOnly(ctx: PlaybookContext): Promise<OaPol
   if (!mainRes.ok || !mainRes.page) {
     return {
       approved: false,
+      lookupFailed: true,
       oaArchiveState: 'failed',
       message: mainRes.message || '未能连接致远 OA 窗口，无法重抓归档 PDF',
     };
@@ -2565,7 +2614,8 @@ export async function reexportOaPdfReadOnly(ctx: PlaybookContext): Promise<OaPol
     affairId: ctx.caseData.oaAffairId,
     summaryId: ctx.caseData.oaSummaryId,
     strictIdMatch: Boolean(ctx.caseData.oaSummaryId || ctx.caseData.oaAffairId),
-    allowVisualRescue: true,
+    allowVisualRescue: false,
+    readOnly: true,
   });
 
   if (sentInfo.conflictingIdRejected) {
@@ -2589,6 +2639,7 @@ export async function reexportOaPdfReadOnly(ctx: PlaybookContext): Promise<OaPol
     return {
       approved: false,
       foundInSent: sentInfo.found,
+      lookupFailed: !sentInfo.found && !sentInfo.sentListOpened,
       oaApprovalState: sentInfo.found
         ? sentInfo.rejected
           ? 'rejected'
@@ -2606,7 +2657,7 @@ export async function reexportOaPdfReadOnly(ctx: PlaybookContext): Promise<OaPol
 
   const verifiedAffairId = sentInfo.affairId || ctx.caseData.oaAffairId;
   const verifiedSummaryId = sentInfo.summaryId || ctx.caseData.oaSummaryId;
-  const exp = await exportOaFinishedPdf(ctx, oaMain, matchKeys, verifiedAffairId, verifiedSummaryId);
+  const exp = await exportOaFinishedPdf(ctx, oaMain, matchKeys, verifiedAffairId, verifiedSummaryId, { readOnly: true });
   if (!exp.ok || !exp.attachment) {
     return {
       approved: false,
@@ -2641,7 +2692,7 @@ export async function reexportOaPdfReadOnly(ctx: PlaybookContext): Promise<OaPol
 /**
  * 巡检与断点中继致远 OA 审批状态（v1.3.0 身份强绑定 + 审批/归档状态分离 + 清除旧会签人版）：
  * - 当 `options.readOnly === true` 时仅执行只读核验与归档，绝不触碰任何待办提交；
- * - 处理回流弹窗与待办列表时严格校验本单标题与主键，并记录 seenAffairIds 防止同一节点重复提交；
+ * - 处理回流弹窗与待办列表时严格校验本单完整标题与唯一主键（summaryId/affairId），严禁同简称跨单误提交或篡改 affairId；
  * - 回流推进后若「已发事项」暂未查到新行，显式设置 `clearCurrentApprover: true` 清除数据库中的旧会签人，显示「已推进，待同步」；
  * - 「已结束」但 PDF 失败时显式返回 `oaApprovalState: 'finished', oaArchiveState: 'failed'`，不标完成也不退回等待审批。
  */
@@ -2659,6 +2710,7 @@ export async function pollOaApprovalAndExport(
 
   const matchKeys = buildOaMatchKeys(ctx.caseData);
   const strongKeys = buildStrongOaIdentityKeys(ctx.caseData);
+  const todoKeys = strongKeys.length > 0 ? strongKeys : matchKeys;
   const rejectConflicts: Record<string, string> = {};
   if (ctx.caseData.oaSummaryId) rejectConflicts.summaryId = ctx.caseData.oaSummaryId;
   const conflictParamArg = Object.keys(rejectConflicts).length > 0 ? rejectConflicts : undefined;
@@ -2681,7 +2733,54 @@ export async function pollOaApprovalAndExport(
     return `${sum}|${aff}|${digest}`;
   };
 
-  // 0. 仅检测严格归属本单（标题强匹配 + 无 summaryId 冲突）的打开中回流待办弹窗
+  /**
+   * 校验预打开待办弹窗是否确属本单（P0-02）：
+   * - 若已记录 summaryId 且弹窗出现不同 summaryId，直接拒绝；
+   * - 若已记录 affairId 且弹窗 URL 带不同 affairId，同时弹窗 URL/DOM 均未出现本单 summaryId，则拒绝（节点变更必须有同一流程证据，严禁靠弱线索接管陌生弹窗并覆盖甲单 affairId！）。
+   */
+  const isPreOpenTodoPopupSafeForCase = async (popup: Page): Promise<boolean> => {
+    if (popup.isClosed()) return false;
+    const url = popup.url() || '';
+    const popSum = url.match(/[?&]summaryId=([-\d]+)/i)?.[1] || '';
+    const popAff = url.match(/[?&]affairId=([-\d]+)/i)?.[1] || '';
+    let domSum = popSum;
+    if (!domSum) {
+      for (const f of popup.frames().filter((fr) => !fr.isDetached())) {
+        const fUrl = f.url() || '';
+        const fSum = fUrl.match(/[?&]summaryId=([-\d]+)/i)?.[1] || '';
+        if (fSum) {
+          domSum = fSum;
+          break;
+        }
+        const fromDom = await f
+          .evaluate(() => {
+            const el = document.querySelector<HTMLElement>('[data-summary-id], input[name="summaryId"], input[id="summaryId"]');
+            return (
+              el?.getAttribute('data-summary-id') ||
+              (el instanceof HTMLInputElement ? el.value : '') ||
+              ''
+            ).trim();
+          })
+          .catch(() => '');
+        if (fromDom) {
+          domSum = fromDom;
+          break;
+        }
+      }
+    }
+    if (latestSummaryId && domSum && domSum !== latestSummaryId) {
+      return false;
+    }
+    if (latestAffairId && popAff && popAff !== latestAffairId) {
+      // 若无同一流程 summaryId 证明该新节点确属本流程，拒绝直接接管预打开的异号待办窗！
+      if (!latestSummaryId || domSum !== latestSummaryId) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // 0. 仅检测严格归属本单（完整标题强匹配 + 流程号/节点号无冲突）的打开中回流待办弹窗
   if (strongKeys.length > 0) {
     const openTodoPopup = await ctx.session.findBestWindow({
       urlPatterns: ['openFrom=listPending', 'method=summary', 'todoDeal'],
@@ -2689,14 +2788,14 @@ export async function pollOaApprovalAndExport(
       excludeUrlPatterns: ['newColl', 'templateNewColl', 'printForm.jsp', 'seeyon/main.do'],
       mustMatchAnyContentKeywords: strongKeys,
       rejectConflictingUrlParams: conflictParamArg,
-      contentKeywords: matchKeys.slice(0, 4),
+      contentKeywords: strongKeys.slice(0, 4),
     });
-    if (openTodoPopup && !openTodoPopup.isClosed()) {
+    if (openTodoPopup && !openTodoPopup.isClosed() && (await isPreOpenTodoPopupSafeForCase(openTodoPopup))) {
       const fp = await buildTodoNodeFingerprint(openTodoPopup);
       if (fp) seenTodoNodeFingerprints.add(fp);
       const todoRes = await handleReturnedOaTodoPopup(ctx, openTodoPopup);
-      if (todoRes.affairId) latestAffairId = todoRes.affairId;
-      if (todoRes.summaryId) latestSummaryId = todoRes.summaryId;
+      if ((todoRes.handled || todoRes.needsManual) && todoRes.affairId) latestAffairId = todoRes.affairId;
+      if ((todoRes.handled || todoRes.needsManual) && todoRes.summaryId) latestSummaryId = todoRes.summaryId;
       if (todoRes.addSignDone) latestAddSignDone = true;
       if (todoRes.needsManual) {
         return {
@@ -2729,6 +2828,7 @@ export async function pollOaApprovalAndExport(
     return {
       approved: false,
       routedNextNode: anyRouted,
+      lookupFailed: !anyRouted,
       clearCurrentApprover: anyRouted && !latestApprover,
       oaApprovalState: anyRouted ? 'pending_sync' : 'unknown',
       message: mainRes.message || '未能重连致远 OA 窗口（如需扫码/校验码请先登录）',
@@ -2778,7 +2878,7 @@ export async function pollOaApprovalAndExport(
     }
   }
 
-  // 2. 自动扫描并连续处理 OA 首页「我的工作 → 待办工作」回流条目（支持连续空节点自动连过；每步回读节点指纹，若节点未变化则立即停步转只读查单！）
+  // 2. 自动扫描并连续处理 OA 首页「我的工作 → 待办工作」回流条目（支持连续空节点自动连过；严格完整标题+ID 绑定防串单！）
   let reachedEmptyChainCap = false;
   for (let chainRound = 0; chainRound < 5; chainRound++) {
     if (/seeyon/i.test(oaMain.url() || '')) {
@@ -2787,13 +2887,13 @@ export async function pollOaApprovalAndExport(
       await safeSleep(750);
     }
     await ensureOaMainOnHome(ctx, oaMain);
-    let returnedToInitiator = await hasMatchingTodoInOaMain(oaMain, matchKeys);
+    let returnedToInitiator = await hasMatchingTodoInOaMain(oaMain, todoKeys);
 
     if (!returnedToInitiator) {
       const clickedTodoTab = await ctx.agent.clickByTexts(oaMain, ['待办工作', '待办事项'], { exactOnly: true }).catch(() => false);
       if (clickedTodoTab) {
         await safeSleep(800);
-        returnedToInitiator = await hasMatchingTodoInOaMain(oaMain, matchKeys);
+        returnedToInitiator = await hasMatchingTodoInOaMain(oaMain, todoKeys);
       }
     }
 
@@ -2801,16 +2901,18 @@ export async function pollOaApprovalAndExport(
 
     const todoPopup = await ctx.session.clickAndCaptureTargetWindow(
       oaMain,
-      matchKeys,
+      todoKeys,
       {
         urlPatterns: ['collaboration.do', 'method=summary', 'openFrom=listPending', 'todoDeal'],
         rejectConflictingUrlParams: conflictParamArg,
-        contentKeywords: ['提交', '加签', '处理', '校内请示报告', ...strongKeys],
+        contentKeywords: ['提交', '加签', '处理', '校内请示报告', ...todoKeys],
       },
       7500,
       {
         allowFallbackToSource: false,
-        rowScopeKeys: matchKeys,
+        allowGlobalReuse: false,
+        rowScopeIdHint: latestSummaryId || latestAffairId || undefined,
+        rowScopeKeys: todoKeys,
       }
     );
     if (!todoPopup || todoPopup === oaMain || todoPopup.isClosed()) {
@@ -2826,8 +2928,8 @@ export async function pollOaApprovalAndExport(
     if (nodeFingerprint) seenTodoNodeFingerprints.add(nodeFingerprint);
 
     const todoRes = await handleReturnedOaTodoPopup(ctx, todoPopup);
-    if (todoRes.affairId) latestAffairId = todoRes.affairId;
-    if (todoRes.summaryId) latestSummaryId = todoRes.summaryId;
+    if ((todoRes.handled || todoRes.needsManual) && todoRes.affairId) latestAffairId = todoRes.affairId;
+    if ((todoRes.handled || todoRes.needsManual) && todoRes.summaryId) latestSummaryId = todoRes.summaryId;
     if (todoRes.addSignDone) latestAddSignDone = true;
 
     if (todoRes.needsManual) {
@@ -3356,14 +3458,57 @@ async function scanProcurementListRows(
           return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
         };
         const rows = Array.from(document.querySelectorAll<HTMLElement>('tr, .el-table__row, .ant-table-row, .list-row')).filter(
-          (r) => !r.closest('thead') && isVis(r)
+          (r) => !r.closest('thead') && !(r.querySelectorAll('th').length > 0 && r.querySelectorAll('td').length === 0) && isVis(r)
         );
         return rows
           .map((r) => {
             const rowTxt = (r.innerText || r.textContent || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
             const compactTxt = rowTxt.replace(/\s+/g, '');
-            const trackMatch = rowTxt.match(/\b(20\d{10})\b/);
-            return { rowTxt, compactTxt, trackingNo: trackMatch?.[1] || '' };
+            const cells = Array.from(r.querySelectorAll<HTMLElement>('td, .cell'))
+              .filter((c) => !c.querySelector('td, .cell'))
+              .map((c) => (c.innerText || c.textContent || '').normalize('NFKC').replace(/\s+/g, ' ').trim());
+
+            // 按结构化编号列提取行主追踪号（P0-02：严禁被其他行备注列如「参考原单202609000001」抢占！）
+            let primaryTrackingNo = '';
+            const table = r.closest('table');
+            if (table && cells.length > 0) {
+              const headers = Array.from(table.querySelectorAll<HTMLElement>('thead th, thead td, tr:first-child th')).map(
+                (h) => (h.innerText || h.textContent || '').normalize('NFKC').replace(/\s+/g, '')
+              );
+              const idColIdx = headers.findIndex((h) => /追踪号|申请编号|项目编号|业务编号|流水号|单号|编号/.test(h));
+              if (idColIdx >= 0 && cells[idColIdx]) {
+                const m = cells[idColIdx].match(/\b(20\d{10})\b/);
+                if (m?.[1]) primaryTrackingNo = m[1];
+              }
+            }
+            if (!primaryTrackingNo && cells.length > 0) {
+              for (const cellTxt of cells) {
+                const standalone = cellTxt.match(
+                  /^(?:(?:追踪号|申请编号|项目编号|业务编号|流水号|编号|单号)[:：]?\s*)?(20\d{10})$/
+                );
+                if (standalone?.[1]) {
+                  primaryTrackingNo = standalone[1];
+                  break;
+                }
+              }
+            }
+            if (!primaryTrackingNo) {
+              if (cells.length > 0) {
+                for (const cellTxt of cells) {
+                  if (/备注|说明|参考|原单|关联/.test(cellTxt)) continue;
+                  const m = cellTxt.match(/\b(20\d{10})\b/);
+                  if (m?.[1]) {
+                    primaryTrackingNo = m[1];
+                    break;
+                  }
+                }
+              } else {
+                const trackMatch = rowTxt.match(/\b(20\d{10})\b/);
+                primaryTrackingNo = trackMatch?.[1] || '';
+              }
+            }
+
+            return { rowTxt, compactTxt, trackingNo: primaryTrackingNo };
           })
           .filter((x) => x.compactTxt.length > 0 && x.compactTxt.length <= 900);
       })
@@ -3383,16 +3528,20 @@ async function scanProcurementListRows(
     };
   });
 
-  // 1. 已知追踪号：最高优先级，精确匹配且严格拒绝不同追踪号的同名/同前缀旧行（修复 P2！）
+  // 1. 已知追踪号：最高优先级，仅按结构化主追踪号列精确匹配，严格拒绝备注列提及或其他追踪号行（P0-02）
   if (trackHint) {
-    const exactTrack = allRows.filter((r) => r.trackingNo === trackHint || r.compactTxt.includes(trackHint));
-    if (exactTrack.length > 0) {
+    const exactTrack = allRows.filter((r) => r.trackingNo === trackHint);
+    if (exactTrack.length === 1) {
       return { matchedRow: exactTrack[0], allRows };
+    }
+    if (exactTrack.length > 1) {
+      const exactNameTrack = exactTrack.filter((r) => r.exactFullNameHit);
+      return { matchedRow: exactNameTrack[0] || exactTrack[0], allRows };
     }
     const nameHits = allRows.filter(
       (r) =>
         (fullNameNorm && r.compactTxt.includes(fullNameNorm)) ||
-        (shortNameNorm && shortNameNorm.length >= 4 && r.compactTxt.includes(shortNameNorm))
+        (!fullNameNorm && shortNameNorm && shortNameNorm.length >= 4 && r.compactTxt.includes(shortNameNorm))
     );
     if (nameHits.length > 0 && nameHits.every((r) => r.trackingNo && r.trackingNo !== trackHint)) {
       return { conflictingTrackingNoRejected: true, allRows };
@@ -3400,9 +3549,9 @@ async function scanProcurementListRows(
     return { allRows };
   }
 
-  // 2. 未知追踪号时：优先要求完整项目名称匹配（严禁用前 8 字前缀误撞其他项目！）；若仅短名可用则要求唯一
+  // 2. 未知追踪号时：优先要求完整项目名称匹配（严禁在已有项目全称时退回简称误撞同简称异项目！）；仅在全称缺失时才允许短名且要求唯一
   let candidates = fullNameNorm ? allRows.filter((r) => r.compactTxt.includes(fullNameNorm)) : [];
-  if (candidates.length === 0 && shortNameNorm && shortNameNorm.length >= 4) {
+  if (candidates.length === 0 && !fullNameNorm && shortNameNorm && shortNameNorm.length >= 4) {
     candidates = allRows.filter((r) => r.compactTxt.includes(shortNameNorm));
   }
   if (candidates.length === 0) return { allRows };
@@ -3903,7 +4052,35 @@ export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNo
     return false;
   };
 
-  let submitRes: { ok: boolean; via: string; writeRequestSent?: boolean; reason?: string };
+  // 提交前先行落盘未决提交意图（P0-03 幂等保护：若服务端返回 HTTP 202/超时未回执或进程崩溃，严禁下次重试再次 POST 相同采购申请！）
+  const pendingAttemptId = ctx.attemptId || `proc_${Date.now()}`;
+  const preSubmitPendingRecord: PendingSubmitRecord = {
+    attemptId: pendingAttemptId,
+    submittedAt: new Date().toISOString(),
+    businessKey: ctx.caseData.procurementTrackingNo || ctx.caseData.projectName,
+    reason: '已触发采购申请提交，等待来源系统确认回执',
+  };
+  const preSubmitUrl = page.url();
+  ctx.db.patchCase(ctx.caseData.id, (latest) => ({
+    pendingSubmit: { ...(latest.pendingSubmit || {}), procurement: preSubmitPendingRecord },
+    checkpoint: {
+      stage: 'procurement',
+      subStep: 'pending_submit_verify',
+      lastUrl: preSubmitUrl,
+      portalSystem: 'procurement',
+      retryCount: latest.checkpoint?.retryCount || 1,
+      updatedAt: new Date().toISOString(),
+    },
+  }));
+
+  let submitRes: {
+    ok: boolean;
+    via: string;
+    writeRequestSent?: boolean;
+    writeRejected?: boolean;
+    httpStatus?: number;
+    reason?: string;
+  };
   try {
     submitRes = await actAndVerifyOrRescue(ctx, page, ['提交申请', '确认提交', '提交'], {
       system: 'procurement',
@@ -3920,12 +4097,73 @@ export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNo
     netObs.dispose();
   }
 
+  const clearProcPending = (base?: CaseData['pendingSubmit']): CaseData['pendingSubmit'] => {
+    const next = { ...(base || {}) };
+    delete next.procurement;
+    return next;
+  };
+
   if (!submitRes.ok) {
     const errText = await detectPageValidationError(page);
     const errShot = await captureScreenshot(ctx, page, 'procurement', 'proc_submit_unverified');
+    const writePendingUnconfirmed = Boolean(submitRes.writeRequestSent && !submitRes.writeRejected);
+
+    if (writePendingUnconfirmed) {
+      // HTTP 202 或无明确拒收响应：保留未决提交记录，下次普通推进必须走只读查证，绝不发出第 2 次 POST！
+      const unconfirmedRecord: PendingSubmitRecord = {
+        ...preSubmitPendingRecord,
+        httpStatus: submitRes.httpStatus,
+        reason:
+          submitRes.reason ||
+          `采购提交请求已发出${submitRes.httpStatus ? `（HTTP ${submitRes.httpStatus}）` : ''}，尚未收到来源系统明确业务回执`,
+      };
+      ctx.db.patchCase(ctx.caseData.id, (latest) => ({
+        pendingSubmit: { ...(latest.pendingSubmit || {}), procurement: unconfirmedRecord },
+        procurementStatus: 'unknown',
+      }));
+      const unconfirmedMsg = `采购申请已发出提交请求${submitRes.httpStatus ? `（HTTP ${submitRes.httpStatus}）` : ''}，但尚未收到明确业务回执，已标记为「待确认态」并锁定防重（禁止再次点击提交，下次推进将先只读查证来源系统）。${submitRes.reason ? `（${submitRes.reason}）` : ''}`;
+      return {
+        outcome: 'error',
+        message: unconfirmedMsg,
+        updatedCase: {
+          procurementStatus: 'unknown',
+          pendingSubmit: { ...(ctx.caseData.pendingSubmit || {}), procurement: unconfirmedRecord },
+          checkpoint: {
+            stage: 'procurement',
+            subStep: 'pending_submit_verify',
+            lastUrl: page.isClosed() ? undefined : page.url(),
+            portalSystem: 'procurement',
+            retryCount: ctx.caseData.checkpoint?.retryCount || 1,
+            updatedAt: new Date().toISOString(),
+          },
+          stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'procurement', unconfirmedMsg, {
+            actionType: 'submit',
+            attemptId: pendingAttemptId,
+            evidenceSource: 'procurement_submit_pending_confirm',
+          }),
+        },
+        fillLogs,
+        screenshotPath: errShot,
+      };
+    }
+
+    // 未发出任何写请求，或服务端明确拒收（HTTP 4xx/5xx/业务报错）：清除未决写标记，允许修正后重试
+    const clearedPending = clearProcPending(ctx.caseData.pendingSubmit);
+    ctx.db.patchCase(ctx.caseData.id, (latest) => ({
+      pendingSubmit: clearProcPending(latest.pendingSubmit),
+    }));
+    const failMsg = `采购申请未能通过本次送审结果核验${errText ? `（页面提示：${errText}）` : ''}：未核验到服务端受理回执、新增追踪号或「我的采购项目」新增审核中记录（已排除历史同名旧行、草稿及准备中状态），因此**未将状态标为等领导审批**。${submitRes.reason ? `（${submitRes.reason}）` : ''}`;
     return {
       outcome: 'error',
-      message: `采购申请未能通过本次送审结果核验${errText ? `（页面提示：${errText}）` : ''}：未核验到服务端受理回执、新增追踪号或「我的采购项目」新增审核中记录（已排除历史同名旧行、草稿及准备中状态），因此**未将状态标为等领导审批**。${submitRes.reason ? `（${submitRes.reason}）` : ''}`,
+      message: failMsg,
+      updatedCase: {
+        pendingSubmit: clearedPending,
+        stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'procurement', failMsg, {
+          actionType: 'submit',
+          attemptId: pendingAttemptId,
+          evidenceSource: 'procurement_submit_unverified',
+        }),
+      },
       fillLogs,
       screenshotPath: errShot,
       teachContext: {
@@ -3949,6 +4187,7 @@ export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNo
       procurementSubmitDate: formatBeijingDate(),
       procurementStatus: detectedProcStatus,
       procurementArchiveState: ctx.caseData.procurementArchiveState || 'none',
+      pendingSubmit: clearProcPending(ctx.caseData.pendingSubmit),
       lastPollAt: new Date().toISOString(),
       lastPollSummary: finalVerifyNote,
       stageVerification: buildVerificationPatch(ctx.caseData.stageVerification, 'procurement', finalVerifyNote, {
@@ -3971,6 +4210,8 @@ export async function runProcurementPlaybook(ctx: PlaybookContext, forceSubmitNo
 export interface ProcurementPollResult {
   approved: boolean;
   pdfExportFailed?: boolean;
+  /** 查单入口失败或未能读取采购列表（P0-01：查单失败时必须中止，严禁落入补发流程！） */
+  lookupFailed?: boolean;
   rejected?: boolean;
   withdrawn?: boolean;
   ambiguous?: boolean;
@@ -3984,12 +4225,17 @@ export interface ProcurementPollResult {
 }
 
 /**
- * 100% 只读核验采购管理系统「我的采购项目」真实审批状态（不提交、不新建、不误撞同名旧行）
+ * 100% 只读核验采购管理系统「我的采购项目」真实审批状态（不提交、不新建、不误撞同名旧行；入口不可达明确标 lookupFailed）
  */
 export async function verifyProcurementStatusReadOnly(ctx: PlaybookContext): Promise<ProcurementPollResult> {
   const openRes = await ctx.session.openSystem('procurement');
   if (!openRes.ok || !openRes.page) {
-    return { approved: false, procurementStatus: 'unknown', message: openRes.message };
+    return {
+      approved: false,
+      lookupFailed: true,
+      procurementStatus: 'unknown',
+      message: openRes.message || '查单失败：采购管理系统入口不可用',
+    };
   }
   const page = openRes.page;
   await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {});
@@ -4016,6 +4262,14 @@ export async function verifyProcurementStatusReadOnly(ctx: PlaybookContext): Pro
     };
   }
   if (!scan.matchedRow) {
+    if (scan.allRows.length === 0 && (await isProcurementApplyFormPage(page))) {
+      return {
+        approved: false,
+        lookupFailed: true,
+        procurementStatus: 'unknown',
+        message: '查单未完成：当前停留在采购申请填报表单页而非「我的采购项目」列表，无法确认来源系统是否已生成记录（禁止据此补发）。',
+      };
+    }
     return {
       approved: false,
       procurementStatus: ctx.caseData.procurementTrackingNo ? 'unknown' : 'not_submitted',
@@ -4071,19 +4325,25 @@ export async function verifyProcurementStatusReadOnly(ctx: PlaybookContext): Pro
 }
 
 /**
- * 100% 只读巡检采购状态并仅对严格匹配的本单已通过行执行行内打印导出（修复 P2 跨单与列表页误归档！）
+ * 100% 只读巡检采购状态并仅对严格匹配的本单已通过行执行行内打印导出（P0-01 只读禁写 + P0-02 跨单隔离！）
  */
 export async function pollProcurementApprovalAndExport(
-  ctx: PlaybookContext
+  ctx: PlaybookContext,
+  options?: { readOnly?: boolean }
 ): Promise<ProcurementPollResult> {
   const openRes = await ctx.session.openSystem('procurement');
   if (!openRes.ok || !openRes.page) {
-    return { approved: false, procurementStatus: 'unknown', message: openRes.message };
+    return {
+      approved: false,
+      lookupFailed: true,
+      procurementStatus: 'unknown',
+      message: openRes.message || '查单失败：采购管理系统入口不可用',
+    };
   }
   const page = openRes.page;
   await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {});
 
-  const fullProjName = (ctx.caseData.projectName || ctx.caseData.shortName || '').normalize('NFKC').trim();
+  const fullProjName = (ctx.caseData.projectName || '').normalize('NFKC').trim();
   const trackHint = (ctx.caseData.procurementTrackingNo || '').trim();
 
   const scan = await scanProcurementListRows(page, ctx.caseData.projectName, ctx.caseData.shortName, trackHint);
@@ -4149,8 +4409,12 @@ export async function pollProcurementApprovalAndExport(
     };
   }
 
-  // 严格限定在命中本单的行内点击「打印申请表 / 打印采购申请表 / 打印单据 / 打印」，严禁无条件回退到列表页导出！
-  const rowScopeKeys = [fullProjName, ctx.caseData.shortName].filter((s) => s && s.length >= 4);
+  // 严格限定在命中本单的行内点击「打印申请表 / 打印采购申请表 / 打印单据 / 打印」，严禁无条件回退到列表页或无关全局窗口！
+  const rowScopeKeys = fullProjName
+    ? [fullProjName]
+    : ctx.caseData.shortName && ctx.caseData.shortName.length >= 4
+      ? [ctx.caseData.shortName.normalize('NFKC').trim()]
+      : [];
   let printPage = await ctx.session.clickAndCaptureTargetWindow(
     page,
     ['打印申请表', '打印采购申请表', '打印单据', '打印'],
@@ -4163,12 +4427,13 @@ export async function pollProcurementApprovalAndExport(
     4500,
     {
       allowFallbackToSource: false,
+      allowGlobalReuse: false,
       rowScopeIdHint: resolvedTrack,
       rowScopeKeys,
     }
   );
 
-  if (!printPage && !page.isClosed()) {
+  if (!options?.readOnly && !printPage && !page.isClosed()) {
     const prePages = new Set(page.context().pages());
     const rescuePrint = await ctx.agent.rescueOrReplayUi({
       page,
@@ -4211,10 +4476,10 @@ export async function pollProcurementApprovalAndExport(
     };
   }
 
-  const requiredKeywordGroups: string[][] = [rowScopeKeys];
+  const requiredKeywordGroups: string[][] = rowScopeKeys.length > 0 ? [rowScopeKeys] : [];
   requiredKeywordGroups.push(['采购申请表', '采购申请', '申请表']);
   const exportRes = await ctx.session.exportVerifiedPdf(printPage, {
-    expectedKeywords: [fullProjName, '采购', '申请表'],
+    expectedKeywords: [fullProjName || ctx.caseData.shortName, '采购', '申请表'].filter(Boolean),
     requiredKeywordGroups,
     forbiddenPatterns: [/我的采购项目.*发起采购申请/, /抱歉，没有找到相关的数据/],
     minTextLength: 10,
@@ -4236,6 +4501,26 @@ export async function pollProcurementApprovalAndExport(
     };
   }
 
+  // 若打印出的 PDF 含其他采购追踪号且不含本单追踪号，判定错单拦截（P0-02）
+  if (resolvedTrack) {
+    const fullPdf = await extractPdfText(exportRes.buffer).catch(() => ({ ok: false, pageCount: 0, text: '' }));
+    const pdfSample = (fullPdf.text || exportRes.validation.textPreview || '').normalize('NFKC');
+    const pdfTracks = Array.from(new Set([...pdfSample.matchAll(/\b(20\d{10})\b/g)].map((m) => m[1])));
+    if (pdfTracks.length > 0 && !pdfTracks.includes(resolvedTrack)) {
+      const errShot = await captureScreenshot(ctx, printPage, 'procurement', 'proc_pdf_wrong_track');
+      if (printPage !== page) await printPage.close().catch(() => {});
+      return {
+        approved: false,
+        pdfExportFailed: true,
+        procurementStatus: 'approved',
+        procurementArchiveState: 'failed',
+        trackingNo: resolvedTrack,
+        screenshotPath: errShot,
+        message: `采购审批单 PDF 追踪号冲突：期望 ${resolvedTrack}，实际出现 ${pdfTracks.join('、')}，已拦截错单归档`,
+      };
+    }
+  }
+
   if (printPage !== page) await printPage.close().catch(() => {});
 
   const verifiedSummary = `已核验：采购审批已通过${resolvedTrack ? `（追踪号 ${resolvedTrack}）` : ''}，《采购申请表.pdf》正文质检通过（${exportRes.validation.pageCount}页/${exportRes.validation.textLength}字）`;
@@ -4255,7 +4540,7 @@ export async function pollProcurementApprovalAndExport(
 }
 
 export async function reexportProcurementPdfReadOnly(ctx: PlaybookContext): Promise<ProcurementPollResult> {
-  return pollProcurementApprovalAndExport(ctx);
+  return pollProcurementApprovalAndExport(ctx, { readOnly: true });
 }
 
 /**
@@ -4353,20 +4638,40 @@ export async function runAssetPlaybook(ctx: PlaybookContext, forceSubmitNow = fa
     ...ctx.plan.assetBuckets.consumable.map((it) => ({ item: it, bucket: 'consumable' as const })),
   ];
 
-  const completedItems = [...(ctx.caseData.assetCompletedItems || [])];
-  const completedKeys = new Set(completedItems.map((x) => x.itemKey));
+  const completedItems: AssetCompletedItemRecord[] = [...(ctx.caseData.assetCompletedItems || [])];
   const entryNos = new Set<string>([
     ...ctx.caseData.assetEntryNos,
-    ...completedItems.map((x) => x.entryNo).filter((n): n is string => Boolean(n)),
+    ...completedItems.map((x) => x.entryNo).filter((n): n is string => Boolean(n && /^(?:DJ|DD|CR)\d{8,12}$/.test(n))),
   ]);
+
+  const persistAssetCheckpoint = (rec: AssetCompletedItemRecord) => {
+    const existingIdx = completedItems.findIndex((x) => x.itemKey === rec.itemKey);
+    if (existingIdx >= 0) completedItems[existingIdx] = rec;
+    else completedItems.push(rec);
+    if (rec.entryNo) entryNos.add(rec.entryNo);
+    ctx.db.patchCase(ctx.caseData.id, (latest) => {
+      const mergedNos = Array.from(new Set([...(latest.assetEntryNos || []), ...Array.from(entryNos)]));
+      const existingDone = latest.assetCompletedItems || [];
+      const mergedDone = existingDone.some((d) => d.itemKey === rec.itemKey)
+        ? existingDone.map((d) => (d.itemKey === rec.itemKey ? rec : d))
+        : [...existingDone, rec];
+      return {
+        assetEntryNos: mergedNos,
+        assetCompletedItems: mergedDone,
+      };
+    });
+  };
 
   let lastArchiveVersion: number | undefined;
   for (let idx = 0; idx < allGoods.length; idx++) {
     const { item, bucket } = allGoods[idx];
     const itemKey = item.id || `${bucket}_${idx + 1}_${item.name}`;
 
-    // 断点防重复提交：已完成入库并归档的明细条目直接跳过！
-    if (completedKeys.has(itemKey)) {
+    const existingRec = completedItems.find((x) => x.itemKey === itemKey);
+    // 断点防重复提交（P0-07）：
+    // 1) 已完成入库且已归档（archived !== false）：完全跳过；
+    // 2) 已获真实入库单号但 PDF 归档失败（archived === false）：严禁重复填报与再次提交入库，直接进入凭证 PDF 重抓归档！
+    if (existingRec && existingRec.archived !== false) {
       ctx.log('info', 'script', `资产明细「${item.name}」已在前序断点完成入库与归档，自动跳过防重复提交`);
       continue;
     }
@@ -4384,241 +4689,299 @@ export async function runAssetPlaybook(ctx: PlaybookContext, forceSubmitNow = fa
                 ? '图书和档案'
                 : '设备';
 
-    // 闸门一：若尚未进入资产登记表单，点击对应分类入口并核验是否出现登记表单
-    if (!(await isAssetFormVisible(page))) {
-      const openTabRes = await actAndVerifyOrRescue(ctx, page, [tabName, '资产登记', '新增'], {
+    const subtotal = Math.round(item.unitPrice * item.quantity * 100) / 100;
+    let thisItemEntryNo = '';
+
+    if (existingRec && existingRec.archived === false && /^(?:DJ|DD|CR)\d{8,12}$/.test(existingRec.entryNo)) {
+      thisItemEntryNo = existingRec.entryNo;
+      ctx.log(
+        'info',
+        'script',
+        `资产明细「${item.name}」（入库单号 ${thisItemEntryNo}）业务入库已成功，本次重试仅重抓入库单 PDF 凭证，严禁重复提交入库！`
+      );
+    } else {
+      // 闸门一：若尚未进入资产登记表单，点击对应分类入口并核验是否出现登记表单
+      if (!(await isAssetFormVisible(page))) {
+        const openTabRes = await actAndVerifyOrRescue(ctx, page, [tabName, '资产登记', '新增'], {
+          system: 'asset',
+          intentKey: `asset.open_tab_${bucket}`,
+          intentLabel: `普诺迪资产进入「${tabName}」登记`,
+          goalDescription: `在普诺迪资产系统中点击「${tabName}」或「资产登记 / 新增」按钮，打开包含「资产名称 / 单价 / 发票号」的资产登记表单。`,
+          verify: isAssetFormVisible,
+        });
+        if (!openTabRes.ok) {
+          const errShot = await captureScreenshot(ctx, page, 'asset', 'asset_form_missing');
+          return {
+            outcome: 'error',
+            message: `未能进入普诺迪资产系统「${tabName}」新增登记表单（${openTabRes.reason || '页面未出现资产登记表单'}），已停止执行。`,
+            updatedCase: {
+              assetEntryNos: Array.from(entryNos),
+              assetCompletedItems: completedItems,
+            },
+            fillLogs,
+            screenshotPath: errShot,
+            teachContext: {
+              system: 'asset',
+              intentKey: `asset.open_tab_${bucket}`,
+              intentLabel: `普诺迪资产进入「${tabName}」登记`,
+            },
+          };
+        }
+        await safeSleep(250);
+      }
+
+      const pairs: [string, string[], string, { excludeKeywords?: string[]; onlyIfEmpty?: boolean }?][] = [
+        ['*台件/*批量', ['台件', '批量', '数量'], String(item.quantity)],
+        ['*资产名称', ['资产名称', '耗材名称'], item.name],
+        ['*单价(元)', ['单价(元)', '单价'], String(item.unitPrice)],
+        ['*金额(元)', ['金额(元)', '金额'], String(subtotal), { excludeKeywords: ['单价', '合同'] }],
+        ['*品牌', ['品牌'], item.brand || '*'],
+        ['*规格/型号', ['规格/型号', '规格型号', '型号/规格'], item.spec || '/'],
+        // 明确不填销售商/电话
+        ['*厂家/*开发方', ['厂家', '开发方'], inv?.sellerName || ctx.caseData.supplierName, { excludeKeywords: ['销售商', '电话'] }],
+        ['*取得日期', ['取得日期'], inv?.issueDate || ctx.caseData.deliveryDate],
+        ['*保修期限', ['保修期限', '保修日期'], inv?.issueDate ? calcWarrantyDate(inv.issueDate) : ''],
+        ['*发票号', ['发票号'], inv?.invoiceNumber || ''],
+        ['*经手人', ['经手人'], ctx.caseData.applicantName || ctx.memory.applicantName, { excludeKeywords: ['电话'] }],
+        ['*是否有合同', ['是否有合同'], ctx.plan.needContract ? '是' : '否'],
+        ['备注', ['备注'], ctx.caseData.projectName],
+        ['*使用单位', ['使用单位'], ctx.memory.assetPrefs.useDept, { onlyIfEmpty: true }],
+        ['*存放地', ['存放地'], ctx.memory.assetPrefs.storageLocation, { onlyIfEmpty: true }],
+        ['*使用人', ['使用人', '管理人'], ctx.memory.assetPrefs.userName || ctx.caseData.applicantName, { onlyIfEmpty: true, excludeKeywords: ['电话', '单位'] }],
+      ];
+
+      let itemFilledCount = 0;
+      for (const [label, candidates, val, opts] of pairs) {
+        if (!val) continue;
+        const r = await ctx.agent.fillByLabels(page, candidates, val, opts);
+        if (r.ok) itemFilledCount++;
+        fillLogs.push({ label: `${item.name}-${label}`, value: val, status: r.ok ? 'filled' : 'skipped', confidence: 'high', track: 'script', reason: r.reason });
+      }
+
+      // 发票图片直接上传电子发票 PDF 文档
+      if (invoiceAtt) {
+        await ctx.agent.uploadFiles(page, [invoiceAtt.localPath], '发票');
+      }
+      if (bucket === 'fixed') {
+        if (signedAccAtt) await ctx.agent.uploadFiles(page, [signedAccAtt.localPath], '验收');
+        if (photoAtts.length > 0) await ctx.agent.uploadFiles(page, photoAtts.map((p) => p.localPath), '实物');
+      }
+
+      const aiRes = await ctx.agent.fillRemainingFieldsWithAiAndExperience({
+        page,
         system: 'asset',
-        intentKey: `asset.open_tab_${bucket}`,
-        intentLabel: `普诺迪资产进入「${tabName}」登记`,
-        goalDescription: `在普诺迪资产系统中点击「${tabName}」或「资产登记 / 新增」按钮，打开包含「资产名称 / 单价 / 发票号」的资产登记表单。`,
-        verify: isAssetFormVisible,
+        stage: 'asset',
+        caseData: ctx.caseData,
+        memoryProfile: ctx.memory,
+        learnedRules: ctx.learnedRules,
       });
-      if (!openTabRes.ok) {
-        const errShot = await captureScreenshot(ctx, page, 'asset', 'asset_form_missing');
+      fillLogs.push(...aiRes.logs);
+
+      if (aiRes.questionsForUser.length > 0) {
+        const shot = await captureScreenshot(ctx, page, 'asset', 'asset_need_input');
         return {
-          outcome: 'error',
-          message: `未能进入普诺迪资产系统「${tabName}」新增登记表单（${openTabRes.reason || '页面未出现资产登记表单'}），已停止执行。`,
+          outcome: 'needs_input',
+          message: `资产「${item.name}」登记页存在必填项需补充`,
           updatedCase: {
             assetEntryNos: Array.from(entryNos),
             assetCompletedItems: completedItems,
           },
           fillLogs,
-          screenshotPath: errShot,
-          teachContext: {
-            system: 'asset',
-            intentKey: `asset.open_tab_${bucket}`,
-            intentLabel: `普诺迪资产进入「${tabName}」登记`,
+          screenshotPath: shot,
+          pendingInteraction: {
+            id: `int_asset_${Date.now()}`,
+            caseId: ctx.caseData.id,
+            kind: 'missing_field',
+            stage: 'asset',
+            title: `资产登记需补充信息（${item.name}）`,
+            description: '请补充以下信息后机器人将继续完成入库：',
+            questions: aiRes.questionsForUser,
+            createdAt: new Date().toISOString(),
           },
         };
       }
-      await safeSleep(250);
-    }
 
-    const subtotal = Math.round(item.unitPrice * item.quantity * 100) / 100;
-    const pairs: [string, string[], string, { excludeKeywords?: string[]; onlyIfEmpty?: boolean }?][] = [
-      ['*台件/*批量', ['台件', '批量', '数量'], String(item.quantity)],
-      ['*资产名称', ['资产名称', '耗材名称'], item.name],
-      ['*单价(元)', ['单价(元)', '单价'], String(item.unitPrice)],
-      ['*金额(元)', ['金额(元)', '金额'], String(subtotal), { excludeKeywords: ['单价', '合同'] }],
-      ['*品牌', ['品牌'], item.brand || '*'],
-      ['*规格/型号', ['规格/型号', '规格型号', '型号/规格'], item.spec || '/'],
-      // 明确不填销售商/电话
-      ['*厂家/*开发方', ['厂家', '开发方'], inv?.sellerName || ctx.caseData.supplierName, { excludeKeywords: ['销售商', '电话'] }],
-      ['*取得日期', ['取得日期'], inv?.issueDate || ctx.caseData.deliveryDate],
-      ['*保修期限', ['保修期限', '保修日期'], inv?.issueDate ? calcWarrantyDate(inv.issueDate) : ''],
-      ['*发票号', ['发票号'], inv?.invoiceNumber || ''],
-      ['*经手人', ['经手人'], ctx.caseData.applicantName || ctx.memory.applicantName, { excludeKeywords: ['电话'] }],
-      ['*是否有合同', ['是否有合同'], ctx.plan.needContract ? '是' : '否'],
-      ['备注', ['备注'], ctx.caseData.projectName],
-      ['*使用单位', ['使用单位'], ctx.memory.assetPrefs.useDept, { onlyIfEmpty: true }],
-      ['*存放地', ['存放地'], ctx.memory.assetPrefs.storageLocation, { onlyIfEmpty: true }],
-      ['*使用人', ['使用人', '管理人'], ctx.memory.assetPrefs.userName || ctx.caseData.applicantName, { onlyIfEmpty: true, excludeKeywords: ['电话', '单位'] }],
-    ];
-
-    let itemFilledCount = 0;
-    for (const [label, candidates, val, opts] of pairs) {
-      if (!val) continue;
-      const r = await ctx.agent.fillByLabels(page, candidates, val, opts);
-      if (r.ok) itemFilledCount++;
-      fillLogs.push({ label: `${item.name}-${label}`, value: val, status: r.ok ? 'filled' : 'skipped', confidence: 'high', track: 'script', reason: r.reason });
-    }
-
-    // 发票图片直接上传电子发票 PDF 文档
-    if (invoiceAtt) {
-      await ctx.agent.uploadFiles(page, [invoiceAtt.localPath], '发票');
-    }
-    if (bucket === 'fixed') {
-      if (signedAccAtt) await ctx.agent.uploadFiles(page, [signedAccAtt.localPath], '验收');
-      if (photoAtts.length > 0) await ctx.agent.uploadFiles(page, photoAtts.map((p) => p.localPath), '实物');
-    }
-
-    const aiRes = await ctx.agent.fillRemainingFieldsWithAiAndExperience({
-      page,
-      system: 'asset',
-      stage: 'asset',
-      caseData: ctx.caseData,
-      memoryProfile: ctx.memory,
-      learnedRules: ctx.learnedRules,
-    });
-    fillLogs.push(...aiRes.logs);
-
-    if (aiRes.questionsForUser.length > 0) {
-      const shot = await captureScreenshot(ctx, page, 'asset', 'asset_need_input');
-      return {
-        outcome: 'needs_input',
-        message: `资产「${item.name}」登记页存在必填项需补充`,
-        updatedCase: {
-          assetEntryNos: Array.from(entryNos),
-          assetCompletedItems: completedItems,
-        },
-        fillLogs,
-        screenshotPath: shot,
-        pendingInteraction: {
-          id: `int_asset_${Date.now()}`,
-          caseId: ctx.caseData.id,
-          kind: 'missing_field',
-          stage: 'asset',
-          title: `资产登记需补充信息（${item.name}）`,
-          description: '请补充以下信息后机器人将继续完成入库：',
-          questions: aiRes.questionsForUser,
-          createdAt: new Date().toISOString(),
-        },
-      };
-    }
-
-    if (itemFilledCount < 2) {
-      const shot = await captureScreenshot(ctx, page, 'asset', 'asset_fill_insufficient');
-      return {
-        outcome: 'error',
-        message: `资产「${item.name}」实际填报字段过少（仅 ${itemFilledCount} 项），疑似未正确定位资产表单，已阻断提交。`,
-        updatedCase: {
-          assetEntryNos: Array.from(entryNos),
-          assetCompletedItems: completedItems,
-        },
-        fillLogs,
-        screenshotPath: shot,
-      };
-    }
-
-    // 闸门三：必须显式获得提交许可（L3 未确认时必须返回确认卡，严禁跳过提交却继续归档并返回完成！修复 A1）
-    const canSilentAsset =
-      forceSubmitNow || shouldSilentSubmit(ctx.submitPolicy, 'asset', ctx.plan, fillLogs, [], { minFilledCount: 2 });
-    if (!canSilentAsset) {
-      const confirmShot = await captureScreenshot(ctx, page, 'asset', 'asset_confirm');
-      return {
-        outcome: 'needs_submit_confirm',
-        message: `资产「${item.name}」（第 ${idx + 1}/${allGoods.length} 项）登记表已填好，请核对后确认提交入库`,
-        updatedCase: {
-          assetEntryNos: Array.from(entryNos),
-          assetCompletedItems: completedItems,
-        },
-        fillLogs,
-        screenshotPath: confirmShot,
-        pendingInteraction: {
-          id: `sub_asset_${Date.now()}`,
-          caseId: ctx.caseData.id,
-          kind: 'submit_confirm',
-          stage: 'asset',
-          title: `核对普诺迪资产入库并提交（${item.name}）`,
-          description: `当前提交策略为 ${ctx.submitPolicy}，核对信息无误后请点击「确认提交」完成本次入库（已完成 ${completedItems.length}/${allGoods.length} 项）。`,
-          submitSummary: {
-            stageLabel: `环节四：普诺迪资产入库（${tabName}）`,
-            riskLevel: ctx.submitPolicy,
-            keyFields: [
-              { label: '资产分类', value: tabName, confidence: 'high' },
-              { label: '资产名称', value: item.name, confidence: 'high' },
-              { label: '数量与金额', value: `${item.quantity} ${item.unit || '件'} · ¥${subtotal.toFixed(2)}`, confidence: 'high' },
-              { label: '发票号码', value: inv?.invoiceNumber || '未填', confidence: inv?.invoiceNumber ? 'high' : 'medium' },
-            ],
-            attachments: [invoiceAtt?.fileName, signedAccAtt?.fileName].filter((s): s is string => Boolean(s)),
-            screenshotPath: confirmShot,
+      if (itemFilledCount < 2) {
+        const shot = await captureScreenshot(ctx, page, 'asset', 'asset_fill_insufficient');
+        return {
+          outcome: 'error',
+          message: `资产「${item.name}」实际填报字段过少（仅 ${itemFilledCount} 项），疑似未正确定位资产表单，已阻断提交。`,
+          updatedCase: {
+            assetEntryNos: Array.from(entryNos),
+            assetCompletedItems: completedItems,
           },
-          createdAt: new Date().toISOString(),
-        },
-      };
-    }
+          fillLogs,
+          screenshotPath: shot,
+        };
+      }
 
-    // 提交前快照与写请求监听：要求提交后产生本单新入库单号（绝不把静态「入库单号」文字标签当成已入库！）
-    const beforeState = await collectAssetPageState(page);
-    const beforeNoSet = new Set(beforeState.entryNos);
-    const assetNetObs = attachWriteResponseObserver(page);
-    let submitAssetRes: { ok: boolean; reason?: string };
-    try {
-      submitAssetRes = await actAndVerifyOrRescue(ctx, page, ['提交入库', '提交审核', '保存并提交', '提交'], {
-        system: 'asset',
-        intentKey: 'asset.submit',
-        intentLabel: '普诺迪资产提交入库',
-        goalDescription: '点击普诺迪资产登记页的「提交入库 / 提交审核 / 保存并提交」按钮完成当前物资入库。',
-        clickOptions: { interactiveOnly: true },
-        isWriteAction: true,
-        verify: async (p) => {
-          if (p.isClosed()) return assetNetObs.failedWriteResponses.length === 0;
-          if (await detectPageValidationError(p)) return false;
-          if (
-            assetNetObs.anyWriteRequested &&
-            assetNetObs.okWriteResponses.length === 0 &&
-            assetNetObs.failedWriteResponses.length === 0
-          ) {
-            await safeSleep(250);
-          }
-          if (assetNetObs.failedWriteResponses.length > 0) return false;
-          const afterState = await collectAssetPageState(p);
-          const newNos = afterState.entryNos.filter((n) => !beforeNoSet.has(n));
-          if (newNos.length > 0) return true;
-          const receiptPhrases = ['提交成功', '保存成功', '登记成功', '入库成功', '已入库'];
-          const hasNewReceipt = receiptPhrases.some(
-            (kw) => afterState.text.includes(kw) && !beforeState.text.includes(kw)
-          );
-          return assetNetObs.okWriteResponses.length > 0 && hasNewReceipt;
-        },
-      });
-    } finally {
-      assetNetObs.dispose();
-    }
+      // 闸门三：必须显式获得提交许可（L3 未确认时必须返回确认卡，严禁跳过提交却继续归档并返回完成！修复 A1）
+      const canSilentAsset =
+        forceSubmitNow || shouldSilentSubmit(ctx.submitPolicy, 'asset', ctx.plan, fillLogs, [], { minFilledCount: 2 });
+      if (!canSilentAsset) {
+        const confirmShot = await captureScreenshot(ctx, page, 'asset', 'asset_confirm');
+        return {
+          outcome: 'needs_submit_confirm',
+          message: `资产「${item.name}」（第 ${idx + 1}/${allGoods.length} 项）登记表已填好，请核对后确认提交入库`,
+          updatedCase: {
+            assetEntryNos: Array.from(entryNos),
+            assetCompletedItems: completedItems,
+          },
+          fillLogs,
+          screenshotPath: confirmShot,
+          pendingInteraction: {
+            id: `sub_asset_${Date.now()}`,
+            caseId: ctx.caseData.id,
+            kind: 'submit_confirm',
+            stage: 'asset',
+            title: `核对普诺迪资产入库并提交（${item.name}）`,
+            description: `当前提交策略为 ${ctx.submitPolicy}，核对信息无误后请点击「确认提交」完成本次入库（已完成 ${completedItems.filter((x) => x.archived !== false).length}/${allGoods.length} 项）。`,
+            submitSummary: {
+              stageLabel: `环节四：普诺迪资产入库（${tabName}）`,
+              riskLevel: ctx.submitPolicy,
+              keyFields: [
+                { label: '资产分类', value: tabName, confidence: 'high' },
+                { label: '资产名称', value: item.name, confidence: 'high' },
+                { label: '数量与金额', value: `${item.quantity} ${item.unit || '件'} · ¥${subtotal.toFixed(2)}`, confidence: 'high' },
+                { label: '发票号码', value: inv?.invoiceNumber || '未填', confidence: inv?.invoiceNumber ? 'high' : 'medium' },
+              ],
+              attachments: [invoiceAtt?.fileName, signedAccAtt?.fileName].filter((s): s is string => Boolean(s)),
+              screenshotPath: confirmShot,
+            },
+            createdAt: new Date().toISOString(),
+          },
+        };
+      }
 
-    if (!submitAssetRes.ok) {
-      const errShot = await captureScreenshot(ctx, page, 'asset', 'asset_submit_failed');
-      return {
-        outcome: 'error',
-        message: `普诺迪资产「${item.name}」未能通过提交入库核验（${submitAssetRes.reason || '未检测到新生成的入库单号或有效提交回执'}），未将资产入库标为已完成。`,
-        updatedCase: {
-          assetEntryNos: Array.from(entryNos),
-          assetCompletedItems: completedItems,
-        },
-        fillLogs,
-        screenshotPath: errShot,
-        teachContext: {
+      // 提交前快照与写请求监听（P0-07：严格要求本次提交生成真实新入库单号 DJ/DD/CR...，绝不凭“保存成功”草稿判完成，绝不合成占位编号！）
+      const beforeState = await collectAssetPageState(page);
+      const beforeNoSet = new Set(beforeState.entryNos);
+      const assetNetObs = attachWriteResponseObserver(page);
+      let submitAssetRes: { ok: boolean; reason?: string };
+      try {
+        submitAssetRes = await actAndVerifyOrRescue(ctx, page, ['提交入库', '提交审核', '保存并提交', '提交'], {
           system: 'asset',
           intentKey: 'asset.submit',
           intentLabel: '普诺迪资产提交入库',
-        },
+          goalDescription: '点击普诺迪资产登记页的「提交入库 / 提交审核 / 保存并提交」按钮完成当前物资入库。',
+          clickOptions: { interactiveOnly: true },
+          isWriteAction: true,
+          verify: async (p) => {
+            if (p.isClosed()) return false;
+            if (await detectPageValidationError(p)) return false;
+            if (
+              assetNetObs.anyWriteRequested &&
+              assetNetObs.okWriteResponses.length === 0 &&
+              assetNetObs.failedWriteResponses.length === 0
+            ) {
+              await safeSleep(250);
+            }
+            if (assetNetObs.failedWriteResponses.length > 0) return false;
+            const afterState = await collectAssetPageState(p);
+            const newNos = afterState.entryNos.filter((n) => !beforeNoSet.has(n) && !entryNos.has(n));
+            return newNos.length > 0;
+          },
+        });
+      } finally {
+        assetNetObs.dispose();
+      }
+
+      if (!submitAssetRes.ok) {
+        const errShot = await captureScreenshot(ctx, page, 'asset', 'asset_submit_failed');
+        const failMsg = `普诺迪资产「${item.name}」未能通过提交入库核验（${submitAssetRes.reason || '未检测到真实新生成的资产入库单号，草稿保存不得判完成'}），未将资产入库标为已完成。`;
+        return {
+          outcome: 'error',
+          message: failMsg,
+          updatedCase: {
+            assetEntryNos: Array.from(entryNos),
+            assetCompletedItems: completedItems,
+            stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'asset', failMsg, {
+              actionType: 'submit',
+              attemptId: ctx.attemptId,
+              evidenceSource: 'asset_entry_receipt_missing',
+            }),
+          },
+          fillLogs,
+          screenshotPath: errShot,
+          teachContext: {
+            system: 'asset',
+            intentKey: 'asset.submit',
+            intentLabel: '普诺迪资产提交入库',
+          },
+        };
+      }
+      await safeSleep(350);
+
+      const postState = await collectAssetPageState(page);
+      const newItemNos = postState.entryNos.filter((n) => !beforeNoSet.has(n) && !entryNos.has(n));
+      thisItemEntryNo = newItemNos[0] || '';
+      if (!thisItemEntryNo || !/^(?:DJ|DD|CR)\d{8,12}$/.test(thisItemEntryNo)) {
+        const errShot = await captureScreenshot(ctx, page, 'asset', 'asset_entryno_missing');
+        const missingNoMsg = `普诺迪资产「${item.name}」提交后未能采集到真实业务入库单号（DJ/DD/CR...），严禁以合成占位编号冒充凭证，已中止归档。`;
+        return {
+          outcome: 'error',
+          message: missingNoMsg,
+          updatedCase: {
+            assetEntryNos: Array.from(entryNos),
+            assetCompletedItems: completedItems,
+            stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'asset', missingNoMsg, {
+              actionType: 'submit',
+              attemptId: ctx.attemptId,
+              evidenceSource: 'asset_entryno_missing',
+            }),
+          },
+          fillLogs,
+          screenshotPath: errShot,
+        };
+      }
+
+      // 断点一（独立落盘业务提交成功）：在导出 PDF 前即先落盘真实单号与 archived=false，
+      // 即使后续 PDF 导出失败，重试也绝不会再次提交同一件资产入库！（P0-07）
+      const submittedRecord: AssetCompletedItemRecord = {
+        itemKey,
+        itemName: item.name,
+        bucket,
+        entryNo: thisItemEntryNo,
+        amount: subtotal,
+        archived: false,
+        verifiedAt: new Date().toISOString(),
       };
+      persistAssetCheckpoint(submittedRecord);
     }
-    await safeSleep(350);
 
-    const postState = await collectAssetPageState(page);
-    const newItemNos = postState.entryNos.filter((n) => !beforeNoSet.has(n));
-    const thisItemEntryNo = newItemNos[0] || postState.entryNos.find((n) => !entryNos.has(n)) || '';
-    newItemNos.forEach((n) => entryNos.add(n));
-    if (thisItemEntryNo) entryNos.add(thisItemEntryNo);
-
-    // 静默导出对应类别的入库单 PDF（带质检门禁，绝不归档灰屏/空白页；按单号/明细索引独立命名防多件同类资产互相覆盖）
+    // 断点二（凭证 PDF 质检与归档）：失败时保留已入库真实单号及 archived=false 断点，重试仅补抓 PDF！
     const expectedKws = [thisItemEntryNo, item.name.slice(0, 4), '入库', '资产', '低值', '易耗', '登记'].filter(Boolean);
     const exportAssetPdf = await ctx.session.exportVerifiedPdf(page, {
       expectedKeywords: expectedKws,
-      requiredKeywordGroups: [thisItemEntryNo ? [thisItemEntryNo] : [item.name.slice(0, 4), '入库', '资产', '低值', '易耗']],
+      requiredKeywordGroups: [[thisItemEntryNo]],
       minTextLength: 10,
       docLabel: `《${tabName}入库单.pdf》`,
       waitTimeoutMs: 10000,
     });
     if (!exportAssetPdf.ok || !exportAssetPdf.buffer) {
       const errShot = await captureScreenshot(ctx, page, 'asset', 'asset_pdf_invalid');
+      const archiveFailReason = exportAssetPdf.validation.reason || '入库单 PDF 正文质检未通过';
+      const curRec = completedItems.find((x) => x.itemKey === itemKey);
+      if (curRec) {
+        persistAssetCheckpoint({
+          ...curRec,
+          archived: false,
+          archiveError: archiveFailReason,
+        });
+      }
+      const errMsg = `资产「${item.name}」已获真实入库单号 ${thisItemEntryNo}（已独立落盘防重），但入库单 PDF 凭证归档失败（${archiveFailReason}）；重试将仅重新抓取 PDF 凭证，不会重复提交入库。`;
       return {
         outcome: 'error',
-        message: `资产「${item.name}」入库单 PDF 未通过正文质检（${exportAssetPdf.validation.reason}），已拦截坏文件归档。`,
+        message: errMsg,
         updatedCase: {
           assetEntryNos: Array.from(entryNos),
           assetCompletedItems: completedItems,
+          stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'asset', errMsg, {
+            businessKey: thisItemEntryNo,
+            actionType: 'submit',
+            attemptId: ctx.attemptId,
+            evidenceSource: 'asset_pdf_export_gate',
+          }),
         },
         fillLogs,
         screenshotPath: errShot,
@@ -4634,39 +4997,28 @@ export async function runAssetPlaybook(ctx: PlaybookContext, forceSubmitNow = fa
     const savedAtt = await ctx.archive.saveBufferToArchive(ctx.caseData, kind, exportAssetPdf.buffer, {
       replaceExistingOfKind: false,
       itemKey,
-      assetEntryNo: thisItemEntryNo || undefined,
+      assetEntryNo: thisItemEntryNo,
       itemIndex: idx + 1,
-      note: `普诺迪资产入库核验通过（${item.name}${thisItemEntryNo ? ` / ${thisItemEntryNo}` : ''}，${exportAssetPdf.validation.pageCount}页/${exportAssetPdf.validation.textLength}字）`,
+      note: `普诺迪资产入库核验通过（${item.name} / ${thisItemEntryNo}，${exportAssetPdf.validation.pageCount}页/${exportAssetPdf.validation.textLength}字）`,
     });
     lastArchiveVersion = savedAtt.archiveVersion;
 
-    // 立即落盘单条断点记录：即使后续条目失败，重试也会跳过本条，绝不重复入库！
-    const doneRecord = {
+    const doneRecord: AssetCompletedItemRecord = {
       itemKey,
       itemName: item.name,
       bucket,
-      entryNo: thisItemEntryNo || `ITEM_${idx + 1}`,
+      entryNo: thisItemEntryNo,
       amount: subtotal,
+      archived: true,
       attachmentId: savedAtt.id,
-      verifiedAt: new Date().toISOString(),
+      verifiedAt: completedItems.find((x) => x.itemKey === itemKey)?.verifiedAt || new Date().toISOString(),
+      archivedAt: new Date().toISOString(),
     };
-    completedItems.push(doneRecord);
-    completedKeys.add(itemKey);
-    ctx.db.patchCase(ctx.caseData.id, (latest) => {
-      const mergedNos = Array.from(new Set([...(latest.assetEntryNos || []), ...Array.from(entryNos)]));
-      const existingDone = latest.assetCompletedItems || [];
-      const mergedDone = existingDone.some((d) => d.itemKey === itemKey)
-        ? existingDone.map((d) => (d.itemKey === itemKey ? doneRecord : d))
-        : [...existingDone, doneRecord];
-      return {
-        assetEntryNos: mergedNos,
-        assetCompletedItems: mergedDone,
-      };
-    });
+    persistAssetCheckpoint(doneRecord);
   }
 
   const shot = await captureScreenshot(ctx, page, 'asset', 'asset_done');
-  const assetVerify = `已核验：完成 ${allGoods.length} 条资产入库${entryNos.size > 0 ? `（单号 ${Array.from(entryNos).join('、')}）` : ''}，各条入库单 PDF 正文质检通过并分单归档`;
+  const assetVerify = `已核验：完成 ${allGoods.length} 条资产入库（单号 ${Array.from(entryNos).join('、')}），各条入库单 PDF 正文质检通过并分单归档`;
   ctx.log('success', 'script', assetVerify, shot);
   return {
     outcome: 'completed',
@@ -4675,7 +5027,7 @@ export async function runAssetPlaybook(ctx: PlaybookContext, forceSubmitNow = fa
       assetEntryNos: Array.from(entryNos),
       assetCompletedItems: completedItems,
       stageVerification: buildVerificationPatch(ctx.caseData.stageVerification, 'asset', assetVerify, {
-        businessKey: Array.from(entryNos).join(',') || ctx.caseData.shortName,
+        businessKey: Array.from(entryNos).join(','),
         actionType: 'submit',
         attemptId: ctx.attemptId,
         afterValue: `已完成 ${allGoods.length} 条入库`,
@@ -4737,10 +5089,13 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
     return false;
   };
 
-  const snapshotAcceptancePage = async (p: Page): Promise<{ text: string; url: string; noticeControls: number }> => {
-    if (p.isClosed()) return { text: '', url: '', noticeControls: 0 };
+  const snapshotAcceptancePage = async (
+    p: Page
+  ): Promise<{ text: string; url: string; visibleNoticeControls: number; totalNoticeControls: number }> => {
+    if (p.isClosed()) return { text: '', url: '', visibleNoticeControls: 0, totalNoticeControls: 0 };
     const texts: string[] = [];
-    let noticeControls = 0;
+    let visibleNoticeControls = 0;
+    let totalNoticeControls = 0;
     for (const f of p.frames().filter((fr) => !fr.isDetached())) {
       const snap = await f
         .evaluate(() => {
@@ -4749,20 +5104,25 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
             const st = getComputedStyle(el);
             return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
           };
-          const controls = Array.from(
+          const allNotice = Array.from(
             document.querySelectorAll<HTMLElement>('a, button, input[type="button"], input[type="submit"], [role="button"]')
           ).filter((el) => {
-            if (!isVis(el)) return false;
-            const t = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
+            const t = (el.textContent || el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
             return /打印办结通知书|办结通知书/.test(t);
-          }).length;
-          return { text: (document.body?.innerText || '').normalize('NFKC'), controls };
+          });
+          const visCount = allNotice.filter((el) => isVis(el)).length;
+          return {
+            text: (document.body?.innerText || '').normalize('NFKC'),
+            visCount,
+            totalCount: allNotice.length,
+          };
         })
-        .catch(() => ({ text: '', controls: 0 }));
+        .catch(() => ({ text: '', visCount: 0, totalCount: 0 }));
       if (snap.text) texts.push(snap.text);
-      noticeControls += snap.controls;
+      visibleNoticeControls += snap.visCount;
+      totalNoticeControls += snap.totalCount;
     }
-    return { text: texts.join('\n'), url: p.url(), noticeControls };
+    return { text: texts.join('\n'), url: p.url(), visibleNoticeControls, totalNoticeControls };
   };
 
   const reportToUpload = ctx.plan.needFastAcceptanceDoc ? signedAcc : assetReceiptPdf || signedAcc;
@@ -4868,7 +5228,7 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
   }
 
   if (forceSubmitNow || shouldSilentSubmit(ctx.submitPolicy, 'acceptance', ctx.plan, fillLogs, [], { minFilledCount: 1 })) {
-    // 提交前快照（修复 C1：严禁把提交前页面原本就有的静态「办结通知书」文字/按钮当成提交成功！）
+    // 提交前快照（P0-07：严禁把提交前 DOM 中早已存在的隐藏或静态「办结通知书」链接仅切换 display 当成提交成功！）
     const beforeAcc = await snapshotAcceptancePage(page);
     const accNetObs = attachWriteResponseObserver(page);
     let submitAccRes: { ok: boolean; reason?: string };
@@ -4881,7 +5241,9 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
         clickOptions: { interactiveOnly: true },
         isWriteAction: true,
         verify: async (p) => {
-          if (p.isClosed()) return accNetObs.failedWriteResponses.length === 0;
+          if (p.isClosed()) {
+            return accNetObs.okWriteResponses.length > 0 && accNetObs.failedWriteResponses.length === 0;
+          }
           if (await detectPageValidationError(p)) return false;
           if (
             accNetObs.anyWriteRequested &&
@@ -4892,14 +5254,18 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
           }
           if (accNetObs.failedWriteResponses.length > 0) return false;
           const afterAcc = await snapshotAcceptancePage(p);
-          const hasNewNoticeControl = afterAcc.noticeControls > beforeAcc.noticeControls;
+          // 仅认本次点击后 DOM 中真正新插入的通知书控件（totalNoticeControls 增长），拒绝仅把已有 display:none 链接显露出来！
+          const hasBrandNewNoticeDom = afterAcc.totalNoticeControls > beforeAcc.totalNoticeControls;
           const receiptPhrases = ['验收成功', '提交验收成功', '提交成功', '已验收', '验收已办结', '验收已完成'];
           const hasNewReceipt = receiptPhrases.some(
             (kw) => afterAcc.text.includes(kw) && !beforeAcc.text.includes(kw)
           );
-          const urlChanged = afterAcc.url !== beforeAcc.url && !/login|sso/i.test(afterAcc.url);
-          const netAndChanged = accNetObs.okWriteResponses.length > 0 && (urlChanged || afterAcc.text !== beforeAcc.text);
-          return hasNewNoticeControl || hasNewReceipt || netAndChanged;
+          const urlChanged =
+            stripUrlHash(afterAcc.url) !== stripUrlHash(beforeAcc.url) && !/login|sso/i.test(afterAcc.url);
+          const netAndChanged =
+            accNetObs.okWriteResponses.length > 0 &&
+            (urlChanged || afterAcc.visibleNoticeControls > beforeAcc.visibleNoticeControls || afterAcc.text !== beforeAcc.text);
+          return hasBrandNewNoticeDom || hasNewReceipt || netAndChanged;
         },
       });
     } finally {
@@ -4908,9 +5274,17 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
 
     if (!submitAccRes.ok) {
       const errShot = await captureScreenshot(ctx, page, 'acceptance', 'acc_submit_failed');
+      const failMsg = `采购验收入库未能通过提交结果核验（${submitAccRes.reason || '未检测到真实验收提交回执或新生成的办结状态'}），未标为已完成。`;
       return {
         outcome: 'error',
-        message: `采购验收入库未能通过提交结果核验（${submitAccRes.reason || '提交后页面未产生新的验收成功状态或办结通知书入口'}），未标为已完成。`,
+        message: failMsg,
+        updatedCase: {
+          stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'acceptance', failMsg, {
+            actionType: 'submit',
+            attemptId: ctx.attemptId,
+            evidenceSource: 'acceptance_submit_unverified',
+          }),
+        },
         fillLogs,
         screenshotPath: errShot,
         teachContext: {
@@ -4949,9 +5323,9 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
     };
   }
 
-  // 静默导出《办结通知书.pdf》（严格要求打开真实通知书页面/新窗口，绝不允许把验收录入页直接当成办结通知书归档！修复 C1）
+  // 静默导出《办结通知书.pdf》（P0-07：严格核对本项目全称与追踪号归属，严禁归档验收录入页或其他项目的通知书！）
   const prePages = new Set(page.context().pages());
-  const prePrintUrl = page.url();
+  const prePrintUrl = stripUrlHash(page.url());
   const popupPromise = page.context().waitForEvent('page', { timeout: 3500 }).catch(() => null);
   const printNoticeRes = await actAndVerifyOrRescue(ctx, page, ['打印办结通知书', '打印单据', '办结通知书'], {
     system: 'acceptance',
@@ -4961,7 +5335,7 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
     clickOptions: { interactiveOnly: true },
     verify: async (p) => {
       if (p.context().pages().some((w) => !w.isClosed() && !prePages.has(w))) return true;
-      if (p.url() !== prePrintUrl && /notice|print/i.test(p.url())) return true;
+      if (stripUrlHash(p.url()) !== prePrintUrl && /notice|print/i.test(p.url())) return true;
       return false;
     },
   });
@@ -4975,14 +5349,26 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
     null;
 
   const sameTabNavigated =
-    !newTab && !page.isClosed() && page.url() !== prePrintUrl && /notice|print/i.test(page.url()) && !(await isAcceptanceFormVisible(page));
+    !newTab &&
+    !page.isClosed() &&
+    stripUrlHash(page.url()) !== prePrintUrl &&
+    /notice|print/i.test(page.url()) &&
+    !(await isAcceptanceFormVisible(page));
   const printPage = newTab || (sameTabNavigated ? page : null);
 
   if (!printNoticeRes.ok || !printPage) {
     const errShot = await captureScreenshot(ctx, page, 'acceptance', 'acc_notice_open_failed');
+    const errMsg = '采购验收虽已提交，但未能打开《办结通知书》打印视图（已禁止将验收录入页存成办结通知书），请核对后重试。';
     return {
       outcome: 'error',
-      message: `采购验收虽已提交，但未能打开《办结通知书》打印视图（已禁止将验收录入页存成办结通知书），请核对后重试。`,
+      message: errMsg,
+      updatedCase: {
+        stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'acceptance', errMsg, {
+          actionType: 'submit',
+          attemptId: ctx.attemptId,
+          evidenceSource: 'acceptance_notice_open_failed',
+        }),
+      },
       fillLogs,
       screenshotPath: errShot,
       teachContext: {
@@ -4993,9 +5379,19 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
     };
   }
 
+  const accFullProj = (ctx.caseData.projectName || '').normalize('NFKC').trim();
+  const accTrack = (ctx.caseData.procurementTrackingNo || '').trim();
+  const accIdentityGroup = [
+    ...(accFullProj ? [accFullProj] : []),
+    ...(!accFullProj && ctx.caseData.shortName ? [ctx.caseData.shortName.normalize('NFKC').trim()] : []),
+    ...(accTrack ? [accTrack] : []),
+  ].filter(Boolean);
+  const accRequiredGroups: string[][] = [['办结', '通知书']];
+  if (accIdentityGroup.length > 0) accRequiredGroups.push(accIdentityGroup);
+
   const exportNotice = await ctx.session.exportVerifiedPdf(printPage, {
-    expectedKeywords: ['办结', '通知书', '验收', (ctx.caseData.projectName || '').slice(0, 6)],
-    requiredKeywordGroups: [['办结', '通知书']],
+    expectedKeywords: ['办结', '通知书', '验收', ...accIdentityGroup],
+    requiredKeywordGroups: accRequiredGroups,
     forbiddenPatterns: [/提交验收|请输入验收时间|选择验收报告/],
     minTextLength: 8,
     docLabel: '《办结通知书.pdf》',
@@ -5005,17 +5401,49 @@ export async function runAcceptancePlaybook(ctx: PlaybookContext, forceSubmitNow
   if (!exportNotice.ok || !exportNotice.buffer) {
     const errShot = await captureScreenshot(ctx, printPage, 'acceptance', 'acc_notice_invalid');
     if (printPage !== page) await printPage.close().catch(() => {});
+    const errMsg = `采购验收《办结通知书.pdf》未通过本项目归属与正文质检（${exportNotice.validation.reason}），已拦截错单或坏文件归档。`;
     return {
       outcome: 'error',
-      message: `采购验收已完成提交，但《办结通知书.pdf》未通过正文质检（${exportNotice.validation.reason}），已拦截坏文件归档。`,
+      message: errMsg,
+      updatedCase: {
+        stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'acceptance', errMsg, {
+          actionType: 'submit',
+          attemptId: ctx.attemptId,
+          evidenceSource: 'acceptance_notice_pdf_gate',
+        }),
+      },
       fillLogs,
       screenshotPath: errShot,
     };
   }
 
+  if (accTrack) {
+    const fullNotice = await extractPdfText(exportNotice.buffer).catch(() => ({ ok: false, pageCount: 0, text: '' }));
+    const noticeSample = (fullNotice.text || exportNotice.validation.textPreview || '').normalize('NFKC');
+    const noticeTracks = Array.from(new Set([...noticeSample.matchAll(/\b(20\d{10})\b/g)].map((m) => m[1])));
+    if (noticeTracks.length > 0 && !noticeTracks.includes(accTrack)) {
+      const errShot = await captureScreenshot(ctx, printPage, 'acceptance', 'acc_notice_wrong_track');
+      if (printPage !== page) await printPage.close().catch(() => {});
+      const errMsg = `《办结通知书.pdf》追踪号冲突：期望 ${accTrack}，实际为 ${noticeTracks.join('、')}，已拦截错单归档。`;
+      return {
+        outcome: 'error',
+        message: errMsg,
+        updatedCase: {
+          stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'acceptance', errMsg, {
+            actionType: 'submit',
+            attemptId: ctx.attemptId,
+            evidenceSource: 'acceptance_notice_wrong_track',
+          }),
+        },
+        fillLogs,
+        screenshotPath: errShot,
+      };
+    }
+  }
+
   if (printPage !== page) await printPage.close().catch(() => {});
 
-  const accVerify = `已核验：采购验收提交通过，《办结通知书.pdf》正文质检通过（${exportNotice.validation.pageCount}页/${exportNotice.validation.textLength}字）`;
+  const accVerify = `已核验：采购验收提交通过，《办结通知书.pdf》本项目归属与正文质检通过（${exportNotice.validation.pageCount}页/${exportNotice.validation.textLength}字）`;
   const noticeAtt = await ctx.archive.saveBufferToArchive(ctx.caseData, 'completion_notice_pdf', exportNotice.buffer, {
     replaceExistingOfKind: true,
     note: accVerify,
@@ -5370,7 +5798,7 @@ export async function runFinancePlaybook(ctx: PlaybookContext, forceSubmitNow = 
     };
   }
 
-  // 闸门三：财务最终提交 + 真实回执核验（修复 F1：绝不因「页面没有报错」或「仅按钮计数+1」就伪报正式提交成功！）
+  // 闸门三：财务最终提交 + 真实回执核验（P0-07：严禁凭 URL 片段 #hash 变化、零 POST 跳转或无写请求关窗判 done/verified=true！）
   const beforeSubmitFin = await readFinancePageState(page);
   const beforeBizNoSet = new Set(beforeSubmitFin.bizNos);
   const finNetObs = attachWriteResponseObserver(page);
@@ -5387,8 +5815,8 @@ export async function runFinancePlaybook(ctx: PlaybookContext, forceSubmitNow = 
       expectCloseOnSuccess: true,
       verify: async (p) => {
         if (p.isClosed()) {
-          if (finNetObs.failedWriteResponses.length > 0) return false;
-          finEvidenceSource = 'finance_window_closed_after_submit';
+          if (finNetObs.failedWriteResponses.length > 0 || finNetObs.okWriteResponses.length === 0) return false;
+          finEvidenceSource = `finance_window_closed_after_http_${finNetObs.okWriteResponses[0].status}`;
           return true;
         }
         const errMsg = await detectPageValidationError(p);
@@ -5408,10 +5836,6 @@ export async function runFinancePlaybook(ctx: PlaybookContext, forceSubmitNow = 
         }
 
         const afterFin = await readFinancePageState(p);
-        if (afterFin.url !== beforeSubmitFin.url && !/login|sso/i.test(afterFin.url)) {
-          finEvidenceSource = 'finance_url_transition';
-          return true;
-        }
         const newBizNos = afterFin.bizNos.filter((n) => !beforeBizNoSet.has(n));
         if (newBizNos.length > 0) {
           finEvidenceSource = 'finance_new_bizno';
@@ -5432,6 +5856,7 @@ export async function runFinancePlaybook(ctx: PlaybookContext, forceSubmitNow = 
           finEvidenceSource = 'finance_dom_receipt';
           return true;
         }
+        // 严禁仅凭 URL 片段（location.hash）或无提交回执的普通 URL 跳转判定正式提交成功！
         return false;
       },
     });
@@ -5442,10 +5867,19 @@ export async function runFinancePlaybook(ctx: PlaybookContext, forceSubmitNow = 
   if (!submitFinRes.ok) {
     const errMsg = await detectPageValidationError(page);
     const errShot = await captureScreenshot(ctx, page, 'finance', 'finance_submit_failed');
+    const failMsg = `神州浩天财务报销未能通过正式提交回执核验${errMsg ? `（页面提示：${errMsg}）` : ''}（${submitFinRes.reason || '未检测到真实提交 POST 请求、新业务编号或明确提交成功回执'}），未标为已提交。`;
     return {
       outcome: 'error',
-      message: `神州浩天财务报销未能通过正式提交回执核验${errMsg ? `（页面提示：${errMsg}）` : ''}（${submitFinRes.reason || '未检测到服务端受理回执、新业务编号或提交成功状态变化'}），未标为已提交。`,
-      updatedCase: { financeBizNo: bizNo },
+      message: failMsg,
+      updatedCase: {
+        financeBizNo: bizNo,
+        stageVerification: invalidateVerificationPatch(ctx.caseData.stageVerification, 'finance', failMsg, {
+          businessKey: bizNo || undefined,
+          actionType: 'submit',
+          attemptId: ctx.attemptId,
+          evidenceSource: 'finance_submit_unverified',
+        }),
+      },
       fillLogs,
       screenshotPath: errShot,
       teachContext: {

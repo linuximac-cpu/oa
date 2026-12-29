@@ -24,6 +24,8 @@ export interface VisualRescueRequest {
   skipReplay?: boolean;
   /** 是否强制要求业务只读验证器（提交类意图默认强制） */
   requireValidator?: boolean;
+  /** 只读模式硬护栏（P0-01）：设为 true 时严禁执行任何通用经验回放或模型写入操作 */
+  readOnly?: boolean;
   maxTurns?: number;
   /** 可选：自定义回调校验（用于额外核验回放或视觉操作是否真正达成） */
   verifySuccess?: (page: Page) => Promise<boolean>;
@@ -710,10 +712,15 @@ export class VisualRescueAgent {
     variables?: Record<string, string>;
     expectCloseOnSuccess?: boolean;
     requireValidator?: boolean;
+    readOnly?: boolean;
     verifySuccess?: (page: Page) => Promise<boolean>;
   }): Promise<{ replayed: boolean; action?: LearnedUiAction; failReason?: string }> {
+    if (params.readOnly) {
+      return { replayed: false, failReason: '只读模式禁止执行通用站点经验回放' };
+    }
     if (params.page.isClosed()) return { replayed: false, failReason: '页面已关闭' };
-    const mustHaveValidator = Boolean(params.requireValidator || isWriteLikeIntent(params.intentKey));
+    const isWriteIntent = isWriteLikeIntent(params.intentKey);
+    const mustHaveValidator = Boolean(params.requireValidator || isWriteIntent);
     if (mustHaveValidator && !params.verifySuccess) {
       return { replayed: false, failReason: '提交/写入类动作缺少只读业务验证器，禁止无校验回放' };
     }
@@ -736,6 +743,7 @@ export class VisualRescueAgent {
     if (ordered.length === 0) return { replayed: false };
 
     const beforeText = await this.collectAllVisibleText(params.page);
+    const writeControlRe = /^(?:提交|发送|确认提交|同意|加签|提交申请|提交审批|提交入库|提交验收|正式提交|保存并提交|删除|作废|驳回|退回)$/;
 
     for (const recipe of ordered) {
       let stepFailed = false;
@@ -785,6 +793,17 @@ export class VisualRescueAgent {
           stepFailed = true;
           failDetail = `步骤 ${sIdx + 1}（${step.purpose}）未匹配到足够相似的可见控件（最高分 ${bestScore}）`;
           break;
+        }
+
+        // 写动作前移安全防线（P0-01）：非写入类意图（导航/查单/打印）严禁回放指向「提交/发送/同意/加签/删除」等写入控件的步骤！
+        if (!isWriteIntent && step.action === 'click') {
+          const candLabel = (best.meta.text || best.meta.value || best.meta.ariaLabel || '').replace(/\s+/g, '');
+          const anchorLabel = (step.anchor.textExact || step.anchor.textContains || '').replace(/\s+/g, '');
+          if (writeControlRe.test(candLabel) || writeControlRe.test(anchorLabel)) {
+            stepFailed = true;
+            failDetail = `安全拦截：非写入意图（${params.intentKey}）禁止点击提交/写入类控件「${candLabel || anchorLabel}」`;
+            break;
+          }
         }
 
         const resolvedVal = resolveTemplate(step.valueTemplate, params.variables);
@@ -878,6 +897,16 @@ export class VisualRescueAgent {
    * 3. 仅当业务验证器（或非写入类意图中新增满足的客观 verifyHint）真实通过后，才允许返回成功并沉淀至站点经验库！
    */
   async rescueOrReplay(req: VisualRescueRequest): Promise<VisualRescueResult> {
+    if (req.readOnly) {
+      return {
+        ok: false,
+        via: 'none',
+        usedLlm: false,
+        stepsExecuted: 0,
+        reason: '安全拦截（P0-01）：只读查单/重抓路径严禁执行通用经验回放或视觉模型写入操作',
+      };
+    }
+
     const settings = this.db.getSettings();
     if (settings.visualRescueEnabled === false) {
       return { ok: false, via: 'none', usedLlm: false, stepsExecuted: 0, reason: '已在设置中关闭视觉自愈' };
@@ -927,6 +956,7 @@ export class VisualRescueAgent {
         variables: req.variables,
         expectCloseOnSuccess: req.expectCloseOnSuccess,
         requireValidator: mustHaveValidator,
+        readOnly: req.readOnly,
         verifySuccess: req.verifySuccess,
       });
       if (replay.replayed) {
