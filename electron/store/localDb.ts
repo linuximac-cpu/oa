@@ -139,8 +139,11 @@ export class LocalDb {
               mutated = true;
             }
           }
+          if (c.version === undefined) {
+            mutated = true;
+          }
           if (mutated) needPersistMigration = true;
-          return mutated ? { ...c, stageStatus: st } : c;
+          return mutated ? { ...c, version: c.version ?? 1, stageStatus: st } : c;
         });
 
         const loaded: DatabaseSnapshot = {
@@ -405,10 +408,29 @@ export class LocalDb {
     return found ? structuredClone(found) : null;
   }
 
-  upsertCase(caseData: CaseData): CaseData {
+  upsertCase(caseData: CaseData, options?: { allowStaleOverwrite?: boolean }): CaseData {
     const now = new Date().toISOString();
-    const next: CaseData = { ...structuredClone(caseData), updatedAt: now };
-    const idx = this.state.cases.findIndex((c) => c.id === next.id);
+    const idx = this.state.cases.findIndex((c) => c.id === caseData.id);
+    const existing = idx >= 0 ? this.state.cases[idx] : undefined;
+    const existingVersion = existing?.version ?? 1;
+
+    if (
+      existing &&
+      !options?.allowStaleOverwrite &&
+      caseData.version !== undefined &&
+      caseData.version < existingVersion
+    ) {
+      throw new Error(
+        `STALE_CASE_VERSION: 拒绝以旧版本快照(v${caseData.version})覆盖较新事项版本(v${existingVersion})`
+      );
+    }
+
+    const nextVersion = existing ? existingVersion + 1 : Math.max(1, caseData.version ?? 1);
+    const next: CaseData = {
+      ...structuredClone(caseData),
+      version: nextVersion,
+      updatedAt: now,
+    };
     if (idx >= 0) {
       this.state.cases[idx] = next;
     } else {
@@ -416,6 +438,35 @@ export class LocalDb {
     }
     this.persist();
     return structuredClone(next);
+  }
+
+  /**
+   * 基于最新存储版本执行原子增量补丁写入（始终读取最新 CaseData、递增 version 并落盘），
+   * 彻底防止并发巡检 / 重抓 / 手动推进之间旧快照整条覆盖新版本！
+   */
+  patchCase(
+    caseId: string,
+    updater: Partial<CaseData> | ((latest: CaseData) => Partial<CaseData> | void)
+  ): CaseData {
+    const idx = this.state.cases.findIndex((c) => c.id === caseId);
+    if (idx < 0) {
+      throw new Error(`未找到事项：${caseId}`);
+    }
+    const latest = structuredClone(this.state.cases[idx]);
+    const existingVersion = latest.version ?? 1;
+    let updated: CaseData;
+    if (typeof updater === 'function') {
+      const res = updater(latest);
+      updated = res ? { ...latest, ...structuredClone(res) } : latest;
+    } else {
+      updated = { ...latest, ...structuredClone(updater) };
+    }
+    updated.id = caseId;
+    updated.version = existingVersion + 1;
+    updated.updatedAt = new Date().toISOString();
+    this.state.cases[idx] = updated;
+    this.persist();
+    return structuredClone(updated);
   }
 
   deleteCase(caseId: string): void {
@@ -525,12 +576,14 @@ export class LocalDb {
   /**
    * 沉淀或覆写一条「站点交互动作经验」：
    * 若同 (system, intentKey, pageSignature) 已存在旧经验（含已失效的错误预判），
-   * 直接以本次验证通过的新动作序列覆写修正，清零 failCount 并重新启用！
+   * 直接以本次新动作序列覆写修正（并清除旧 verifyHint，绝不继承过期校验提示），清零 failCount 并重新启用！
    */
   recordLearnedUiAction(
     input: Omit<LearnedUiAction, 'id' | 'hitCount' | 'failCount' | 'enabled' | 'updatedAt'>
   ): LearnedUiAction {
     const now = new Date().toISOString();
+    const verificationState =
+      input.verificationState ?? (input.source === 'user_teach' ? 'candidate' : 'verified');
     const existing = this.state.learnedUiActions.find(
       (a) =>
         a.system === input.system &&
@@ -540,8 +593,9 @@ export class LocalDb {
     if (existing) {
       existing.intentLabel = input.intentLabel || existing.intentLabel;
       existing.steps = structuredClone(input.steps);
-      existing.verifyHint = input.verifyHint ? structuredClone(input.verifyHint) : existing.verifyHint;
+      existing.verifyHint = input.verifyHint ? structuredClone(input.verifyHint) : undefined;
       existing.source = input.source;
+      existing.verificationState = verificationState;
       existing.lastCorrectionNote = input.lastCorrectionNote || existing.lastCorrectionNote;
       existing.hitCount += 1;
       existing.failCount = 0;
@@ -552,6 +606,7 @@ export class LocalDb {
     }
     const created: LearnedUiAction = {
       ...structuredClone(input),
+      verificationState,
       id: `uiact_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       hitCount: 1,
       failCount: 0,
@@ -564,8 +619,8 @@ export class LocalDb {
   }
 
   /**
-   * 记录一次经验回放的成败：成功则累计命中并清零失败；连续失败 ≥2 次自动降级停用，
-   * 下次直接跳过旧经验唤醒通义千问视觉自愈重新修正！
+   * 记录一次经验回放的成败：成功则累计命中、清零失败并将候选经验升级为 verified；
+   * 候选经验首次失败或正式经验连续失败 ≥2 次自动降级停用，下次直接唤醒通义千问视觉自愈重新修正！
    */
   markUiActionOutcome(actionId: string, success: boolean): void {
     const item = this.state.learnedUiActions.find((a) => a.id === actionId);
@@ -574,9 +629,10 @@ export class LocalDb {
       item.hitCount += 1;
       item.failCount = 0;
       item.enabled = true;
+      item.verificationState = 'verified';
     } else {
       item.failCount += 1;
-      if (item.failCount >= 2) {
+      if (item.verificationState === 'candidate' || item.failCount >= 2) {
         item.enabled = false;
       }
     }

@@ -33,6 +33,14 @@ export interface WindowMatchCriteria {
   requireUrlPatternMatch?: boolean;
   titleKeywords?: string[];
   contentKeywords?: string[];
+  /** 强身份绑定：窗口正文（含全部 iframe）必须至少命中其中 1 个关键词，禁止仅凭 URL 命中错单窗口 */
+  mustMatchAnyContentKeywords?: string[];
+  /** 强身份绑定：窗口正文必须全部命中 */
+  mustMatchAllContentKeywords?: string[];
+  /** 已知主键防冲突：若 URL/frame URL 出现该参数但值与预期不符，直接拒绝该窗口（严防把乙单当甲单） */
+  rejectConflictingUrlParams?: Record<string, string>;
+  /** 排除正文特征（如把列表页误判为详情/打印页） */
+  excludeContentPatterns?: RegExp[];
   requiredFieldLabels?: string[];
   buttonKeywords?: string[];
   excludeUrlPatterns?: string[];
@@ -798,9 +806,143 @@ export class SessionManager {
   }
 
   /**
+   * 判定目标页面（含其所有活动 iframe）是否满足 WindowMatchCriteria 强约束条件
+   */
+  async matchesWindowCriteria(page: Page, criteria: WindowMatchCriteria): Promise<{ matched: boolean; score: number; combinedText: string }> {
+    if (page.isClosed()) return { matched: false, score: 0, combinedText: '' };
+    const url = page.url() || '';
+    if (!url || url === 'about:blank') return { matched: false, score: 0, combinedText: '' };
+    if (criteria.excludeUrlPatterns?.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))) {
+      return { matched: false, score: 0, combinedText: '' };
+    }
+    if (
+      criteria.requireUrlPatternMatch &&
+      criteria.urlPatterns &&
+      criteria.urlPatterns.length > 0 &&
+      !criteria.urlPatterns.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))
+    ) {
+      return { matched: false, score: 0, combinedText: '' };
+    }
+
+    // 已知业务 ID 冲突检测：只要页面或子 frame URL 出现同一主键参数但值不同，直接拒绝，绝不跨单误操作！
+    const checkUrlConflict = (targetUrl: string): boolean => {
+      if (!criteria.rejectConflictingUrlParams) return false;
+      for (const [param, expectedVal] of Object.entries(criteria.rejectConflictingUrlParams)) {
+        if (!expectedVal) continue;
+        const esc = param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const m = targetUrl.match(new RegExp(`[?&#]${esc}=([^&#]+)`, 'i'));
+        if (m && m[1] && decodeURIComponent(m[1]).trim() !== expectedVal.trim()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (checkUrlConflict(url)) return { matched: false, score: 0, combinedText: '' };
+
+    if (await this.isPageSessionExpired(page)) return { matched: false, score: 0, combinedText: '' };
+
+    let score = 0;
+    const title = (await page.title().catch(() => '')).normalize('NFKC');
+
+    if (criteria.urlPatterns?.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))) {
+      score += 45;
+    }
+    if (criteria.titleKeywords?.some((kw) => title.includes(kw.normalize('NFKC')))) {
+      score += 30;
+    }
+
+    let combinedText = title;
+    let matchedFieldCount = 0;
+    let matchedBtn = false;
+
+    for (const frame of page.frames().filter((f) => !f.isDetached())) {
+      const frameUrl = frame.url() || '';
+      if (checkUrlConflict(frameUrl)) return { matched: false, score: 0, combinedText: '' };
+      if (criteria.urlPatterns?.some((pat) => frameUrl.toLowerCase().includes(pat.toLowerCase()))) {
+        score += 30;
+      }
+      const info = await frame
+        .evaluate(
+          ({ fieldLabels, btnWords }) => {
+            const txt = (document.body?.innerText || '').slice(0, 8000);
+            const inputs = Array.from(
+              document.querySelectorAll<HTMLElement>(
+                'input:not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select, [contenteditable="true"]'
+              )
+            );
+            let fieldsHit = 0;
+            for (const lbl of fieldLabels) {
+              const hasLblText = txt.includes(lbl);
+              if (hasLblText && inputs.length > 0) fieldsHit++;
+            }
+            let hasBtn = false;
+            if (btnWords.length > 0) {
+              const btns = Array.from(
+                document.querySelectorAll<HTMLElement>('button, a, input[type="button"], input[type="submit"], span')
+              );
+              hasBtn = btns.some((el) => {
+                const t = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
+                return btnWords.some((w) => t === w || (t.includes(w) && t.length <= 16));
+              });
+            }
+            return { txt, fieldsHit, hasBtn };
+          },
+          {
+            fieldLabels: criteria.requiredFieldLabels || [],
+            btnWords: criteria.buttonKeywords || [],
+          }
+        )
+        .catch(() => null);
+      if (!info) continue;
+      combinedText += ' ' + info.txt.normalize('NFKC');
+      matchedFieldCount = Math.max(matchedFieldCount, info.fieldsHit);
+      if (info.hasBtn) matchedBtn = true;
+    }
+
+    const compactText = combinedText.replace(/\s+/g, '');
+
+    if (criteria.excludeContentPatterns?.some((re) => re.test(combinedText) || re.test(compactText))) {
+      return { matched: false, score: 0, combinedText };
+    }
+
+    if (criteria.mustMatchAnyContentKeywords && criteria.mustMatchAnyContentKeywords.length > 0) {
+      const cleanMust = criteria.mustMatchAnyContentKeywords
+        .map((k) => k.normalize('NFKC').replace(/\s+/g, ''))
+        .filter((k) => k.length >= 2);
+      if (cleanMust.length > 0 && !cleanMust.some((k) => compactText.includes(k))) {
+        return { matched: false, score: 0, combinedText };
+      }
+      score += 45;
+    }
+
+    if (criteria.mustMatchAllContentKeywords && criteria.mustMatchAllContentKeywords.length > 0) {
+      const cleanAll = criteria.mustMatchAllContentKeywords
+        .map((k) => k.normalize('NFKC').replace(/\s+/g, ''))
+        .filter((k) => k.length >= 2);
+      if (cleanAll.some((k) => !compactText.includes(k))) {
+        return { matched: false, score: 0, combinedText };
+      }
+      score += 50;
+    }
+
+    if (criteria.contentKeywords) {
+      let kwHits = 0;
+      for (const kw of criteria.contentKeywords) {
+        const cleanKw = kw.normalize('NFKC').replace(/\s+/g, '');
+        if (cleanKw && compactText.includes(cleanKw)) kwHits++;
+      }
+      score += Math.min(60, kwHits * 25);
+    }
+    score += matchedFieldCount * 35;
+    if (matchedBtn) score += 20;
+
+    return { matched: score >= 40, score, combinedText };
+  }
+
+  /**
    * 全局多窗口/弹窗智能识别与自动切换器：
    * 扫描浏览器中全部已打开的标签页与 window.open 独立弹窗（并穿透每个窗口内的全部 iframe），
-   * 按 URL、标题、正文关键字、可编辑表单标签与按钮特征打分，自动切换到最匹配的正确窗口！
+   * 按 URL、标题、正文关键字、强身份绑定与主键冲突拒绝规则打分，自动切换到最匹配的正确窗口！
    */
   async findBestWindow(criteria: WindowMatchCriteria): Promise<Page | null> {
     if (!this.context) return null;
@@ -811,94 +953,12 @@ export class SessionManager {
 
     for (let idx = 0; idx < pages.length; idx++) {
       const page = pages[idx];
-      const url = page.url() || '';
-      if (!url || url === 'about:blank') continue;
-      if (criteria.excludeUrlPatterns?.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))) {
-        continue;
-      }
-      if (
-        criteria.requireUrlPatternMatch &&
-        criteria.urlPatterns &&
-        criteria.urlPatterns.length > 0 &&
-        !criteria.urlPatterns.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))
-      ) {
-        continue;
-      }
-      if (await this.isPageSessionExpired(page)) continue;
-
-      let score = 0;
-      const title = await page.title().catch(() => '');
-
-      if (criteria.urlPatterns?.some((pat) => url.toLowerCase().includes(pat.toLowerCase()))) {
-        score += 45;
-      }
-      if (criteria.titleKeywords?.some((kw) => title.includes(kw))) {
-        score += 30;
-      }
-
-      // 穿透该窗口内的主文档及全部 iframe 扫描文本、可编辑表单标签与按钮
-      let combinedText = '';
-      let matchedFieldCount = 0;
-      let matchedBtn = false;
-
-      for (const frame of page.frames().filter((f) => !f.isDetached())) {
-        const frameUrl = frame.url() || '';
-        if (criteria.urlPatterns?.some((pat) => frameUrl.toLowerCase().includes(pat.toLowerCase()))) {
-          score += 30;
-        }
-        const info = await frame
-          .evaluate(
-            ({ fieldLabels, btnWords }) => {
-              const txt = (document.body?.innerText || '').slice(0, 3500);
-              const inputs = Array.from(
-                document.querySelectorAll<HTMLElement>(
-                  'input:not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select, [contenteditable="true"]'
-                )
-              );
-              let fieldsHit = 0;
-              for (const lbl of fieldLabels) {
-                const hasLblText = txt.includes(lbl);
-                if (hasLblText && inputs.length > 0) fieldsHit++;
-              }
-              let hasBtn = false;
-              if (btnWords.length > 0) {
-                const btns = Array.from(
-                  document.querySelectorAll<HTMLElement>('button, a, input[type="button"], input[type="submit"], span')
-                );
-                hasBtn = btns.some((el) => {
-                  const t = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
-                  return btnWords.some((w) => t === w || (t.includes(w) && t.length <= 16));
-                });
-              }
-              return { txt, fieldsHit, hasBtn };
-            },
-            {
-              fieldLabels: criteria.requiredFieldLabels || [],
-              btnWords: criteria.buttonKeywords || [],
-            }
-          )
-          .catch(() => null);
-        if (!info) continue;
-        combinedText += ' ' + info.txt;
-        matchedFieldCount = Math.max(matchedFieldCount, info.fieldsHit);
-        if (info.hasBtn) matchedBtn = true;
-      }
-
-      if (criteria.contentKeywords) {
-        let kwHits = 0;
-        for (const kw of criteria.contentKeywords) {
-          if (combinedText.includes(kw)) kwHits++;
-        }
-        score += Math.min(60, kwHits * 25);
-      }
-      score += matchedFieldCount * 35;
-      if (matchedBtn) score += 20;
-
+      const evalRes = await this.matchesWindowCriteria(page, criteria);
+      if (!evalRes.matched) continue;
       // 越晚弹出的窗口在同分时优先级更高
-      if (score > 0) score += idx * 2;
-
-      if (score >= 40 && (!best || score > best.score)) {
-        best = { page, score };
+      const totalScore = evalRes.score + idx * 2;
+      if (!best || totalScore > best.score) {
+        best = { page, score: totalScore };
       }
     }
 
@@ -927,74 +987,127 @@ export class SessionManager {
   }
 
   /**
-   * 在源页面（含全部 iframe）点击目标入口文字（如「请示报告文件传阅单」或「打印」），
-   * 自动捕获由此弹出的新窗口/新标签页并切换过去；若在原页打开或弹窗已存在也自动识别返回。
+   * 在源页面（含全部 iframe）点击目标入口文字（支持限定仅在命中业务行内点击），
+   * 自动捕获由此弹出的新窗口/新标签页并按 criteria 校验身份归属；严禁无条件回退到无关旧窗口！
    */
   async clickAndCaptureTargetWindow(
     sourcePage: Page,
     clickTexts: string[],
     criteria: WindowMatchCriteria,
-    timeoutMs = 7000
+    timeoutMs = 7000,
+    options?: {
+      allowFallbackToSource?: boolean;
+      rowScopeKeys?: string[];
+      rowScopeIdHint?: string;
+    }
   ): Promise<Page | null> {
     if (sourcePage.isClosed()) return null;
     const context = sourcePage.context();
+    const prePages = new Set(context.pages());
     const popupPromise = context.waitForEvent('page', { timeout: timeoutMs }).catch(() => null);
 
     let clicked = false;
     for (const frame of sourcePage.frames().filter((f) => !f.isDetached())) {
       clicked = await frame
-        .evaluate((texts: string[]) => {
-          const isVis = (el: HTMLElement) => {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-          };
-          const nodes = Array.from(
-            document.querySelectorAll<HTMLElement>(
-              'a, button, span, div, li, td, p, [role="button"], [onclick]'
-            )
-          ).filter((el) => {
-            if (!isVis(el)) return false;
-            if (el.closest('thead, th, .el-table__header, .ant-table-thead')) return false;
-            const r = el.getBoundingClientRect();
-            // 排除整块外层大容器（避免误点整页/整卡片）
-            return r.height <= 110 && el.children.length <= 8;
-          });
+        .evaluate(
+          ({ texts, rowKeys, rowIdHint }) => {
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
 
-          for (const targetText of texts) {
-            const clean = targetText.replace(/\s+/g, '');
-            if (!clean) continue;
-            const matched = nodes
-              .map((el) => {
-                const rawInner = (el.innerText || '').trim();
-                const txt = rawInner.replace(/\s+/g, '');
-                const titleAttr = (el.getAttribute('title') || '').replace(/\s+/g, '');
-                const exactHit = txt === clean || titleAttr === clean;
-                const partialHit =
-                  (txt.includes(clean) && txt.length <= 160 && rawInner.split('\n').length <= 3) ||
-                  (titleAttr.includes(clean) && titleAttr.length <= 160);
-                if (!exactHit && !partialHit) return null;
-                const isInteractive = /^(A|BUTTON)$/.test(el.tagName) || el.hasAttribute('onclick') || el.getAttribute('role') === 'button';
-                const effectiveLen = txt.length || titleAttr.length;
-                return { el, exactHit, isInteractive, children: el.children.length, effectiveLen };
-              })
-              .filter((x): x is NonNullable<typeof x> => Boolean(x));
+            // 若指定了业务行定位线索，则先严格锁定目标行，只在命中行内部（含行自身）点击！
+            let searchRoot: HTMLElement | Document = document;
+            if ((rowKeys && rowKeys.length > 0) || rowIdHint) {
+              const allRows = Array.from(
+                document.querySelectorAll<HTMLElement>(
+                  'tr, li, .oa-item, .list-row, .todo-row, .todo-item, .list-item, .el-table__row, .ant-table-row'
+                )
+              ).filter((r) => !r.closest('thead') && isVis(r));
+              const rowText = (r: HTMLElement) => {
+                const titles = Array.from(r.querySelectorAll<HTMLElement>('[title], [data-title]'))
+                  .map((c) => `${c.getAttribute('title') || ''} ${c.getAttribute('data-title') || ''}`)
+                  .join(' ');
+                return `${r.innerText || r.textContent || ''} ${r.getAttribute('title') || ''} ${titles}`
+                  .normalize('NFKC')
+                  .replace(/\s+/g, '');
+              };
+              let targetRow: HTMLElement | undefined;
+              if (rowIdHint) {
+                targetRow = allRows.find(
+                  (r) => (r.innerHTML || '').includes(rowIdHint) || rowText(r).includes(rowIdHint)
+                );
+              }
+              if (!targetRow && rowKeys && rowKeys.length > 0) {
+                const cleanKeys = rowKeys.map((k) => k.normalize('NFKC').replace(/\s+/g, '')).filter(Boolean);
+                targetRow = allRows.find((r) => {
+                  const t = rowText(r);
+                  return cleanKeys.some((k) => t.includes(k));
+                });
+              }
+              if (!targetRow) return false;
+              searchRoot = targetRow;
+            }
 
-            matched.sort((a, b) => {
-              if (a.exactHit !== b.exactHit) return a.exactHit ? -1 : 1;
-              if (a.children !== b.children) return a.children - b.children;
-              if (a.isInteractive !== b.isInteractive) return a.isInteractive ? -1 : 1;
-              return a.effectiveLen - b.effectiveLen;
+            const rawNodes = Array.from(
+              searchRoot.querySelectorAll<HTMLElement>(
+                'a, button, span, div, li, td, p, [role="button"], [onclick]'
+              )
+            );
+            if (searchRoot instanceof HTMLElement) {
+              rawNodes.push(searchRoot);
+            }
+            const nodes = rawNodes.filter((el) => {
+              if (!isVis(el)) return false;
+              if (el.closest('thead, th, .el-table__header, .ant-table-thead')) return false;
+              const r = el.getBoundingClientRect();
+              return r.height <= 110 && el.children.length <= 8;
             });
 
-            if (matched[0]) {
-              matched[0].el.scrollIntoView({ block: 'center' });
-              matched[0].el.click();
-              return true;
+            for (const targetText of texts) {
+              const clean = targetText.normalize('NFKC').replace(/\s+/g, '');
+              if (!clean) continue;
+              const matched = nodes
+                .map((el) => {
+                  const rawInner = (el.innerText || '').trim();
+                  const txt = rawInner.normalize('NFKC').replace(/\s+/g, '');
+                  const titleAttr = (el.getAttribute('title') || '').normalize('NFKC').replace(/\s+/g, '');
+                  const exactHit = txt === clean || titleAttr === clean;
+                  const partialHit =
+                    (txt.includes(clean) && txt.length <= 160 && rawInner.split('\n').length <= 3) ||
+                    (titleAttr.includes(clean) && titleAttr.length <= 160);
+                  if (!exactHit && !partialHit) return null;
+                  const isInteractive =
+                    /^(A|BUTTON)$/.test(el.tagName) ||
+                    el.hasAttribute('onclick') ||
+                    el.getAttribute('role') === 'button';
+                  const effectiveLen = txt.length || titleAttr.length;
+                  return { el, exactHit, isInteractive, children: el.children.length, effectiveLen };
+                })
+                .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+              matched.sort((a, b) => {
+                if (a.exactHit !== b.exactHit) return a.exactHit ? -1 : 1;
+                if (a.children !== b.children) return a.children - b.children;
+                if (a.isInteractive !== b.isInteractive) return a.isInteractive ? -1 : 1;
+                return a.effectiveLen - b.effectiveLen;
+              });
+
+              if (matched[0]) {
+                matched[0].el.scrollIntoView({ block: 'center' });
+                matched[0].el.click();
+                return true;
+              }
             }
+            return false;
+          },
+          {
+            texts: clickTexts,
+            rowKeys: options?.rowScopeKeys || [],
+            rowIdHint: options?.rowScopeIdHint || '',
           }
-          return false;
-        }, clickTexts)
+        )
         .catch(() => false);
       if (clicked) break;
     }
@@ -1002,25 +1115,48 @@ export class SessionManager {
     if (!clicked) return null;
 
     const newPage = await popupPromise;
-    if (newPage && !newPage.isClosed()) {
-      await newPage.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
-      await newPage.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-      await new Promise((r) => setTimeout(r, 600));
-      if (!newPage.isClosed()) {
-        await newPage.bringToFront().catch(() => {});
-        return newPage;
+    const candidateNewPages: Page[] = [];
+    if (newPage && !newPage.isClosed()) candidateNewPages.push(newPage);
+    for (const p of context.pages()) {
+      if (!p.isClosed() && !prePages.has(p) && !candidateNewPages.includes(p)) {
+        candidateNewPages.push(p);
       }
-      return null;
+    }
+
+    for (const cand of candidateNewPages) {
+      await cand.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+      await cand.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 450));
+      if (cand.isClosed()) continue;
+      // 若配置了主键冲突检查或严格内容要求，校验新弹出窗口确实归属本单！
+      const strictCheckNeeded = Boolean(
+        criteria.rejectConflictingUrlParams ||
+          (criteria.mustMatchAnyContentKeywords && criteria.mustMatchAnyContentKeywords.length > 0) ||
+          (criteria.mustMatchAllContentKeywords && criteria.mustMatchAllContentKeywords.length > 0) ||
+          (criteria.excludeContentPatterns && criteria.excludeContentPatterns.length > 0)
+      );
+      if (strictCheckNeeded) {
+        const evalRes = await this.matchesWindowCriteria(cand, {
+          ...criteria,
+          requireUrlPatternMatch: false,
+        });
+        if (!evalRes.matched) continue;
+      }
+      await cand.bringToFront().catch(() => {});
+      return cand;
     }
 
     await new Promise((r) => setTimeout(r, 800));
-    return (await this.findBestWindow(criteria)) || (sourcePage.isClosed() ? null : sourcePage);
+    const best = await this.findBestWindow(criteria);
+    if (best) return best;
+    if (options?.allowFallbackToSource === false) return null;
+    return sourcePage.isClosed() ? null : sourcePage;
   }
 
   /**
    * 静默导出前等待页面（含所有嵌套 iframe）彻底加载完成：
    * 1. 等待所有全屏/大面积灰色 loading 遮罩与旋转加载图标（致远 A8 / ElementUI / AntD 等）消失；
-   * 2. 等待真实业务正文渲染达到最小字数并命中预期关键词，避免把转圈加载遮罩打印成 PDF！
+   * 2. 等待真实业务正文渲染达到最小字数并命中预期关键词（NFKC 规范化），避免把转圈加载遮罩打印成 PDF！
    */
   async waitForPageReadyForPdf(
     page: Page,
@@ -1043,7 +1179,7 @@ export class SessionManager {
     const timeoutMs = options?.timeoutMs ?? 14000;
     const minTextLength = options?.minTextLength ?? 16;
     const expectedKeywords = (options?.expectedKeywords || [])
-      .map((k) => k.replace(/\s+/g, '').trim())
+      .map((k) => k.normalize('NFKC').replace(/\s+/g, '').trim())
       .filter((k) => k.length >= 2);
 
     await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
@@ -1080,7 +1216,6 @@ export class SessionManager {
             const vw = Math.max(window.innerWidth, 1);
             const vh = Math.max(window.innerHeight, 1);
 
-            // 1. 显式 loading 遮罩与旋转加载图标（覆盖致远 Seeyon、ElementUI、AntD、Layui 等）
             const explicitMasks = Array.from(
               document.querySelectorAll<HTMLElement>(
                 [
@@ -1109,7 +1244,6 @@ export class SessionManager {
             ).filter((el) => {
               if (!isVis(el)) return false;
               const r = el.getBoundingClientRect();
-              // 忽略纯文本里包含“加载”的普通按钮，仅识别真实遮罩或旋转图
               if (el.tagName === 'IMG') return true;
               const st = getComputedStyle(el);
               const isOverlay = st.position === 'fixed' || st.position === 'absolute';
@@ -1123,7 +1257,6 @@ export class SessionManager {
 
             let hasMask = explicitMasks.length > 0;
 
-            // 2. 兜底检测致远 OA 常见的匿名全屏灰色遮罩层（position:fixed/absolute，覆盖 ≥35% 视口，带灰色半透明背景且文字极少）
             if (!hasMask) {
               const allDivs = Array.from(document.querySelectorAll<HTMLElement>('div'));
               hasMask = allDivs.some((el) => {
@@ -1146,7 +1279,7 @@ export class SessionManager {
               });
             }
 
-            const bodyText = (document.body?.innerText || '').replace(/\s+/g, '');
+            const bodyText = (document.body?.innerText || '').normalize('NFKC').replace(/\s+/g, '');
             return { hasMask, bodyText };
           })
           .catch(() => ({ hasMask: false, bodyText: '' }));
@@ -1161,7 +1294,6 @@ export class SessionManager {
 
       const keywordsOk = expectedKeywords.length === 0 || lastMatched.length > 0;
       if (!anyMaskVisible && lastTextLen >= minTextLength && keywordsOk) {
-        // 遮罩消失且正文就绪后再稳等 350ms，确保图片/公章/表格排版完成绘制
         await new Promise((r) => setTimeout(r, 350));
         return {
           ready: true,
@@ -1215,13 +1347,16 @@ export class SessionManager {
   }
 
   /**
-   * 经过「页面去遮罩等待 → CDP 导出 → pdfjs 文本层质量门禁」全链路核验的安全 PDF 导出器：
-   * 彻底杜绝把灰色转圈加载遮罩、空白页或登录超时页误归档！
+   * 经过「页面去遮罩等待 → CDP 导出 → pdfjs 全页 NFKC 文本层质量门禁」全链路核验的安全 PDF 导出器：
+   * 重试前后均严格强制页面就绪与遮罩消失，彻底杜绝把灰色转圈加载遮罩、空白页、列表页或错单误归档！
    */
   async exportVerifiedPdf(
     page: Page,
     options?: {
       expectedKeywords?: string[];
+      requiredKeywords?: string[];
+      requiredKeywordGroups?: string[][];
+      forbiddenPatterns?: RegExp[];
       minTextLength?: number;
       docLabel?: string;
       waitTimeoutMs?: number;
@@ -1240,30 +1375,17 @@ export class SessionManager {
   }> {
     const docLabel = options?.docLabel || '审批归档 PDF';
     const expectedKeywords = options?.expectedKeywords || [];
+    const readinessKeywords =
+      options?.requiredKeywords && options.requiredKeywords.length > 0
+        ? options.requiredKeywords
+        : expectedKeywords;
     const minTextLength = options?.minTextLength ?? 12;
 
     let readiness = await this.waitForPageReadyForPdf(page, {
-      expectedKeywords,
+      expectedKeywords: readinessKeywords,
       minTextLength,
       timeoutMs: options?.waitTimeoutMs ?? 14000,
     });
-
-    // 若页面明确被 loading 遮罩挡住且正文未就绪，禁止直接归档坏 PDF
-    if (!readiness.ready && readiness.hasLoadingMask) {
-      return {
-        ok: false,
-        pageReadiness: readiness,
-        validation: {
-          ok: false,
-          pageCount: 0,
-          byteLength: 0,
-          textLength: 0,
-          matchedKeywords: [],
-          textPreview: '',
-          reason: `${docLabel}导出前拦截：${readiness.reason}`,
-        },
-      };
-    }
 
     for (let attempt = 0; attempt < 2; attempt++) {
       if (page.isClosed()) {
@@ -1281,9 +1403,30 @@ export class SessionManager {
           },
         };
       }
+
+      // 无论首次还是重试，页面仍有加载遮罩或根本未就绪时均强制拦截，绝不放行打印！
+      if (!readiness.ready && readiness.hasLoadingMask) {
+        return {
+          ok: false,
+          pageReadiness: readiness,
+          validation: {
+            ok: false,
+            pageCount: 0,
+            byteLength: 0,
+            textLength: 0,
+            matchedKeywords: [],
+            textPreview: '',
+            reason: `${docLabel}导出前拦截：${readiness.reason}`,
+          },
+        };
+      }
+
       const pdfBuf = await this.printPageToPdf(page);
       const validation = await validateExportedPdf(pdfBuf, {
         expectedKeywords,
+        requiredKeywords: options?.requiredKeywords,
+        requiredKeywordGroups: options?.requiredKeywordGroups,
+        forbiddenPatterns: options?.forbiddenPatterns,
         minTextLength,
         docLabel,
       });
@@ -1291,12 +1434,24 @@ export class SessionManager {
         return { ok: true, buffer: pdfBuf, validation, pageReadiness: readiness };
       }
       if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 1800));
+        await new Promise((r) => setTimeout(r, 1400));
         readiness = await this.waitForPageReadyForPdf(page, {
-          expectedKeywords,
+          expectedKeywords: readinessKeywords,
           minTextLength,
           timeoutMs: 5000,
         });
+        if (!readiness.ready) {
+          return {
+            ok: false,
+            buffer: pdfBuf,
+            pageReadiness: readiness,
+            validation: {
+              ...validation,
+              ok: false,
+              reason: `${docLabel}重试后页面仍未就绪（${readiness.reason}；${validation.reason}）`,
+            },
+          };
+        }
       } else {
         return { ok: false, buffer: pdfBuf, validation, pageReadiness: readiness };
       }
@@ -1312,7 +1467,7 @@ export class SessionManager {
         textLength: 0,
         matchedKeywords: [],
         textPreview: '',
-        reason: `${docLabel}校验未通过`,
+        reason: `${docLabel}导出校验失败`,
       },
     };
   }

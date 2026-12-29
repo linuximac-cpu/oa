@@ -82,12 +82,40 @@ export class PageAgent {
               return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
             };
             const isSearchFilterControl = (ctrl: HTMLElement): boolean => {
-              if (ctrl.tagName === 'TEXTAREA' || ctrl.tagName === 'SELECT') return false;
               const inp = ctrl as HTMLInputElement;
-              if ((inp.type || '').toLowerCase() === 'search') return true;
+              if (ctrl.tagName === 'INPUT' && (inp.type || '').toLowerCase() === 'search') return true;
               const rawMeta = `${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''} ${inp.name || ''} ${inp.id || ''} ${typeof inp.className === 'string' ? inp.className : ''}`;
-              const hasExplicitSearchWord = /搜索|查询|关键字|关键词|检索|筛选|\bsearch\b|\bfilter\b|\bkeyword\b/i.test(rawMeta);
-              // 若紧邻表单字段标签（如 <td>项目名称</td><td><input/></td> 或 .el-form-item__label），则视为正规表单项而非列表搜索框
+              const hasExplicitSearchWord = /搜索|查询|关键字|关键词|检索|筛选|\bsearch\b|\bfilter\b|\bkeyword\b|\bquery\b/i.test(rawMeta);
+
+              // 检查祖先容器是否属于「列表查询/筛选区」（即使带 label 或 td，只要身处查询工具条/筛选表单也绝不当作业务填报表单！）
+              let parent: HTMLElement | null = ctrl.parentElement;
+              for (let depth = 0; depth < 5 && parent && parent !== document.body; depth++) {
+                const pCls = `${typeof parent.className === 'string' ? parent.className : ''} ${parent.id || ''}`;
+                const pTxt = (parent.innerText || '').slice(0, 260);
+                const buttons = Array.from(
+                  parent.querySelectorAll<HTMLElement>('button, input[type="button"], input[type="submit"], a.btn, .el-button')
+                ).map((b) => (b.innerText || (b as HTMLInputElement).value || '').replace(/\s+/g, ''));
+                const hasQueryBtn = buttons.some((t) => /^(查询|搜索|检索|筛选|重置|清空|清空条件)$/.test(t));
+                const hasRealSubmitBtn = buttons.some((t) =>
+                  /^(提交申请|确认提交|正式提交|保存并提交|提交入库|提交验收|发送|提交审批|下一步)$/.test(t)
+                );
+                if (hasQueryBtn && !hasRealSubmitBtn) {
+                  return true;
+                }
+                if (
+                  /\b(search|filter|query)[-_]?(bar|box|form|panel|area|toolbar|header)\b|table[-_]?toolbar/i.test(pCls) &&
+                  !hasRealSubmitBtn
+                ) {
+                  return true;
+                }
+                if (/高级搜索|搜索条件|清空条件|保存条件/.test(pTxt) && !hasRealSubmitBtn) {
+                  return true;
+                }
+                parent = parent.parentElement;
+              }
+
+              if (ctrl.tagName === 'TEXTAREA' || ctrl.tagName === 'SELECT') return false;
+
               const tdPrev = ctrl.closest('td')?.previousElementSibling;
               const hasTdFormLabel = Boolean(tdPrev?.textContent?.trim() && !tdPrev.querySelector('input,select,textarea'));
               const explicitFormItem = ctrl.closest('.el-form-item, .ant-form-item, .form-group, .field-row');
@@ -96,27 +124,6 @@ export class PageAgent {
               );
               if (hasExplicitSearchWord && !hasTdFormLabel && !hasExplicitFormLabel) {
                 return true;
-              }
-              // 检查是否身处搜索栏容器（如带搜索放大镜图标 / 「高级搜索」「搜索条件」「清空条件」工具条）
-              let parent: HTMLElement | null = ctrl.parentElement;
-              for (let depth = 0; depth < 3 && parent && parent !== document.body; depth++) {
-                const pCls = typeof parent.className === 'string' ? parent.className : '';
-                const pTxt = (parent.innerText || '').slice(0, 120);
-                const hasSearchIcon = Boolean(
-                  parent.querySelector(
-                    '[class*="search"], [class*="Search"], [title*="搜索"], [aria-label*="搜索"], button[class*="search"]'
-                  )
-                );
-                if (
-                  !hasTdFormLabel &&
-                  !hasExplicitFormLabel &&
-                  (/search|filter|query|toolbar/i.test(pCls) ||
-                    /高级搜索|搜索条件|清空条件|保存条件/.test(pTxt) ||
-                    (hasSearchIcon && parent.querySelectorAll('input:not([type="hidden"])').length === 1))
-                ) {
-                  return true;
-                }
-                parent = parent.parentElement;
               }
               return false;
             };
@@ -1763,27 +1770,57 @@ export class PageAgent {
   }
 
   /**
-   * 处理致远 OA 点击「打印」后弹出的「打印设置」小窗口：
-   * 1. 跨所有可见 frame 识别「打印设置」弹窗（含「表单 / 正文 / 处理意见」复选框）；
-   * 2. 自动确保勾选「表单」「正文」「处理意见（审批意见）」；
-   * 3. 通过顶层命中检测点击「确定」，并捕获新弹出的 `printForm.jsp` 打印预览页！
+   * 统一处理致远 OA 两种打印设置/工具栏形态（仅作用于当前目标窗口，绝不误扫无关旧窗口）：
+   * - 形态 A（现场截图 `printForm.jsp` 工具栏，9项复选框 + 左上角第二次「打印」）：
+   *   按可访问名称 / label[for] / 单选包裹 label / 紧邻兄弟文字精确解析每项（兼容共用长父容器 D3），
+   *   仅勾选【正文、原协同意见、处理人意见区】，强制取消其余勾选并回读全集；三项不齐或存在歧义立即中止不打印；
+   *   等待意见区刷新后再触发第二次「打印」并核验真实输出目标（弹窗 / 打印子框架 / window.print 调用）。
+   * - 形态 B（详情页内「打印设置」弹窗：表单 / 正文 / 处理意见 → 确定）：
+   *   同样按精确标签解析、清除额外勾选并回读核验三项齐全后，点击顶层「确定」捕获打印预览页。
    */
   async handleSeeyonPrintSettingsDialog(
-    page: Page
-  ): Promise<{ found: boolean; confirmed: boolean; printPage?: Page; checkedLabels: string[] }> {
+    page: Page,
+    options?: { expectedTitleKeys?: string[]; waitForToolbarMs?: number }
+  ): Promise<{
+    found: boolean;
+    mode?: 'toolbar_9' | 'settings_modal';
+    confirmed: boolean;
+    verifiedExactSet?: boolean;
+    printPage?: Page;
+    checkedLabels: string[];
+    missingLabels?: string[];
+    extraLabels?: string[];
+    invokedWindowPrint?: boolean;
+    reason?: string;
+  }> {
     if (page.isClosed()) return { found: false, confirmed: false, checkedLabels: [] };
 
-    const candidatePages = [
-      ...page.context().pages().filter((p) => !p.isClosed() && p !== page),
-      page,
-    ];
+    const waitMs = options?.waitForToolbarMs ?? 0;
+    const deadline = Date.now() + Math.max(0, waitMs);
 
-    let dialogPage: Page | null = null;
+    type ProbeRes = {
+      found: boolean;
+      mode?: 'toolbar_9' | 'settings_modal';
+      verifiedExactSet: boolean;
+      checkedLabels: string[];
+      missingLabels: string[];
+      extraLabels: string[];
+      ambiguousCount: number;
+      reason?: string;
+    };
+
     let dialogFrame: Frame | null = null;
-    const checkedLabels: string[] = [];
+    let probeResult: ProbeRes = {
+      found: false,
+      verifiedExactSet: false,
+      checkedLabels: [],
+      missingLabels: [],
+      extraLabels: [],
+      ambiguousCount: 0,
+    };
 
-    for (const p of candidatePages) {
-      for (const frame of this.getActiveFrames(p)) {
+    const runProbeOnce = async (): Promise<{ frame: Frame | null; res: ProbeRes }> => {
+      for (const frame of this.getActiveFrames(page)) {
         if (await this.isFrameVisuallyHidden(frame)) continue;
         const hit = await frame
           .evaluate(() => {
@@ -1792,84 +1829,464 @@ export class PageAgent {
               const st = getComputedStyle(el);
               return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
             };
+            const norm = (s: string) => s.normalize('NFKC').replace(/[\s：:、,，()（）]+/g, '').trim();
+
+            // 精确定位单个 checkbox 的自身标签，绝不因共用长父容器（如 D3）丢失选项！
+            const resolveCheckboxLabel = (cb: HTMLInputElement): string => {
+              const aria = cb.getAttribute('aria-label');
+              if (aria && norm(aria)) return norm(aria);
+              const labelledBy = cb.getAttribute('aria-labelledby');
+              if (labelledBy) {
+                const txt = labelledBy
+                  .split(/\s+/)
+                  .map((id) => document.getElementById(id)?.textContent || '')
+                  .join(' ');
+                if (norm(txt)) return norm(txt);
+              }
+              if (cb.id) {
+                const explicit = document.querySelector(`label[for="${CSS.escape(cb.id)}"]`);
+                if (explicit?.textContent && norm(explicit.textContent)) {
+                  return norm(explicit.textContent);
+                }
+              }
+              const closestLbl = cb.closest('label');
+              if (closestLbl && closestLbl.querySelectorAll('input[type="checkbox"], input[type="radio"]').length === 1) {
+                const t = norm(closestLbl.innerText || closestLbl.textContent || '');
+                if (t && t.length <= 24) return t;
+              }
+
+              // 沿紧邻后续兄弟节点扫描（直到遇到下一个 input / button / br / hr 为止）
+              const readAdjacent = (dir: 'next' | 'prev'): string => {
+                let cur: Node | null = dir === 'next' ? cb.nextSibling : cb.previousSibling;
+                const chunks: string[] = [];
+                let steps = 0;
+                while (cur && steps < 6) {
+                  steps++;
+                  if (cur.nodeType === Node.TEXT_NODE) {
+                    const t = (cur.textContent || '').trim();
+                    if (t) {
+                      chunks.push(t);
+                      break;
+                    }
+                  } else if (cur.nodeType === Node.ELEMENT_NODE) {
+                    const el = cur as HTMLElement;
+                    if (/^(INPUT|BUTTON|BR|HR|SELECT|TEXTAREA|TABLE|DIV)$/.test(el.tagName)) {
+                      if (el.tagName === 'DIV' && !el.querySelector('input, button') && (el.innerText || '').trim().length <= 18) {
+                        chunks.push(el.innerText || '');
+                      }
+                      break;
+                    }
+                    if (el.querySelector('input, button')) break;
+                    const t = (el.innerText || el.textContent || '').trim();
+                    if (t) {
+                      chunks.push(t);
+                      break;
+                    }
+                  }
+                  cur = dir === 'next' ? cur.nextSibling : cur.previousSibling;
+                }
+                return norm(chunks.join(''));
+              };
+
+              const nextTxt = readAdjacent('next');
+              if (nextTxt && nextTxt.length <= 20) return nextTxt;
+              const prevTxt = readAdjacent('prev');
+              if (prevTxt && prevTxt.length <= 20) return prevTxt;
+
+              const titleAttr = norm(cb.getAttribute('title') || '');
+              if (titleAttr && titleAttr.length <= 20) return titleAttr;
+              const valAttr = norm(cb.value || '');
+              if (valAttr && /[\u4e00-\u9fa5]/.test(valAttr) && valAttr.length <= 20) return valAttr;
+              return '';
+            };
+
             const modalSelectors =
               '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
             const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
-            const scope: HTMLElement | Document =
-              visModals.find((m) => /打印设置|打印范围|处理意见|表单/.test(m.innerText || '')) || document;
+            const printModal = visModals.find((m) =>
+              /打印设置|打印范围|打印内容|打印选项|原协同意见|处理人意见区|处理意见/.test(m.innerText || '')
+            );
 
-            const txt = (scope instanceof Document ? document.body?.innerText : scope.innerText) || '';
-            const hasTitle = /打印设置|打印内容|打印范围|打印选项/.test(txt);
-            const optionHits = ['表单', '正文', '处理意见', '审批意见', '意见'].filter((k) => txt.includes(k));
+            const toolbarSelectors =
+              '.print_toolbar, .print-toolbar, #printToolbar, #print_bar, .toolbar, .print-bar, .print_head, .print-header, [class*="printToolbar"], [id*="printTool"]';
+            const visToolbars = Array.from(document.querySelectorAll<HTMLElement>(toolbarSelectors)).filter(isVis);
+            const printToolbar = visToolbars.find(
+              (tb) => tb.querySelectorAll('input[type="checkbox"]').length >= 2
+            );
+
+            const scope: HTMLElement | Document = printModal || printToolbar || document;
             const checkboxes = Array.from(scope.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).filter(
               (el) => isVis(el) && !el.disabled
             );
-
-            if (!((hasTitle && (checkboxes.length > 0 || optionHits.length >= 1)) || (optionHits.length >= 2 && checkboxes.length >= 2))) {
-              return { found: false, labels: [] as string[] };
+            if (checkboxes.length < 2) {
+              return {
+                found: false,
+                verifiedExactSet: false,
+                checkedLabels: [] as string[],
+                missingLabels: [] as string[],
+                extraLabels: [] as string[],
+                ambiguousCount: 0,
+              };
             }
 
-            const wantPatterns = [/表单/, /正文/, /处理意见|审批意见|意见/];
-            const labels: string[] = [];
+            const entries = checkboxes.map((cb) => ({ cb, label: resolveCheckboxLabel(cb) }));
+            const resolvedLabels = entries.map((e) => e.label).filter(Boolean);
+            const scopeTxt = (scope instanceof Document ? document.body?.innerText : scope.innerText) || '';
 
-            for (const cb of checkboxes) {
-              const rowText = (
-                cb.closest('label')?.innerText ||
-                (cb.id ? document.querySelector(`label[for="${CSS.escape(cb.id)}"]`)?.textContent : '') ||
-                cb.parentElement?.innerText ||
-                ''
-              )
-                .replace(/\s+/g, '')
-                .trim();
-              if (!rowText || rowText.length > 24) continue;
-              const wanted = wantPatterns.some((re) => re.test(rowText));
-              if (wanted) {
-                if (!cb.checked) {
-                  cb.click();
-                }
-                labels.push(rowText);
+            const isToolbar9 =
+              resolvedLabels.some((l) => /原协同意见|处理人意见区/.test(l)) ||
+              (/原协同意见/.test(scopeTxt) && /处理人意见区/.test(scopeTxt)) ||
+              (/printForm/i.test(location.href) && checkboxes.length >= 4);
+
+            const hasModalTitle = /打印设置|打印内容|打印范围|打印选项/.test(scopeTxt);
+            const isLegacyModal =
+              !isToolbar9 &&
+              (Boolean(printModal) ||
+                hasModalTitle ||
+                (resolvedLabels.some((l) => l === '表单') &&
+                  resolvedLabels.some((l) => l === '正文') &&
+                  resolvedLabels.some((l) => /处理意见|审批意见/.test(l))));
+
+            if (!isToolbar9 && !isLegacyModal) {
+              return {
+                found: false,
+                verifiedExactSet: false,
+                checkedLabels: [] as string[],
+                missingLabels: [] as string[],
+                extraLabels: [] as string[],
+                ambiguousCount: 0,
+              };
+            }
+
+            const mode: 'toolbar_9' | 'settings_modal' = isToolbar9 ? 'toolbar_9' : 'settings_modal';
+            const requiredSpecs: { canonical: string; match: (lbl: string) => boolean }[] =
+              mode === 'toolbar_9'
+                ? [
+                    { canonical: '正文', match: (l) => l === '正文' || l === '协同正文' },
+                    { canonical: '原协同意见', match: (l) => l === '原协同意见' },
+                    { canonical: '处理人意见区', match: (l) => l === '处理人意见区' || l === '处理人意见' },
+                  ]
+                : [
+                    { canonical: '表单', match: (l) => l === '表单' },
+                    { canonical: '正文', match: (l) => l === '正文' },
+                    { canonical: '处理意见', match: (l) => l === '处理意见' || l === '审批意见' },
+                  ];
+
+            const ambiguousCount = entries.filter((e) => !e.label).length;
+            const targetEntries = new Map<string, { cb: HTMLInputElement; label: string }[]>();
+            for (const spec of requiredSpecs) {
+              const hits = entries.filter((e) => e.label && spec.match(e.label));
+              targetEntries.set(spec.canonical, hits);
+            }
+
+            const missingBefore = requiredSpecs
+              .filter((s) => (targetEntries.get(s.canonical)?.length || 0) !== 1)
+              .map((s) => s.canonical);
+
+            if (missingBefore.length > 0 || ambiguousCount > 0) {
+              return {
+                found: true,
+                mode,
+                verifiedExactSet: false,
+                checkedLabels: entries.filter((e) => e.cb.checked).map((e) => e.label || '未知选项'),
+                missingLabels: missingBefore,
+                extraLabels: [] as string[],
+                ambiguousCount,
+                reason:
+                  ambiguousCount > 0
+                    ? `打印选项存在 ${ambiguousCount} 个无法精确识别标签的复选框（已停止打印防错勾）`
+                    : `打印选项不完整或存在歧义（缺少/重复：${missingBefore.join('、')}）`,
+              };
+            }
+
+            const wantedCbs = new Set<HTMLInputElement>();
+            for (const hits of targetEntries.values()) {
+              wantedCbs.add(hits[0].cb);
+            }
+
+            // 1. 强制取消所有非目标项（处理「已全选」或默认勾选附言/附件/流程日志等情况）
+            // 2. 强制勾选全部 3 个目标项
+            const setCheckbox = (cb: HTMLInputElement, wantChecked: boolean) => {
+              if (cb.checked !== wantChecked) {
+                cb.click();
               }
+              if (cb.checked !== wantChecked) {
+                cb.checked = wantChecked;
+                cb.dispatchEvent(new Event('change', { bubbles: true }));
+                cb.dispatchEvent(new Event('input', { bubbles: true }));
+              }
+            };
+
+            for (const e of entries) {
+              setCheckbox(e.cb, wantedCbs.has(e.cb));
             }
 
-            return { found: true, labels };
+            // 严格回读最终勾选全集！
+            const finalChecked = entries.filter((e) => e.cb.checked);
+            const checkedLabels = finalChecked.map((e) => e.label);
+            const missingAfter = requiredSpecs
+              .filter((s) => !targetEntries.get(s.canonical)![0].cb.checked)
+              .map((s) => s.canonical);
+            const extraAfter = finalChecked.filter((e) => !wantedCbs.has(e.cb)).map((e) => e.label);
+
+            const verifiedExactSet = missingAfter.length === 0 && extraAfter.length === 0 && checkedLabels.length === requiredSpecs.length;
+            return {
+              found: true,
+              mode,
+              verifiedExactSet,
+              checkedLabels,
+              missingLabels: missingAfter,
+              extraLabels: extraAfter,
+              ambiguousCount: 0,
+              reason: verifiedExactSet
+                ? undefined
+                : `打印选项回读校验未通过（缺少：${missingAfter.join('、') || '无'}；多余：${extraAfter.join('、') || '无'}）`,
+            };
           })
-          .catch(() => ({ found: false, labels: [] as string[] }));
+          .catch(
+            (): ProbeRes => ({
+              found: false,
+              verifiedExactSet: false,
+              checkedLabels: [],
+              missingLabels: [],
+              extraLabels: [],
+              ambiguousCount: 0,
+            })
+          );
 
         if (hit.found) {
-          dialogPage = p;
-          dialogFrame = frame;
-          checkedLabels.push(...hit.labels);
-          break;
+          return { frame, res: hit };
         }
       }
-      if (dialogPage) break;
-    }
+      return {
+        frame: null,
+        res: {
+          found: false,
+          verifiedExactSet: false,
+          checkedLabels: [],
+          missingLabels: [],
+          extraLabels: [],
+          ambiguousCount: 0,
+        },
+      };
+    };
 
-    if (!dialogPage || !dialogFrame) {
+    do {
+      const attempt = await runProbeOnce();
+      if (attempt.res.found) {
+        dialogFrame = attempt.frame;
+        probeResult = attempt.res;
+        break;
+      }
+      if (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    } while (Date.now() < deadline);
+
+    if (!probeResult.found || !dialogFrame) {
       return { found: false, confirmed: false, checkedLabels: [] };
     }
 
-    const popupPromise = dialogPage.context().waitForEvent('page', { timeout: 6500 }).catch(() => null);
-    let confirmed = await this.clickTopmostModalConfirm(dialogPage, dialogFrame).catch(() => false);
-    if (!confirmed && !dialogPage.isClosed()) {
-      confirmed = await this.clickByTexts(dialogPage, ['确定', '确 定', '开始打印', '确认打印', '打印'], {
+    // 三项不齐或存在歧义 / 额外勾选未清除 → 严禁点击确认或打印！
+    if (!probeResult.verifiedExactSet) {
+      return {
+        found: true,
+        mode: probeResult.mode,
+        confirmed: false,
+        verifiedExactSet: false,
+        checkedLabels: probeResult.checkedLabels,
+        missingLabels: probeResult.missingLabels,
+        extraLabels: probeResult.extraLabels,
+        reason: probeResult.reason || '打印选项未通过精确回读核验，已停止触发打印',
+      };
+    }
+
+    // 勾选完成后等待意见区/表单区域动态刷新渲染
+    await new Promise((r) => setTimeout(r, 450));
+
+    if (probeResult.mode === 'toolbar_9') {
+      // 在所有活动 frame 挂上无侵入 window.print 观察钩子，防止弹出阻塞系统打印框并可客观验证第二次「打印」是否真实生效
+      for (const f of this.getActiveFrames(page)) {
+        await f
+          .evaluate(() => {
+            const w = window as unknown as {
+              __oaPrintHooked?: boolean;
+              __oaPrintCallCount?: number;
+            };
+            if (!w.__oaPrintHooked) {
+              w.__oaPrintHooked = true;
+              w.__oaPrintCallCount = 0;
+              window.print = () => {
+                w.__oaPrintCallCount = (w.__oaPrintCallCount || 0) + 1;
+              };
+            }
+          })
+          .catch(() => {});
+      }
+
+      const readPrintState = async () => {
+        let calls = 0;
+        let iframeCount = 0;
+        let bodyLen = 0;
+        for (const f of this.getActiveFrames(page)) {
+          const st = await f
+            .evaluate(() => {
+              const w = window as unknown as { __oaPrintCallCount?: number };
+              return {
+                calls: w.__oaPrintCallCount || 0,
+                iframes: document.querySelectorAll('iframe').length,
+                bodyLen: (document.body?.innerText || '').length,
+              };
+            })
+            .catch(() => ({ calls: 0, iframes: 0, bodyLen: 0 }));
+          calls += st.calls;
+          iframeCount += st.iframes;
+          bodyLen += st.bodyLen;
+        }
+        return { calls, iframeCount, bodyLen, url: page.url() };
+      };
+
+      const beforeState = await readPrintState();
+      const prePages = new Set(page.context().pages());
+      const popupPromise = page.context().waitForEvent('page', { timeout: 3000 }).catch(() => null);
+
+      const clickedSecondPrint = await dialogFrame
+        .evaluate(() => {
+          const isVis = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          const btns = Array.from(
+            document.querySelectorAll<HTMLElement>(
+              'button, a, input[type="button"], input[type="submit"], [role="button"], span[onclick], div[onclick]'
+            )
+          ).filter((el) => {
+            if (!isVis(el)) return false;
+            if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const txt = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
+            return /^(打印|开始打印|打印表单|确认打印)$/.test(txt);
+          });
+          if (btns.length === 0) return false;
+          btns[0].scrollIntoView({ block: 'center' });
+          btns[0].click();
+          return true;
+        })
+        .catch(() => false);
+
+      if (!clickedSecondPrint) {
+        return {
+          found: true,
+          mode: 'toolbar_9',
+          confirmed: false,
+          verifiedExactSet: true,
+          checkedLabels: probeResult.checkedLabels,
+          reason: '打印工具栏未找到可用（非禁用）的第二次「打印」按钮',
+        };
+      }
+
+      const newWin = await popupPromise;
+      if (newWin && !newWin.isClosed()) {
+        await newWin.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
+        await newWin.bringToFront().catch(() => {});
+        return {
+          found: true,
+          mode: 'toolbar_9',
+          confirmed: true,
+          verifiedExactSet: true,
+          checkedLabels: probeResult.checkedLabels,
+          printPage: newWin,
+        };
+      }
+      const otherNew = page
+        .context()
+        .pages()
+        .find((w) => !w.isClosed() && !prePages.has(w));
+      if (otherNew) {
+        await otherNew.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
+        return {
+          found: true,
+          mode: 'toolbar_9',
+          confirmed: true,
+          verifiedExactSet: true,
+          checkedLabels: probeResult.checkedLabels,
+          printPage: otherNew,
+        };
+      }
+
+      await new Promise((r) => setTimeout(r, 450));
+      const afterState = await readPrintState();
+      const triggered =
+        afterState.calls > beforeState.calls ||
+        afterState.url !== beforeState.url ||
+        afterState.iframeCount > beforeState.iframeCount ||
+        Math.abs(afterState.bodyLen - beforeState.bodyLen) >= 12;
+
+      if (!triggered) {
+        return {
+          found: true,
+          mode: 'toolbar_9',
+          confirmed: false,
+          verifiedExactSet: true,
+          checkedLabels: probeResult.checkedLabels,
+          invokedWindowPrint: false,
+          reason: '点击第二次「打印」按钮无效（未触发 window.print、新窗口、跳转或打印视图变化）',
+        };
+      }
+
+      return {
+        found: true,
+        mode: 'toolbar_9',
+        confirmed: true,
+        verifiedExactSet: true,
+        checkedLabels: probeResult.checkedLabels,
+        invokedWindowPrint: afterState.calls > beforeState.calls,
+        printPage: page,
+      };
+    }
+
+    // 形态 B：详情页「打印设置」小窗口 → 点顶层「确定」
+    const popupPromise = page.context().waitForEvent('page', { timeout: 6500 }).catch(() => null);
+    let confirmed = await this.clickTopmostModalConfirm(page, dialogFrame).catch(() => false);
+    if (!confirmed && !page.isClosed()) {
+      confirmed = await this.clickByTexts(page, ['确定', '确 定', '开始打印', '确认打印', '打印'], {
         interactiveOnly: true,
       }).catch(() => false);
     }
 
     if (!confirmed) {
-      return { found: true, confirmed: false, checkedLabels };
+      return {
+        found: true,
+        mode: 'settings_modal',
+        confirmed: false,
+        verifiedExactSet: true,
+        checkedLabels: probeResult.checkedLabels,
+        reason: '未能点击「打印设置」弹窗的确定按钮',
+      };
     }
 
     const newWin = await popupPromise;
     if (newWin && !newWin.isClosed()) {
       await newWin.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
       await newWin.bringToFront().catch(() => {});
-      return { found: true, confirmed: true, printPage: newWin, checkedLabels };
+      return {
+        found: true,
+        mode: 'settings_modal',
+        confirmed: true,
+        verifiedExactSet: true,
+        printPage: newWin,
+        checkedLabels: probeResult.checkedLabels,
+      };
     }
 
     await new Promise((r) => setTimeout(r, 700));
-    return { found: true, confirmed: true, checkedLabels };
+    return {
+      found: true,
+      mode: 'settings_modal',
+      confirmed: true,
+      verifiedExactSet: true,
+      checkedLabels: probeResult.checkedLabels,
+    };
   }
 
   /**
@@ -2846,13 +3263,15 @@ export class PageAgent {
       return { logs, questionsForUser: [] };
     }
 
-    // 2. 唤醒通义千问页面自感知决策（已配置 API Key 且开启视觉自愈时，默认附带整页截图走 qwen-vl-max 看图补位！）
+    // 2. 唤醒通义千问页面自感知决策（统一复用跨全部子框架的敏感登录/密码页安全边界，绝不外发密码页截图或字段！）
+    const isSensitivePage = await this.visualRescue.isSensitiveAuthPage(params.page);
+    if (isSensitivePage) {
+      return { logs, questionsForUser: [] };
+    }
     let screenshotBase64: string | undefined;
     const shouldCaptureVisual =
       params.includeScreenshot ??
-      (this.qwen.isConfigured() &&
-        this.db.getSettings().visualRescueEnabled !== false &&
-        !/\/(login|cas\/login|sso\/login)/i.test(params.page.url()));
+      (this.qwen.isConfigured() && this.db.getSettings().visualRescueEnabled !== false);
     if (shouldCaptureVisual && !params.page.isClosed()) {
       const buf = await params.page.screenshot({ type: 'png' }).catch(() => null);
       if (buf) screenshotBase64 = buf.toString('base64');

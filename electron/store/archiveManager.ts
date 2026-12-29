@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -74,9 +75,9 @@ function defaultAttachmentFlags(kind: AttachmentKind): {
 
 /**
  * 本地文件系统直写归档管理器：
- * - 按北京时间 `{YYYY-MM}_{项目简称}` 建档，彻底摆脱 Chrome 下载沙箱；
- * - 导入工作簿/PDF/图片时自动内容识别（是否采购明细表、是否电子发票、是否预算/报价/验收单），
- *   并强制按事项名称规范改名保存（≤50 汉字护栏）。
+ * - 按北京时间 `{YYYY-MM}_{项目简称}` 建档（同月同简称自动按事项 ID 后缀隔离防覆盖），彻底摆脱 Chrome 下载沙箱；
+ * - 全部归档写入采用「写临时文件 → 校验长度与页数 → 原子 rename 替换」，写入中断或校验失败时历史旧件 100% 保持原样；
+ * - 支持同类多条资产按入库单号/明细键独立存储，绝不互相覆盖。
  */
 export class ArchiveManager {
   constructor(
@@ -89,16 +90,27 @@ export class ArchiveManager {
     const rootDir = settings.archiveRootDir;
     fs.mkdirSync(rootDir, { recursive: true });
 
-    if (caseData.archiveDirPath && fs.existsSync(caseData.archiveDirPath)) {
-      return caseData.archiveDirPath;
+    const latest = this.db.getCase(caseData.id);
+    const savedDir = latest?.archiveDirPath || caseData.archiveDirPath;
+    if (savedDir && fs.existsSync(savedDir)) {
+      return savedDir;
     }
 
     const ym = formatBeijingYearMonth(caseData.createdAt || new Date());
-    const folderName = buildArchiveFolderName(caseData.shortName || caseData.projectName || caseData.id, ym);
-    const fullDir = path.join(rootDir, folderName);
+    const baseFolderName = buildArchiveFolderName(caseData.shortName || caseData.projectName || caseData.id, ym);
+    let fullDir = path.join(rootDir, baseFolderName);
+
+    // 若同月同简称目录已被其他事项占用（或已存在非空目录且不属于本事项），按事项 ID 后缀隔离，严防不同事项互相覆盖！
+    const otherCases = this.db.listCases().filter((c) => c.id !== caseData.id);
+    const claimedByOther = otherCases.some((c) => c.archiveDirPath === fullDir);
+    if (claimedByOther || (fs.existsSync(fullDir) && !savedDir && fs.readdirSync(fullDir).length > 0)) {
+      const idSuffix = caseData.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6) || Date.now().toString(36).slice(-6);
+      fullDir = path.join(rootDir, `${baseFolderName}_${idSuffix}`);
+    }
+
     fs.mkdirSync(fullDir, { recursive: true });
-    if (caseData.archiveDirPath !== fullDir) {
-      this.db.upsertCase({ ...caseData, archiveDirPath: fullDir });
+    if (latest && latest.archiveDirPath !== fullDir) {
+      this.db.patchCase(caseData.id, { archiveDirPath: fullDir });
     }
     return fullDir;
   }
@@ -112,12 +124,18 @@ export class ArchiveManager {
       photoIndex?: number;
       originalName?: string;
       customLabel?: string;
+      assetEntryNo?: string;
+      itemIndex?: number;
+      itemKey?: string;
       status?: AttachmentMeta['status'];
       note?: string;
       replaceExistingOfKind?: boolean;
     }
   ): Promise<AttachmentMeta> {
     const nodeBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    if (nodeBuf.byteLength === 0) {
+      throw new Error('归档拦截：禁止写入 0 字节空文件');
+    }
     const secCheck = detectSensitiveCredentialFile(extra?.originalName || '', nodeBuf);
     if (secCheck.blocked) {
       throw new Error(secCheck.reason || '安全拦截：禁止归档包含敏感密钥或 API Key 的文件');
@@ -126,19 +144,41 @@ export class ArchiveManager {
     const dir = this.ensureCaseArchiveDir(caseData);
     const { fileName } = getStandardAttachmentName(kind, caseData.shortName || caseData.projectName, extra);
     const targetPath = path.join(dir, fileName);
-    fs.writeFileSync(targetPath, nodeBuf);
 
     const mimeType = guessMimeType(fileName);
     const isPdf = mimeType === 'application/pdf';
-    const pageCount = isPdf ? await countPdfPages(Uint8Array.from(nodeBuf).buffer) : 0;
+    const sha256 = crypto.createHash('sha256').update(nodeBuf).digest('hex');
+
+    // 先写同目录临时文件并校验字节数与 PDF 页数，验证完全通过后再原子 rename 替换目标文件（中断/失败绝不破坏旧件！）
+    const tmpPath = path.join(dir, `.${fileName}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+    let pageCount = 0;
+    try {
+      fs.writeFileSync(tmpPath, nodeBuf);
+      const stat = fs.statSync(tmpPath);
+      if (stat.size !== nodeBuf.byteLength) {
+        throw new Error(`临时文件写入不完整（预期 ${nodeBuf.byteLength} 字节，实际 ${stat.size} 字节）`);
+      }
+      pageCount = isPdf ? await countPdfPages(Uint8Array.from(nodeBuf).buffer) : 0;
+      fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore temp cleanup failure
+      }
+      throw err;
+    }
 
     const existingList = this.db.listAttachments(caseData.id);
-    const existing = extra?.replaceExistingOfKind
-      ? existingList.find((a) => a.kind === kind)
-      : existingList.find((a) => a.localPath === targetPath);
+    const existing = extra?.itemKey
+      ? existingList.find((a) => a.kind === kind && a.itemKey === extra.itemKey)
+      : extra?.replaceExistingOfKind
+        ? existingList.find((a) => a.kind === kind && !a.itemKey)
+        : existingList.find((a) => a.localPath === targetPath);
 
     const flags = defaultAttachmentFlags(kind);
     const now = new Date().toISOString();
+    const nextArchiveVersion = (existing?.archiveVersion || 0) + 1;
 
     const meta: AttachmentMeta = {
       id: existing?.id || `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -156,6 +196,9 @@ export class ArchiveManager {
       createdAt: existing?.createdAt || now,
       updatedAt: now,
       note: extra?.note,
+      archiveVersion: nextArchiveVersion,
+      sha256,
+      itemKey: extra?.itemKey ?? existing?.itemKey,
     };
 
     return this.db.upsertAttachment(meta);

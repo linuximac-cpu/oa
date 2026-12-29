@@ -22,6 +22,8 @@ export interface VisualRescueRequest {
   expectCloseOnSuccess?: boolean;
   /** 跳过旧经验回放，直接触发视觉 AI 重新探索修正 */
   skipReplay?: boolean;
+  /** 是否强制要求业务只读验证器（提交类意图默认强制） */
+  requireValidator?: boolean;
   maxTurns?: number;
   /** 可选：自定义回调校验（用于额外核验回放或视觉操作是否真正达成） */
   verifySuccess?: (page: Page) => Promise<boolean>;
@@ -107,13 +109,16 @@ function generalizeValueToTemplate(val: string | undefined, variables?: Record<s
   return clean;
 }
 
+function isWriteLikeIntent(intentKey: string): boolean {
+  return /(submit|send|approve|addsign|confirm_submit|push|apply_submit)/i.test(intentKey || '');
+}
+
 /**
- * 视觉读屏自愈 + 交互动作经验库引擎（v1.1.0）：
- * 1. 先尝试 0 Token 回放「站点交互经验库（LearnedUiAction）」，并校验结果；
- * 2. 回放失败或尚无经验时，跨全部 iframe 执行 elementFromPoint 真实遮挡过滤，仅给视觉最顶层可交互元素贴上 Set-of-Mark 红框数字编号；
- * 3. 调用通义千问视觉模型（qwen-vl-max）看图决策 1~3 步连贯动作，执行后自动复拍验证、多轮纠偏；
- * 4. 成功后自动提取稳定多特征锚点并泛化变量模板，覆写沉淀进本地「站点经验库」（修正旧预判，下次 0 Token 秒过）；
- * 5. 支持「人工示范一次（Teach-by-Demo）」直接录制用户在浏览器里的真实操作并沉淀。
+ * 视觉读屏自愈 + 交互动作经验库引擎（v1.3.0 结果核验闭环版）：
+ * 1. 先尝试 0 Token 回放「站点交互经验库（LearnedUiAction）」，并强制经过业务结果校验；
+ * 2. 回放失败或尚无经验时，每轮截屏前均跨全部子框架复查敏感登录/密码页边界，严防重定向或子框架泄漏；
+ * 3. 提交类意图强制要求只读业务验证器，拒绝模型空转误判「done」并将无效操作沉淀入库；
+ * 4. 人工示范先以 candidate 候选态保存，经真实业务验证通过后自动升级为 verified 正式经验。
  */
 export class VisualRescueAgent {
   constructor(
@@ -127,24 +132,35 @@ export class VisualRescueAgent {
   }
 
   /**
-   * 安全边界：严禁对统一认证登录页 / 含密码输入框页面进行云端截屏读屏！
+   * 统一安全边界：严禁对统一认证登录页 / 任意子框架含密码输入框或登录凭据区进行云端截屏读屏！
    */
-  private async isSensitiveAuthPage(page: Page): Promise<boolean> {
+  async isSensitiveAuthPage(page: Page): Promise<boolean> {
     if (page.isClosed()) return true;
-    const url = page.url();
-    if (/\/(login|cas\/login|sso\/login|oauth)/i.test(url)) return true;
+    const authUrlRe = /\/(login|cas\/login|sso\/login|oauth|auth\/login|signin)/i;
+    if (authUrlRe.test(page.url() || '')) return true;
     for (const frame of this.getActiveFrames(page)) {
-      const hasPwd = await frame
+      if (authUrlRe.test(frame.url() || '')) return true;
+      const hasSensitive = await frame
         .evaluate(() => {
-          const pwds = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]'));
-          return pwds.some((el) => {
+          const isVis = (el: HTMLElement) => {
             const r = el.getBoundingClientRect();
             const st = getComputedStyle(el);
             return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
-          });
+          };
+          const pwds = Array.from(
+            document.querySelectorAll<HTMLInputElement>(
+              'input[type="password"], input[autocomplete="current-password"], input[autocomplete="new-password"], input[autocomplete="one-time-code"]'
+            )
+          );
+          if (pwds.some((el) => isVis(el))) return true;
+          const bodyTxt = (document.body?.innerText || '').slice(0, 600);
+          if (/统一身份认证|扫码登录|企业微信扫码|密码登录/.test(bodyTxt) && document.querySelector('input')) {
+            return true;
+          }
+          return false;
         })
         .catch(() => false);
-      if (hasPwd) return true;
+      if (hasSensitive) return true;
     }
     return false;
   }
@@ -682,7 +698,10 @@ export class VisualRescueAgent {
   }
 
   /**
-   * 尝试 0 Token 回放「站点交互经验库」中已沉淀的操作配方，并校验回放结果！
+   * 尝试 0 Token 回放「站点交互经验库」中已沉淀的操作配方，并强制经过业务结果校验！
+   * - 跨 pageSignature 经验与人工示范 candidate 候选经验必须提供 verifySuccess 业务验证器才允许回放；
+   * - 提交/写入类意图无 verifySuccess 时拒绝盲目回放；
+   * - 绝不在未执行 verifySuccess 前因页面关闭而直接判成功。
    */
   async tryReplayLearnedUiAction(params: {
     page: Page;
@@ -690,20 +709,33 @@ export class VisualRescueAgent {
     intentKey: string;
     variables?: Record<string, string>;
     expectCloseOnSuccess?: boolean;
+    requireValidator?: boolean;
     verifySuccess?: (page: Page) => Promise<boolean>;
   }): Promise<{ replayed: boolean; action?: LearnedUiAction; failReason?: string }> {
     if (params.page.isClosed()) return { replayed: false, failReason: '页面已关闭' };
+    const mustHaveValidator = Boolean(params.requireValidator || isWriteLikeIntent(params.intentKey));
+    if (mustHaveValidator && !params.verifySuccess) {
+      return { replayed: false, failReason: '提交/写入类动作缺少只读业务验证器，禁止无校验回放' };
+    }
+
     const sig = buildUiPageSignature(params.page.url());
     const all = this.db
       .listLearnedUiActions(params.system, params.intentKey)
       .filter((a) => a.enabled && a.steps.length > 0);
     if (all.length === 0) return { replayed: false };
 
-    // 优先匹配相同 pageSignature，其次同系统同 intentKey
-    const ordered = [
-      ...all.filter((a) => a.pageSignature === sig),
-      ...all.filter((a) => a.pageSignature !== sig),
-    ];
+    // 优先匹配相同 pageSignature；跨签名经验与 candidate 候选经验仅在具备明确业务验证器时才允许尝试核验回放
+    const exactSig = all.filter((a) => a.pageSignature === sig);
+    const crossSig = params.verifySuccess ? all.filter((a) => a.pageSignature !== sig) : [];
+    const ordered = [...exactSig, ...crossSig].filter((a) => {
+      if (a.verificationState === 'candidate' && !params.verifySuccess) {
+        return false;
+      }
+      return true;
+    });
+    if (ordered.length === 0) return { replayed: false };
+
+    const beforeText = await this.collectAllVisibleText(params.page);
 
     for (const recipe of ordered) {
       let stepFailed = false;
@@ -712,7 +744,17 @@ export class VisualRescueAgent {
       for (let sIdx = 0; sIdx < recipe.steps.length; sIdx++) {
         const step = recipe.steps[sIdx];
         if (params.page.isClosed()) {
-          if (params.expectCloseOnSuccess || recipe.verifyHint?.expectPageClosed) {
+          if (params.verifySuccess) {
+            const customOk = await params.verifySuccess(params.page).catch(() => false);
+            if (customOk) {
+              this.db.markUiActionOutcome(recipe.id, true);
+              return { replayed: true, action: recipe };
+            }
+            stepFailed = true;
+            failDetail = '页面关闭但业务验证未通过';
+            break;
+          }
+          if (!mustHaveValidator && (params.expectCloseOnSuccess || recipe.verifyHint?.expectPageClosed)) {
             this.db.markUiActionOutcome(recipe.id, true);
             return { replayed: true, action: recipe };
           }
@@ -760,19 +802,34 @@ export class VisualRescueAgent {
         return { replayed: false, failReason: failDetail };
       }
 
-      // 回放后校验（含告警检查、页面关闭检查、verifyHint、自定义校验）
+      // 回放后强制统一校验（告警检查 → verifySuccess 业务验证 → verifyHint 客观前后变化检查）
       await new Promise((r) => setTimeout(r, 420));
+
+      if (!params.page.isClosed()) {
+        const alertMsg = await this.detectBlockingAlertText(params.page);
+        if (alertMsg) {
+          this.db.markUiActionOutcome(recipe.id, false);
+          return { replayed: false, failReason: `回放后出现系统提示：${alertMsg}` };
+        }
+      }
+
+      if (params.verifySuccess) {
+        const customOk = await params.verifySuccess(params.page).catch(() => false);
+        if (!customOk) {
+          this.db.markUiActionOutcome(recipe.id, false);
+          return { replayed: false, failReason: '自定义业务结果校验未通过' };
+        }
+        this.db.markUiActionOutcome(recipe.id, true);
+        return { replayed: true, action: recipe };
+      }
+
       if (params.page.isClosed()) {
         if (params.expectCloseOnSuccess || recipe.verifyHint?.expectPageClosed) {
           this.db.markUiActionOutcome(recipe.id, true);
           return { replayed: true, action: recipe };
         }
-      }
-
-      const alertMsg = await this.detectBlockingAlertText(params.page);
-      if (alertMsg) {
         this.db.markUiActionOutcome(recipe.id, false);
-        return { replayed: false, failReason: `回放后出现系统提示：${alertMsg}` };
+        return { replayed: false, failReason: '回放后页面意外关闭' };
       }
 
       if (recipe.verifyHint) {
@@ -785,14 +842,16 @@ export class VisualRescueAgent {
           this.db.markUiActionOutcome(recipe.id, false);
           return { replayed: false, failReason: `预期出现的内容尚未出现：${recipe.verifyHint.expectTextPresent.join('、')}` };
         }
-      }
-
-      if (params.verifySuccess) {
-        const customOk = await params.verifySuccess(params.page).catch(() => false);
-        if (!customOk) {
+        const newlySatisfied =
+          Boolean(recipe.verifyHint.expectTextPresent?.some((t) => t && !beforeText.includes(t) && allText.includes(t))) ||
+          Boolean(recipe.verifyHint.expectTextGone?.some((t) => t && beforeText.includes(t) && !allText.includes(t)));
+        if (!newlySatisfied && recipe.verificationState === 'candidate') {
           this.db.markUiActionOutcome(recipe.id, false);
-          return { replayed: false, failReason: '自定义成功校验未通过' };
+          return { replayed: false, failReason: '候选经验回放未产生可核验的前后业务变化' };
         }
+      } else {
+        this.db.markUiActionOutcome(recipe.id, false);
+        return { replayed: false, failReason: '该经验缺少可核验的业务后置条件，拒绝盲目判定回放成功' };
       }
 
       this.db.markUiActionOutcome(recipe.id, true);
@@ -813,19 +872,31 @@ export class VisualRescueAgent {
   }
 
   /**
-   * 完整自愈主入口：
-   * 1. 若存在已沉淀站点交互经验，先 0 Token 极速回放并验证；
-   * 2. 回放未命中/失效时，自动唤醒通义千问视觉模型（qwen-vl-max）进行多轮标号读屏自愈；
-   * 3. 视觉自愈成功后，自动将正确操作步骤泛化并覆写沉淀进本地「站点经验库」！
+   * 完整自愈主入口（v1.3.0 业务结果校验与逐轮敏感页保护版）：
+   * 1. 若存在已沉淀站点交互经验，先 0 Token 极速回放并用同一验证器校验；
+   * 2. 每轮截屏与调模型前均重新检查主页面及全部子框架是否出现登录/密码区；
+   * 3. 仅当业务验证器（或非写入类意图中新增满足的客观 verifyHint）真实通过后，才允许返回成功并沉淀至站点经验库！
    */
   async rescueOrReplay(req: VisualRescueRequest): Promise<VisualRescueResult> {
     const settings = this.db.getSettings();
     if (settings.visualRescueEnabled === false) {
       return { ok: false, via: 'none', usedLlm: false, stepsExecuted: 0, reason: '已在设置中关闭视觉自愈' };
     }
+
+    const mustHaveValidator = Boolean(req.requireValidator || isWriteLikeIntent(req.intentKey));
     if (req.page.isClosed()) {
+      if (req.verifySuccess) {
+        const ok = await req.verifySuccess(req.page).catch(() => false);
+        return {
+          ok,
+          via: 'none',
+          usedLlm: false,
+          stepsExecuted: 0,
+          reason: ok ? '目标页面已关闭且业务验证通过' : '目标页面已关闭且业务验证未通过',
+        };
+      }
       return {
-        ok: Boolean(req.expectCloseOnSuccess),
+        ok: Boolean(!mustHaveValidator && req.expectCloseOnSuccess),
         via: 'none',
         usedLlm: false,
         stepsExecuted: 0,
@@ -833,10 +904,21 @@ export class VisualRescueAgent {
       };
     }
 
+    if (mustHaveValidator && !req.verifySuccess) {
+      return {
+        ok: false,
+        via: 'none',
+        usedLlm: false,
+        stepsExecuted: 0,
+        reason: `安全拦截：写入/提交类意图（${req.intentKey}）未提供只读业务验证器，拒绝执行无校验视觉自愈`,
+      };
+    }
+
     const initialSignature = buildUiPageSignature(req.page.url());
+    const beforeText = await this.collectAllVisibleText(req.page);
     let effectiveFailureContext = req.failureContext;
 
-    // 第一层：先 0 Token 尝试回放已沉淀站点交互经验！
+    // 第一层：先 0 Token 尝试回放已沉淀站点交互经验（使用同一验证器）！
     if (!req.skipReplay) {
       const replay = await this.tryReplayLearnedUiAction({
         page: req.page,
@@ -844,12 +926,13 @@ export class VisualRescueAgent {
         intentKey: req.intentKey,
         variables: req.variables,
         expectCloseOnSuccess: req.expectCloseOnSuccess,
+        requireValidator: mustHaveValidator,
         verifySuccess: req.verifySuccess,
       });
       if (replay.replayed) {
         req.onLog?.(
           'success',
-          `⚡ 命中站点交互经验库「${replay.action?.intentLabel || req.intentLabel}」，0 Token 自动完成操作`
+          `⚡ 命中站点交互经验库「${replay.action?.intentLabel || req.intentLabel}」，0 Token 自动完成并通过业务验证`
         );
         return {
           ok: true,
@@ -857,7 +940,7 @@ export class VisualRescueAgent {
           usedLlm: false,
           learnedAction: replay.action,
           stepsExecuted: replay.action?.steps.length || 0,
-          observation: '已通过历史沉淀的站点交互经验自动完成',
+          observation: '已通过历史沉淀的站点交互经验自动完成并验证',
         };
       }
       if (replay.failReason) {
@@ -897,10 +980,68 @@ export class VisualRescueAgent {
     const recordedSteps: LearnedUiStep[] = [];
     let lastObservation = '';
     let lastReasoning = '';
+    let usedAnyLlm = false;
+
+    const verifyOutcome = async (
+      decisionVerifyHint?: LearnedUiAction['verifyHint']
+    ): Promise<{ ok: boolean; reason?: string }> => {
+      if (!req.page.isClosed()) {
+        const alertMsg = await this.detectBlockingAlertText(req.page);
+        if (alertMsg) {
+          return { ok: false, reason: `页面仍存在阻塞系统提示：${alertMsg}` };
+        }
+      }
+
+      if (req.verifySuccess) {
+        const passed = await req.verifySuccess(req.page).catch(() => false);
+        return passed
+          ? { ok: true }
+          : { ok: false, reason: '业务只读验证器未通过，拒绝判定成功或沉淀经验' };
+      }
+
+      if (mustHaveValidator) {
+        return { ok: false, reason: '写入/提交类意图缺少业务只读验证器，拒绝判定成功或沉淀经验' };
+      }
+
+      if (req.page.isClosed()) {
+        if (req.expectCloseOnSuccess && recordedSteps.length > 0) {
+          return { ok: true };
+        }
+        return { ok: false, reason: '页面关闭但未满足预期关闭条件' };
+      }
+
+      // 非写入类且省略 verifySuccess 时，必须存在模型声明且经本地独立核实的客观前后变化（拒绝模型空判 done 将无效动作入库！）
+      if (!decisionVerifyHint) {
+        return { ok: false, reason: '未提供独立业务验证器且模型未给出可本地核验的后置条件，拒绝沉淀未经证实的操作' };
+      }
+
+      const afterText = await this.collectAllVisibleText(req.page);
+      const presentList = (decisionVerifyHint.expectTextPresent || []).filter(Boolean);
+      const goneList = (decisionVerifyHint.expectTextGone || []).filter(Boolean);
+      if (presentList.length === 0 && goneList.length === 0) {
+        return { ok: false, reason: '模型后置条件为空，拒绝沉淀未经证实的操作' };
+      }
+
+      if (presentList.some((t) => !afterText.includes(t))) {
+        return { ok: false, reason: `模型声称已完成，但页面未出现预期文本：${presentList.join('、')}` };
+      }
+      if (goneList.some((t) => afterText.includes(t))) {
+        return { ok: false, reason: `模型声称已完成，但预期消失文本仍在页面中：${goneList.join('、')}` };
+      }
+
+      const newlyChanged =
+        presentList.some((t) => !beforeText.includes(t) && afterText.includes(t)) ||
+        goneList.some((t) => beforeText.includes(t) && !afterText.includes(t));
+      if (!newlyChanged) {
+        return { ok: false, reason: '预期文本在操作前已满足，无法证明本次动作产生了有效业务变化，拒绝沉淀' };
+      }
+      return { ok: true };
+    };
 
     for (let turn = 0; turn < maxTurns; turn++) {
       if (req.page.isClosed()) {
-        if (req.expectCloseOnSuccess && recordedSteps.length > 0) {
+        const closedCheck = await verifyOutcome({ expectPageClosed: true });
+        if (closedCheck.ok && recordedSteps.length > 0) {
           const saved = this.db.recordLearnedUiAction({
             system: req.system,
             intentKey: req.intentKey,
@@ -909,16 +1050,17 @@ export class VisualRescueAgent {
             steps: recordedSteps,
             verifyHint: { expectPageClosed: true },
             source: 'qwen_vl_rescue',
+            verificationState: 'verified',
             lastCorrectionNote: lastReasoning || `视觉自愈纠偏：${req.failureContext.slice(0, 80)}`,
           });
           req.onLog?.(
             'success',
-            `✅ 通义千问视觉自愈成功（弹窗已关闭），已将 ${recordedSteps.length} 步正确操作沉淀至「站点经验库」`
+            `✅ 通义千问视觉自愈成功（弹窗已关闭并通过验证），已将 ${recordedSteps.length} 步正确操作沉淀至「站点经验库」`
           );
           return {
             ok: true,
             via: 'qwen_vl_rescue',
-            usedLlm: true,
+            usedLlm: usedAnyLlm,
             observation: lastObservation || '操作完成后目标弹窗已自动关闭',
             reasoning: lastReasoning,
             learnedAction: saved,
@@ -928,10 +1070,23 @@ export class VisualRescueAgent {
         break;
       }
 
+      // 每轮截屏并发送给云端模型前均强制复查敏感页边界（拦截中途重定向登录或子框架动态加载密码框！）
+      if (await this.isSensitiveAuthPage(req.page)) {
+        req.onLog?.('warn', '安全拦截：页面跳转或子框架检测到登录/密码输入区，立即终止云端截屏读屏');
+        return {
+          ok: false,
+          via: 'none',
+          usedLlm: usedAnyLlm,
+          stepsExecuted: recordedSteps.length,
+          reason: '页面跳转或子框架出现登录/密码输入区，按安全策略中止截屏与云端读屏',
+        };
+      }
+
       const { screenshotBase64, candidates, visibleTextSnippet } = await this.captureAnnotatedScreen(req.page);
       const pageUrl = req.page.url();
       const pageTitle = await req.page.title().catch(() => '');
 
+      usedAnyLlm = true;
       const decision = await this.qwen.planNextVisualUiAction({
         system: req.system,
         intentKey: req.intentKey,
@@ -960,12 +1115,10 @@ export class VisualRescueAgent {
       }
 
       if (decision.status === 'done') {
-        if (req.verifySuccess && !req.page.isClosed()) {
-          const verified = await req.verifySuccess(req.page).catch(() => false);
-          if (!verified) {
-            stepHistory.push(`第${turn + 1}轮：模型认为已完成，但本地校验尚未满足，继续观察纠偏`);
-            continue;
-          }
+        const check = await verifyOutcome(decision.verifyHint);
+        if (!check.ok) {
+          stepHistory.push(`第${turn + 1}轮：模型认为已完成，但独立核验未通过（${check.reason}），拒绝直接完成`);
+          continue;
         }
         let saved: LearnedUiAction | undefined;
         if (recordedSteps.length > 0) {
@@ -977,14 +1130,15 @@ export class VisualRescueAgent {
             steps: recordedSteps,
             verifyHint: decision.verifyHint,
             source: 'qwen_vl_rescue',
+            verificationState: 'verified',
             lastCorrectionNote: decision.reasoning || `视觉自愈修正：${req.failureContext.slice(0, 80)}`,
           });
           req.onLog?.(
             'success',
-            `✅ 通义千问视觉自愈成功！已将 ${recordedSteps.length} 步正确操作覆写沉淀至「站点经验库」（下次 0 Token 秒过）：${decision.reasoning.slice(0, 90)}`
+            `✅ 通义千问视觉自愈成功并通过独立核验！已将 ${recordedSteps.length} 步正确操作覆写沉淀至「站点经验库」（下次 0 Token 秒过）：${decision.reasoning.slice(0, 90)}`
           );
         } else {
-          req.onLog?.('success', `✅ 通义千问读屏确认当前目标已达成：${decision.observation}`);
+          req.onLog?.('success', `✅ 通义千问读屏核验当前目标已达成：${decision.observation}`);
         }
         return {
           ok: true,
@@ -1062,51 +1216,52 @@ export class VisualRescueAgent {
       }
     }
 
-    // 循环结束再做一次兜底校验：如果自定义验证或页面关闭其实已经达成，仍算自愈成功并沉淀！
-    if (
-      (req.page.isClosed() && req.expectCloseOnSuccess && recordedSteps.length > 0) ||
-      (!req.page.isClosed() && req.verifySuccess && (await req.verifySuccess(req.page).catch(() => false)) && recordedSteps.length > 0)
-    ) {
-      const saved = this.db.recordLearnedUiAction({
-        system: req.system,
-        intentKey: req.intentKey,
-        intentLabel: req.intentLabel,
-        pageSignature: initialSignature,
-        steps: recordedSteps,
-        verifyHint: req.page.isClosed() ? { expectPageClosed: true } : undefined,
-        source: 'qwen_vl_rescue',
-        lastCorrectionNote: lastReasoning || `视觉自愈纠偏：${req.failureContext.slice(0, 80)}`,
-      });
-      req.onLog?.(
-        'success',
-        `✅ 通义千问视觉自愈已达成目标，已沉淀 ${recordedSteps.length} 步操作至「站点经验库」`
-      );
-      return {
-        ok: true,
-        via: 'qwen_vl_rescue',
-        usedLlm: true,
-        observation: lastObservation,
-        reasoning: lastReasoning,
-        learnedAction: saved,
-        stepsExecuted: recordedSteps.length,
-      };
+    // 循环结束再做一次严格独立核验：只有提供 verifySuccess 且确实通过时才允许收尾沉淀！
+    if (recordedSteps.length > 0 && req.verifySuccess) {
+      const finalCheck = await verifyOutcome(req.page.isClosed() ? { expectPageClosed: true } : undefined);
+      if (finalCheck.ok) {
+        const saved = this.db.recordLearnedUiAction({
+          system: req.system,
+          intentKey: req.intentKey,
+          intentLabel: req.intentLabel,
+          pageSignature: initialSignature,
+          steps: recordedSteps,
+          verifyHint: req.page.isClosed() ? { expectPageClosed: true } : undefined,
+          source: 'qwen_vl_rescue',
+          verificationState: 'verified',
+          lastCorrectionNote: lastReasoning || `视觉自愈纠偏：${req.failureContext.slice(0, 80)}`,
+        });
+        req.onLog?.(
+          'success',
+          `✅ 通义千问视觉自愈已达成目标并通过业务核验，已沉淀 ${recordedSteps.length} 步操作至「站点经验库」`
+        );
+        return {
+          ok: true,
+          via: 'qwen_vl_rescue',
+          usedLlm: usedAnyLlm,
+          observation: lastObservation,
+          reasoning: lastReasoning,
+          learnedAction: saved,
+          stepsExecuted: recordedSteps.length,
+        };
+      }
     }
 
     return {
       ok: false,
       via: 'none',
-      usedLlm: true,
+      usedLlm: usedAnyLlm,
       observation: lastObservation,
       reasoning: lastReasoning,
       stepsExecuted: recordedSteps.length,
-      reason: `通义千问视觉读屏尝试 ${maxTurns} 轮后仍未完全达成目标（最新观察：${lastObservation || '无'}），请查看浏览器现场或点击「我来示范点一次」教会机器人`,
+      reason: `通义千问视觉读屏尝试 ${maxTurns} 轮后仍未通过独立业务核验（最新观察：${lastObservation || '无'}），未沉淀无效经验，请查看浏览器现场或点击「我来示范点一次」`,
     };
   }
 
   /**
    * 「我来示范点一次（Teach-by-Demo）」：
-   * 在浏览器顶部显示非侵入提示条，监听用户在当前页面（跨全部 frame）亲手点击的正确按钮/控件，
-   * 自动提取稳定多特征锚点并沉淀至本地「站点经验库」，以后同类场景 0 Token 自动回放！
+   * 监听用户在当前页面（跨全部 frame）亲手点击的正确按钮/控件，提取稳定多特征锚点。
+   * 若提供 verifySuccess 并在点击后立即核验通过，保存为 verified；否则先存为 candidate 候选态，待下次经真实业务结果核验通过后自动启用升级！
    */
   async recordUserDemonstration(params: {
     page: Page;
@@ -1114,6 +1269,7 @@ export class VisualRescueAgent {
     intentKey: string;
     intentLabel: string;
     timeoutMs?: number;
+    verifySuccess?: (page: Page) => Promise<boolean>;
   }): Promise<{ ok: boolean; action?: LearnedUiAction; message: string }> {
     const { page, system, intentKey, intentLabel, timeoutMs = 30000 } = params;
     if (page.isClosed()) {
@@ -1126,7 +1282,6 @@ export class VisualRescueAgent {
     await page.bringToFront().catch(() => {});
     const pageSignature = buildUiPageSignature(page.url());
 
-    // 注入顶部醒目提示条
     await page
       .evaluate((label: string) => {
         document.getElementById('__oa_teach_banner__')?.remove();
@@ -1203,7 +1358,6 @@ export class VisualRescueAgent {
       )
       .catch(() => {});
 
-    // 向所有活动 frame 挂上一次性的 capture click 监听
     for (const f of this.getActiveFrames(page)) {
       await f
         .evaluate((bName: string) => {
@@ -1248,7 +1402,6 @@ export class VisualRescueAgent {
 
     await Promise.race([waitPromise, new Promise<void>((r) => setTimeout(r, timeoutMs))]);
 
-    // 清理横幅
     if (!page.isClosed()) {
       await page
         .evaluate(() => {
@@ -1267,7 +1420,21 @@ export class VisualRescueAgent {
       action: UiActionType;
       value?: string;
     };
-    const labelHint = cap.anchor.textExact || cap.anchor.textContains || cap.anchor.titleAttr || cap.anchor.classHint || cap.anchor.tagName || '目标控件';
+
+    let verificationState: 'verified' | 'candidate' = 'candidate';
+    if (params.verifySuccess) {
+      await new Promise((r) => setTimeout(r, 450));
+      const verifiedNow = await params.verifySuccess(page).catch(() => false);
+      if (verifiedNow) verificationState = 'verified';
+    }
+
+    const labelHint =
+      cap.anchor.textExact ||
+      cap.anchor.textContains ||
+      cap.anchor.titleAttr ||
+      cap.anchor.classHint ||
+      cap.anchor.tagName ||
+      '目标控件';
     const saved = this.db.recordLearnedUiAction({
       system,
       intentKey,
@@ -1282,13 +1449,20 @@ export class VisualRescueAgent {
         },
       ],
       source: 'user_teach',
-      lastCorrectionNote: `用户亲手示范点击了「${labelHint}」（已沉淀至站点经验库，下次自动照办）`,
+      verificationState,
+      lastCorrectionNote:
+        verificationState === 'verified'
+          ? `用户亲手示范点击「${labelHint}」并已当场通过业务结果核验`
+          : `用户示范点击「${labelHint}」（已暂存为候选经验，待首次业务核验通过后正式启用）`,
     });
 
     return {
       ok: true,
       action: saved,
-      message: `已学会您的示范操作「点击 ${labelHint}」，并永久沉淀至「站点经验库」！`,
+      message:
+        verificationState === 'verified'
+          ? `已学会您的示范操作「点击 ${labelHint}」并通过业务核验，已沉淀至「站点经验库」！`
+          : `已记录您的示范操作「点击 ${labelHint}」为候选经验，下次经真实业务结果核验通过后自动正式启用！`,
     };
   }
 }

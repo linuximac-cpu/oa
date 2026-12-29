@@ -336,6 +336,7 @@ export default function App() {
               opts?: {
                 forceSubmitCurrentStage?: boolean;
                 targetStage?: WorkflowStageId;
+                confirmRecreateAfterVerify?: boolean;
                 oaSubmitEdits?: {
                   oaTitle?: string;
                   oaBody?: string;
@@ -370,6 +371,19 @@ export default function App() {
                 } else {
                   showToast(`已巡检 ${res.checked} 个审批中事项，自动推进 ${res.advanced.length} 个`);
                 }
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onVerifyStageReadOnly={async (caseId, stage) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                const res = await window.oaApi.verifyStageReadOnly(caseId, stage);
+                await refreshAll(caseId);
+                showToast(res.ok ? `🔍 ${res.message}` : `⚠ ${res.message}`);
+              } catch (err) {
+                showToast(`只读核验失败：${err instanceof Error ? err.message : String(err)}`);
               } finally {
                 setBusy(false);
               }

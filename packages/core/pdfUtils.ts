@@ -60,11 +60,21 @@ export interface PdfTextExtractResult {
 }
 
 /**
- * 提取 PDF 前若干页纯文本（复用 pdfjs-dist legacy，供归档 PDF 内容质量硬核验）
+ * Unicode NFKC 规范化并去空白（解决 PDF 字形映射中康熙部首「项⽬」与「项目」等视觉相同但编码不同的误判）
+ */
+export function normalizePdfMatchText(raw: string): string {
+  return String(raw || '')
+    .normalize('NFKC')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+/**
+ * 提取 PDF 全部页面（默认最多 50 页，避免多页长文在 5 页后被截断漏检）纯文本
  */
 export async function extractPdfText(
   buffer: ArrayBuffer | Uint8Array,
-  maxPages = 5
+  maxPages = 50
 ): Promise<PdfTextExtractResult> {
   const bytes = Uint8Array.from(buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer));
   try {
@@ -113,18 +123,30 @@ export interface PdfQualityValidationResult {
   reason?: string;
 }
 
+export interface PdfValidationOptions {
+  /** 宽匹配候选关键词（至少命中 1 个；保持兼容） */
+  expectedKeywords?: string[];
+  /** 强必含关键词（每一个都必须在 NFKC 规范化后的全量文本中出现） */
+  requiredKeywords?: string[];
+  /** 强必含分组（每个分组内至少命中 1 个词，例如 [标题组, 正文片段组, 意见区组]） */
+  requiredKeywordGroups?: string[][];
+  /** 禁止出现的页面特征（如列表页、未提交录入页、泄漏的打印设置工具栏） */
+  forbiddenPatterns?: RegExp[];
+  minTextLength?: number;
+  minBytes?: number;
+  docLabel?: string;
+  maxPages?: number;
+}
+
 /**
  * 归档 PDF 质量硬核验门禁：
- * 拦截全灰 loading 遮罩/转圈图、空白页、会话过期/404错误页，确保导出的 PDF 包含真实业务正文。
+ * 1. 全页提取并做 Unicode NFKC 规范化，解决多页截断与康熙部首字形编码偏差；
+ * 2. 拦截全灰 loading 遮罩/转圈图、空白页、乱码页、会话过期/404页、列表页/未提交录入页；
+ * 3. 支持 requiredKeywords 与 requiredKeywordGroups 强制核验本单标题、正文片段与审批意见区。
  */
 export async function validateExportedPdf(
   buffer: ArrayBuffer | Uint8Array,
-  options?: {
-    expectedKeywords?: string[];
-    minTextLength?: number;
-    minBytes?: number;
-    docLabel?: string;
-  }
+  options?: PdfValidationOptions
 ): Promise<PdfQualityValidationResult> {
   const bytes = Uint8Array.from(buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer));
   const byteLength = bytes.byteLength;
@@ -144,10 +166,11 @@ export async function validateExportedPdf(
     };
   }
 
-  const extracted = await extractPdfText(bytes, 5);
-  const compactText = extracted.text.replace(/\s+/g, '');
+  const extracted = await extractPdfText(bytes, options?.maxPages ?? 50);
+  const normalizedRaw = extracted.text.normalize('NFKC');
+  const compactText = normalizePdfMatchText(normalizedRaw);
   const textLength = compactText.length;
-  const textPreview = extracted.text.replace(/\s+/g, ' ').slice(0, 120);
+  const textPreview = normalizedRaw.replace(/\s+/g, ' ').slice(0, 140);
 
   if (!extracted.ok) {
     return {
@@ -185,8 +208,22 @@ export async function validateExportedPdf(
     };
   }
 
+  // 检测严重乱码 / 替换字符（U+FFFD）占比过高
+  const replacementCount = (normalizedRaw.match(/\uFFFD/g) || []).length;
+  if (replacementCount >= 5 && replacementCount / Math.max(1, textLength) > 0.12) {
+    return {
+      ok: false,
+      pageCount: extracted.pageCount,
+      byteLength,
+      textLength,
+      matchedKeywords: [],
+      textPreview,
+      reason: `${docLabel}文本层存在大量乱码替换符（${replacementCount} 处），字形映射异常`,
+    };
+  }
+
   const errorPattern = /统一身份认证|会话已过期|登录已超时|请重新登录|404\s*Not\s*Found|502\s*Bad\s*Gateway|系统出错了|正在加载中\.\.\./i;
-  if (errorPattern.test(extracted.text) && textLength < 180) {
+  if (errorPattern.test(normalizedRaw) && textLength < 220) {
     return {
       ok: false,
       pageCount: extracted.pageCount,
@@ -198,18 +235,74 @@ export async function validateExportedPdf(
     };
   }
 
-  const keywords = (options?.expectedKeywords || [])
-    .map((k) => k.replace(/\s+/g, '').trim())
-    .filter((k) => k.length >= 2);
-  const matchedKeywords = keywords.filter((k) => compactText.includes(k));
+  if (options?.forbiddenPatterns && options.forbiddenPatterns.length > 0) {
+    for (const pat of options.forbiddenPatterns) {
+      if (pat.test(normalizedRaw) || pat.test(compactText)) {
+        return {
+          ok: false,
+          pageCount: extracted.pageCount,
+          byteLength,
+          textLength,
+          matchedKeywords: [],
+          textPreview,
+          reason: `${docLabel}命中禁止归档的页面特征（疑似列表页、未提交录入页或未隐藏工具栏：${textPreview.slice(0, 60)}）`,
+        };
+      }
+    }
+  }
 
-  if (keywords.length > 0 && matchedKeywords.length === 0) {
+  const matchedSet = new Set<string>();
+
+  const reqKeywords = (options?.requiredKeywords || [])
+    .map((k) => normalizePdfMatchText(k))
+    .filter((k) => k.length >= 2);
+  for (const rk of reqKeywords) {
+    if (!compactText.includes(rk)) {
+      return {
+        ok: false,
+        pageCount: extracted.pageCount,
+        byteLength,
+        textLength,
+        matchedKeywords: Array.from(matchedSet),
+        textPreview,
+        reason: `${docLabel}缺少本单必含正文关键词「${rk}」（疑似错单或缺漏内容；实际片段：${textPreview.slice(0, 60) || '空'}）`,
+      };
+    }
+    matchedSet.add(rk);
+  }
+
+  const reqGroups = options?.requiredKeywordGroups || [];
+  for (const group of reqGroups) {
+    const cleanGroup = group.map((k) => normalizePdfMatchText(k)).filter((k) => k.length >= 2);
+    if (cleanGroup.length === 0) continue;
+    const hit = cleanGroup.find((k) => compactText.includes(k));
+    if (!hit) {
+      return {
+        ok: false,
+        pageCount: extracted.pageCount,
+        byteLength,
+        textLength,
+        matchedKeywords: Array.from(matchedSet),
+        textPreview,
+        reason: `${docLabel}缺少必含内容组（期望至少命中其一：${cleanGroup.slice(0, 4).join(' / ')}；实际片段：${textPreview.slice(0, 60) || '空'}）`,
+      };
+    }
+    matchedSet.add(hit);
+  }
+
+  const keywords = (options?.expectedKeywords || [])
+    .map((k) => normalizePdfMatchText(k))
+    .filter((k) => k.length >= 2);
+  const matchedExpected = keywords.filter((k) => compactText.includes(k));
+  matchedExpected.forEach((k) => matchedSet.add(k));
+
+  if (keywords.length > 0 && matchedExpected.length === 0) {
     return {
       ok: false,
       pageCount: extracted.pageCount,
       byteLength,
       textLength,
-      matchedKeywords: [],
+      matchedKeywords: Array.from(matchedSet),
       textPreview,
       reason: `${docLabel}正文未包含预期业务关键词（期望命中：${keywords.slice(0, 4).join(' / ')}；实际内容片段：${textPreview.slice(0, 50) || '空'}）`,
     };
@@ -220,7 +313,7 @@ export async function validateExportedPdf(
     pageCount: extracted.pageCount,
     byteLength,
     textLength,
-    matchedKeywords,
+    matchedKeywords: Array.from(matchedSet),
     textPreview,
   };
 }

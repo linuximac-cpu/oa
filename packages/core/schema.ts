@@ -109,6 +109,12 @@ export interface AttachmentMeta {
   createdAt: string;
   updatedAt: string;
   note?: string;
+  /** 归档版本号（每次经质检替换自增） */
+  archiveVersion?: number;
+  /** 归档文件 SHA-256 校验值（失败拦截时用于验证旧文件未被篡改） */
+  sha256?: string;
+  /** 同类多明细区分键（如多条资产各自入库单号或明细 ID，避免同类互相覆盖） */
+  itemKey?: string;
 }
 
 export type SharedFieldKey =
@@ -453,6 +459,8 @@ export interface LearnedUiAction {
     expectPageClosed?: boolean;
   };
   source: 'qwen_vl_rescue' | 'user_teach' | 'imported';
+  /** 经验核验状态：人工示范默认以 candidate 候选状态保存，经真实业务验证通过后升级为 verified */
+  verificationState?: 'verified' | 'candidate';
   /** 最近一次视觉自愈或人工纠偏的修正原因说明 */
   lastCorrectionNote?: string;
   hitCount: number;
@@ -461,8 +469,76 @@ export interface LearnedUiAction {
   updatedAt: string;
 }
 
+export type OaApprovalLifecycleState =
+  | 'not_sent'
+  | 'pending_sync'
+  | 'in_progress'
+  | 'finished'
+  | 'rejected'
+  | 'withdrawn'
+  | 'unknown';
+
+export type ProcurementLifecycleState =
+  | 'not_submitted'
+  | 'draft'
+  | 'preparing'
+  | 'in_review'
+  | 'approved'
+  | 'rejected'
+  | 'withdrawn'
+  | 'unknown';
+
+export type StageArchiveState = 'none' | 'archived' | 'failed';
+
+export interface StageVerificationHistoryItem {
+  verified: boolean;
+  summary: string;
+  verifiedAt: string;
+  businessKey?: string;
+  actionType?: string;
+  attemptId?: string;
+  evidenceSource?: string;
+  failureReason?: string;
+}
+
+export interface StageVerificationRecord {
+  verified: boolean;
+  summary: string;
+  verifiedAt: string;
+  /** 客观业务主键（如 OA summaryId/affairId、采购追踪号、资产入库单号、财务单号） */
+  businessKey?: string;
+  /** 动作类型 */
+  actionType?: 'submit' | 'poll' | 'reexport' | 'readonly_verify' | 'manual_confirm';
+  /** 本次执行尝试编号（便于关联日志与防重） */
+  attemptId?: string;
+  /** 提交/操作前快照说明 */
+  beforeValue?: string;
+  /** 提交/操作后实测结果说明 */
+  afterValue?: string;
+  /** 客观证据来源（如 oa_sent_list / procurement_receipt / pdf_content_gate） */
+  evidenceSource?: string;
+  /** 归档版本号 */
+  archiveVersion?: number;
+  /** 核验失败或作废原因 */
+  failureReason?: string;
+  /** 历史核验轨迹（作废旧标志时保留历史不丢失） */
+  history?: StageVerificationHistoryItem[];
+}
+
+export interface AssetCompletedItemRecord {
+  itemKey: string;
+  itemName: string;
+  bucket: AssetBucket;
+  entryNo: string;
+  amount: number;
+  attachmentId?: string;
+  verifiedAt: string;
+}
+
 export interface CaseData {
   id: string;
+  /** 乐观锁版本号（每次落盘自增，防止并发旧快照覆盖新版本） */
+  version?: number;
   createdAt: string;
   updatedAt: string;
   /** 用户原始一句话需求描述 */
@@ -491,11 +567,19 @@ export interface CaseData {
   oaSentConfirmed?: boolean;
   /** 致远 OA 预设加签人员是否已完成加签提交（避免二次回流时重复加签） */
   oaAddSignDone?: boolean;
-  /** 致远 OA 事项 affairId（打开待办/详情时自动采集，便于精准断点中继） */
+  /** 致远 OA 流程实例 summaryId（跨节点恒定主键，用于与单节点 affairId 区分防串单） */
+  oaSummaryId?: string;
+  /** 致远 OA 事项 affairId（打开待办/已发详情时采集，便于精准断点中继） */
   oaAffairId?: string;
+  /** 致远 OA 来源审批状态（与归档结果分离记录） */
+  oaApprovalState?: OaApprovalLifecycleState;
+  /** 致远 OA 审批单归档状态（已办结但 PDF 质检失败时标为 failed，绝不伪装完成或退回等审批） */
+  oaArchiveState?: StageArchiveState;
+  /** 致远 OA 归档失败原因 */
+  oaArchiveError?: string;
   /** 当前 OA 审批环节节点说明（如「已加签给李晋（串发·流程回到我），等待回流」） */
   oaFlowStageNote?: string;
-  /** 后台/手动巡检实时采集的当前待办人姓名（如「侯阳青」「林风人」「李晋」「已结束」） */
+  /** 后台/手动巡检实时采集的当前待办人姓名（如「侯阳青」「林风人」「李晋」「已结束」；回流待同步时清空） */
   oaCurrentApprover?: string;
   lastPollAt?: string;
   lastPollSummary?: string;
@@ -506,28 +590,27 @@ export interface CaseData {
   reviewerName: string;
   procurementTrackingNo: string;
   procurementSubmitDate: string;
+  /** 采购来源系统真实状态（明确区分草稿/准备中/驳回/撤回/审核中/通过） */
+  procurementStatus?: ProcurementLifecycleState;
+  /** 采购申请表归档状态 */
+  procurementArchiveState?: StageArchiveState;
+  /** 采购归档失败原因 */
+  procurementArchiveError?: string;
   deliveryDate: string;
   acceptanceDate: string;
   acceptanceSummary: string;
   financeBizNo: string;
   financeExpenseRow: string; // 默认：委托业务费
   assetEntryNos: string[];
+  /** 已完成入库并归档的资产明细断点记录（多条物资中途失败重跑时绝不重复提交前序条目） */
+  assetCompletedItems?: AssetCompletedItemRecord[];
   items: ProcurementItem[];
   invoices: InvoiceRecord[];
   /** 扩展动态字段（由新规则或 AI 询问后采集的 1 万以上特有字段） */
   extraFields: Record<string, string>;
   stageStatus: Record<WorkflowStageId, StageRunState>;
-  /** 各环节客观核验依据（仅结果核验通过后写入，前端展示“已核验”凭据） */
-  stageVerification?: Partial<
-    Record<
-      WorkflowStageId,
-      {
-        verified: boolean;
-        summary: string;
-        verifiedAt: string;
-      }
-    >
-  >;
+  /** 各环节客观核验依据（含业务键、动作类型、尝试号、证据来源与历史轨迹） */
+  stageVerification?: Partial<Record<WorkflowStageId, StageVerificationRecord>>;
   checkpoint?: CaseCheckpoint;
   pendingInteraction?: PendingInteraction | null;
   archiveDirPath?: string;
@@ -797,6 +880,7 @@ export function createEmptyCase(partial?: Partial<CaseData>): CaseData {
   }).format(new Date());
   return {
     id: `case_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    version: 1,
     createdAt: now,
     updatedAt: now,
     rawUserRequest: '',

@@ -54,10 +54,12 @@ interface CasesBoardPageProps {
     opts?: {
       forceSubmitCurrentStage?: boolean;
       targetStage?: WorkflowStageId;
+      confirmRecreateAfterVerify?: boolean;
       oaSubmitEdits?: { oaTitle?: string; oaBody?: string; oaFlow?: OaApprovalFlowConfig };
     }
   ) => Promise<void>;
   onPollApprovals: () => Promise<void>;
+  onVerifyStageReadOnly?: (caseId: string, stage: 'oa' | 'procurement') => Promise<void>;
   onReexportPdf?: (caseId: string, stage: 'oa' | 'procurement') => Promise<void>;
   onToggleAutoPoll: (enabled: boolean) => Promise<void>;
   onRemoveHistoryItem?: (bucket: HistoryRemoveBucket, value: string) => Promise<void>;
@@ -123,6 +125,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   onMarkAwaitingApproval,
   onAdvanceCase,
   onPollApprovals,
+  onVerifyStageReadOnly,
   onReexportPdf,
   onToggleAutoPoll,
   onRemoveHistoryItem,
@@ -139,6 +142,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
 }) => {
   const [attDragOver, setAttDragOver] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmRecreateKey, setConfirmRecreateKey] = useState<string | null>(null);
 
   const allOrderedStages = (detail?.plan.orderedStages || []).concat(detail?.plan.skippedStages || []);
   const docPages = detail ? calcFinanceDocPageCount(detail.attachments) : null;
@@ -248,11 +252,31 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                   >
                     <div className="chip-row" style={{ marginTop: 0 }}>
                       <span className="badge badge-gray">{BUDGET_TIER_LABELS[plan.budgetTier]}</span>
-                      {caseData.stageStatus.oa === 'awaiting_approval' && caseData.oaCurrentApprover && (
+                      {caseData.oaApprovalState === 'finished' && caseData.oaArchiveState === 'failed' ? (
+                        <span className="badge badge-danger" title={caseData.oaArchiveError || undefined}>
+                          ⚠ OA已结束·归档失败
+                        </span>
+                      ) : caseData.procurementStatus === 'approved' && caseData.procurementArchiveState === 'failed' ? (
+                        <span className="badge badge-danger" title={caseData.procurementArchiveError || undefined}>
+                          ⚠ 采购已通过·归档失败
+                        </span>
+                      ) : caseData.oaApprovalState === 'rejected' || caseData.oaApprovalState === 'withdrawn' ? (
+                        <span className="badge badge-danger">
+                          OA {caseData.oaApprovalState === 'rejected' ? '已驳回' : '已撤回'}
+                        </span>
+                      ) : caseData.procurementStatus === 'rejected' || caseData.procurementStatus === 'withdrawn' ? (
+                        <span className="badge badge-danger">
+                          采购{caseData.procurementStatus === 'rejected' ? '已驳回' : '已撤回'}
+                        </span>
+                      ) : caseData.stageStatus.oa === 'awaiting_approval' && caseData.oaCurrentApprover ? (
                         <span className="badge badge-blue" title={caseData.lastPollSummary || undefined}>
                           ⏳ 待办人：{caseData.oaCurrentApprover}
                         </span>
-                      )}
+                      ) : caseData.stageStatus.oa === 'awaiting_approval' && caseData.oaApprovalState === 'pending_sync' ? (
+                        <span className="badge badge-blue" title={caseData.lastPollSummary || undefined}>
+                          ⏳ 已推进，待同步
+                        </span>
+                      ) : null}
                       {hasAttention && (
                         <span
                           className={`badge ${
@@ -396,7 +420,49 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                   <div className="pipeline">
                     {allOrderedStages.map((stageId) => {
                       const st = detail.caseData.stageStatus[stageId];
-                      const meta = STATE_LABEL[st] || STATE_LABEL.pending;
+                      const oaArchiveFailed =
+                        stageId === 'oa' &&
+                        detail.caseData.oaApprovalState === 'finished' &&
+                        detail.caseData.oaArchiveState === 'failed';
+                      const procArchiveFailed =
+                        stageId === 'procurement' &&
+                        detail.caseData.procurementStatus === 'approved' &&
+                        detail.caseData.procurementArchiveState === 'failed';
+                      const oaTerminalBad =
+                        stageId === 'oa' &&
+                        (detail.caseData.oaApprovalState === 'rejected' || detail.caseData.oaApprovalState === 'withdrawn');
+                      const procTerminalBad =
+                        stageId === 'procurement' &&
+                        (detail.caseData.procurementStatus === 'rejected' || detail.caseData.procurementStatus === 'withdrawn');
+
+                      let meta = STATE_LABEL[st] || STATE_LABEL.pending;
+                      if (oaArchiveFailed) {
+                        meta = { text: '已结束，归档失败', cls: 'badge-danger' };
+                      } else if (procArchiveFailed) {
+                        meta = { text: '已通过，归档失败', cls: 'badge-danger' };
+                      } else if (oaTerminalBad) {
+                        meta = {
+                          text: detail.caseData.oaApprovalState === 'rejected' ? '已驳回' : '已撤回',
+                          cls: 'badge-danger',
+                        };
+                      } else if (procTerminalBad) {
+                        meta = {
+                          text: detail.caseData.procurementStatus === 'rejected' ? '已驳回' : '已撤回',
+                          cls: 'badge-danger',
+                        };
+                      } else if (stageId === 'finance' && st === 'done') {
+                        meta = { text: '已提交待审', cls: 'badge-green' };
+                      }
+
+                      const ver = detail.caseData.stageVerification?.[stageId];
+                      const missingEvidence =
+                        (st === 'done' || st === 'awaiting_approval') && (!ver || !ver.verified);
+                      const canReexportThisStage =
+                        Boolean(onReexportPdf) &&
+                        (stageId === 'oa' || stageId === 'procurement') &&
+                        (st === 'done' || oaArchiveFailed || procArchiveFailed);
+                      const recreateKey = `${detail.caseData.id}:${stageId}`;
+
                       const isClickable =
                         st === 'error' ||
                         st === 'awaiting_input' ||
@@ -412,6 +478,17 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                               : st === 'pending'
                                 ? ''
                                 : 'attention';
+                      const verTooltip = ver
+                        ? [
+                            ver.summary,
+                            ver.businessKey ? `业务键：${ver.businessKey}` : '',
+                            ver.evidenceSource ? `证据：${ver.evidenceSource}` : '',
+                            ver.archiveVersion ? `归档版本：v${ver.archiveVersion}` : '',
+                            ver.attemptId ? `操作号：${ver.attemptId}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n')
+                        : undefined;
                       return (
                         <div
                           key={stageId}
@@ -433,13 +510,41 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                             {meta.text}
                           </span>
                           {st === 'error' && (
-                            <div style={{ fontSize: 11, color: '#dc2626', marginTop: 4 }}>
-                              点击查看解决方法 →
+                            <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
+                              <div style={{ fontSize: 11, color: '#dc2626' }}>
+                                {oaArchiveFailed || procArchiveFailed
+                                  ? '审批已通过，请先重抓 PDF 归档 →'
+                                  : '点击查看解决方法 →'}
+                              </div>
+                              {canReexportThisStage && onReexportPdf && (stageId === 'oa' || stageId === 'procurement') && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void onReexportPdf(detail.caseData.id, stageId);
+                                  }}
+                                  style={{
+                                    marginTop: 2,
+                                    padding: '2px 8px',
+                                    fontSize: 10,
+                                    fontWeight: 600,
+                                    color: '#0f766e',
+                                    background: '#f0fdfa',
+                                    border: '1px solid #5eead4',
+                                    borderRadius: 6,
+                                    cursor: busy ? 'not-allowed' : 'pointer',
+                                  }}
+                                  title="仅执行只读重抓归档 PDF，不会触发任何待办提交或重复建单"
+                                >
+                                  重抓 PDF ↻
+                                </button>
+                              )}
                             </div>
                           )}
                           {st === 'done' && (
                             <div style={{ marginTop: 5, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
-                              {detail.caseData.stageVerification?.[stageId]?.summary && (
+                              {ver?.verified && ver.summary ? (
                                 <div
                                   style={{
                                     fontSize: 10,
@@ -448,12 +553,26 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                     maxWidth: 168,
                                     lineHeight: 1.35,
                                   }}
-                                  title={detail.caseData.stageVerification[stageId]?.summary}
+                                  title={verTooltip}
                                 >
-                                  ✓ {detail.caseData.stageVerification[stageId]?.summary.replace(/^已核验：/, '').slice(0, 36)}
+                                  ✓ {ver.summary.replace(/^已核验：/, '').slice(0, 36)}
+                                </div>
+                              ) : (
+                                <div
+                                  style={{
+                                    fontSize: 10,
+                                    color: '#b45309',
+                                    background: '#fef3c7',
+                                    borderRadius: 4,
+                                    padding: '1px 5px',
+                                    textAlign: 'center',
+                                  }}
+                                  title={ver?.failureReason || '历史记录缺少结构化核验凭据，建议在来源系统核实后再转交财务'}
+                                >
+                                  ⚠ 待核实（缺核验凭据）
                                 </div>
                               )}
-                              {onReexportPdf && (stageId === 'oa' || stageId === 'procurement') && (
+                              {canReexportThisStage && onReexportPdf && (stageId === 'oa' || stageId === 'procurement') && (
                                 <button
                                   type="button"
                                   disabled={busy}
@@ -471,7 +590,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                     borderRadius: 6,
                                     cursor: busy ? 'not-allowed' : 'pointer',
                                   }}
-                                  title="重新等待页面加载完并经过 PDF 正文质检后重新导出替换归档 PDF"
+                                  title="只读重抓并经过全页 PDF 正文质检后原子替换归档文件（绝不触碰待办弹窗）"
                                 >
                                   重抓 PDF ↻
                                 </button>
@@ -480,7 +599,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                           )}
                           {st === 'awaiting_approval' && (
                             <div style={{ marginTop: 5, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
-                              {stageId === 'oa' && detail.caseData.oaCurrentApprover && (
+                              {stageId === 'oa' && detail.caseData.oaCurrentApprover ? (
                                 <div
                                   style={{
                                     fontSize: 11,
@@ -494,7 +613,21 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                 >
                                   当前待办：{detail.caseData.oaCurrentApprover}
                                 </div>
-                              )}
+                              ) : stageId === 'oa' && detail.caseData.oaApprovalState === 'pending_sync' ? (
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    color: '#0369a1',
+                                    background: '#e0f2fe',
+                                    borderRadius: 4,
+                                    padding: '1px 6px',
+                                  }}
+                                  title={detail.caseData.lastPollSummary || undefined}
+                                >
+                                  已推进，待同步
+                                </div>
+                              ) : null}
                               {stageId === 'oa' && detail.caseData.oaFlowStageNote && (
                                 <div
                                   style={{
@@ -522,7 +655,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                   追踪号：{detail.caseData.procurementTrackingNo}
                                 </div>
                               )}
-                              {detail.caseData.stageVerification?.[stageId]?.summary && (
+                              {ver?.verified && ver.summary ? (
                                 <div
                                   style={{
                                     fontSize: 10,
@@ -531,11 +664,25 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                     maxWidth: 168,
                                     lineHeight: 1.35,
                                   }}
-                                  title={detail.caseData.stageVerification[stageId]?.summary}
+                                  title={verTooltip}
                                 >
-                                  ✓ {detail.caseData.stageVerification[stageId]?.summary.replace(/^已核验：/, '').slice(0, 32)}
+                                  ✓ {ver.summary.replace(/^已核验：/, '').slice(0, 32)}
                                 </div>
-                              )}
+                              ) : missingEvidence ? (
+                                <div
+                                  style={{
+                                    fontSize: 10,
+                                    color: '#b45309',
+                                    background: '#fef3c7',
+                                    borderRadius: 4,
+                                    padding: '1px 5px',
+                                    textAlign: 'center',
+                                  }}
+                                  title={ver?.failureReason || '暂缺来源系统核验凭据，请先点击「只读核验」'}
+                                >
+                                  ⚠ 待核实
+                                </div>
+                              ) : null}
                               {(stageId === 'oa' || stageId === 'procurement') && detail.caseData.lastPollAt && (
                                 <div
                                   style={{ fontSize: 10, color: '#64748b' }}
@@ -547,31 +694,91 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                   上次巡检 {formatBeijingTime(detail.caseData.lastPollAt)}
                                 </div>
                               )}
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void onAdvanceCase(detail.caseData.id, { targetStage: stageId });
-                                }}
-                                style={{
-                                  marginTop: 2,
-                                  padding: '2px 7px',
-                                  fontSize: 11,
-                                  color: '#2563eb',
-                                  background: '#eff6ff',
-                                  border: '1px solid #bfdbfe',
-                                  borderRadius: 6,
-                                  cursor: busy ? 'not-allowed' : 'pointer',
-                                }}
-                                title={
-                                  stageId === 'oa'
-                                    ? '会先自动核验 OA「待办工作」与「已发事项」确认确实未发出后，才重新打开模板填报（绝不重复建单）'
-                                    : '重新打开采购管理系统核验填报表单并提交（严格执行三道核验闸门）'
-                                }
-                              >
-                                核验/补发 ↻
-                              </button>
+                              {(stageId === 'oa' || stageId === 'procurement') && (
+                                <div
+                                  style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'center', marginTop: 2 }}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  {onVerifyStageReadOnly && (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void onVerifyStageReadOnly(detail.caseData.id, stageId)}
+                                      style={{
+                                        padding: '2px 7px',
+                                        fontSize: 10,
+                                        color: '#0369a1',
+                                        background: '#f0f9ff',
+                                        border: '1px solid #bae6fd',
+                                        borderRadius: 6,
+                                        cursor: busy ? 'not-allowed' : 'pointer',
+                                      }}
+                                      title="仅做 100% 只读对账查询，绝不点击任何提交/同意/加签/新建按钮"
+                                    >
+                                      只读核验
+                                    </button>
+                                  )}
+                                  {confirmRecreateKey === recreateKey ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => {
+                                          setConfirmRecreateKey(null);
+                                          void onAdvanceCase(detail.caseData.id, {
+                                            targetStage: stageId,
+                                            confirmRecreateAfterVerify: true,
+                                          });
+                                        }}
+                                        style={{
+                                          padding: '2px 6px',
+                                          fontSize: 10,
+                                          color: '#fff',
+                                          background: '#dc2626',
+                                          border: '1px solid #dc2626',
+                                          borderRadius: 6,
+                                          cursor: busy ? 'not-allowed' : 'pointer',
+                                        }}
+                                      >
+                                        确认补发
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmRecreateKey(null)}
+                                        style={{
+                                          padding: '2px 5px',
+                                          fontSize: 10,
+                                          color: '#475569',
+                                          background: '#f8fafc',
+                                          border: '1px solid #cbd5e1',
+                                          borderRadius: 6,
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        取消
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => setConfirmRecreateKey(recreateKey)}
+                                      style={{
+                                        padding: '2px 7px',
+                                        fontSize: 10,
+                                        color: '#b45309',
+                                        background: '#fffbeb',
+                                        border: '1px solid #fde68a',
+                                        borderRadius: 6,
+                                        cursor: busy ? 'not-allowed' : 'pointer',
+                                      }}
+                                      title="仅当只读核验确认来源系统确实未发出本单时才点此补发（补发前仍会再次只读防重校验）"
+                                    >
+                                      确认未发后补发
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>

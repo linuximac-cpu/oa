@@ -29,15 +29,23 @@ import { ArchiveManager } from '../store/archiveManager';
 import { LocalDb } from '../store/localDb';
 import { PageAgent } from './pageAgent';
 import {
+  buildVerificationPatch,
+  invalidateVerificationPatch,
+  OaPollResult,
   PlaybookContext,
   PlaybookStageResult,
   pollOaApprovalAndExport,
   pollProcurementApprovalAndExport,
+  ProcurementPollResult,
+  reexportOaPdfReadOnly,
+  reexportProcurementPdfReadOnly,
   runAcceptancePlaybook,
   runAssetPlaybook,
   runFinancePlaybook,
   runOaPlaybook,
   runProcurementPlaybook,
+  verifyOaStatusReadOnly,
+  verifyProcurementStatusReadOnly,
 } from './playbooks';
 import { SessionManager } from './sessionManager';
 
@@ -133,7 +141,10 @@ export class WorkflowOrchestrator {
   private pollTimer: NodeJS.Timeout | null = null;
   private startupPollTimer: NodeJS.Timeout | null = null;
   private isPolling = false;
-  private runningCases = new Set<string>();
+  /** 共享事项互斥锁（advanceCase / pollAllWaitingApprovals / reexportStagePdf / verifyCaseStageReadOnly 共用） */
+  private caseLocks = new Map<string, { op: string; attemptId: string; startedAt: string }>();
+  /** 单浏览器上下文串行队列，防止两事项并发执行互相切窗干扰 */
+  private browserQueue: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly db: LocalDb,
@@ -144,8 +155,210 @@ export class WorkflowOrchestrator {
     private readonly onEvent?: (evt: OrchestratorEvent) => void
   ) {}
 
+  private newAttemptId(prefix: string): string {
+    return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  }
+
+  private acquireCaseLock(caseId: string, op: string, attemptId: string): boolean {
+    if (this.caseLocks.has(caseId)) return false;
+    this.caseLocks.set(caseId, { op, attemptId, startedAt: new Date().toISOString() });
+    return true;
+  }
+
+  private releaseCaseLock(caseId: string, attemptId: string): void {
+    const cur = this.caseLocks.get(caseId);
+    if (cur && cur.attemptId === attemptId) {
+      this.caseLocks.delete(caseId);
+    }
+  }
+
+  private async withBrowserLock<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = this.browserQueue;
+    this.browserQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
   private emit(evt: OrchestratorEvent): void {
     this.onEvent?.(evt);
+  }
+
+  /**
+   * 后台巡检、手动推进、只读核验、重抓 PDF 共用的 OA 状态更新器（彻底消除多分支口径不一致、旧会签人残留与已结束/归档混同！）
+   */
+  private buildOaPollCasePatch(
+    latest: CaseData,
+    res: OaPollResult,
+    actionType: 'poll' | 'readonly_verify' | 'reexport',
+    attemptId: string
+  ): Partial<CaseData> {
+    const nowIso = new Date().toISOString();
+    const bizKey = res.summaryId || res.affairId || latest.oaSummaryId || latest.oaAffairId || latest.shortName;
+    const patch: Partial<CaseData> = {
+      lastPollAt: nowIso,
+      lastPollSummary: res.message,
+    };
+
+    if (res.foundInSent || res.routedNextNode || res.approved) patch.oaSentConfirmed = true;
+    if (res.addSignDone) patch.oaAddSignDone = true;
+    if (res.affairId) patch.oaAffairId = res.affairId;
+    if (res.summaryId) patch.oaSummaryId = res.summaryId;
+    if (res.oaApprovalState) patch.oaApprovalState = res.oaApprovalState;
+    if (res.oaArchiveState) patch.oaArchiveState = res.oaArchiveState;
+    if (res.stageNote !== undefined) patch.oaFlowStageNote = res.stageNote;
+
+    if (res.approved) {
+      patch.oaApprovalState = 'finished';
+      patch.oaArchiveState = 'archived';
+      patch.oaArchiveError = undefined;
+      patch.oaCurrentApprover = '已结束';
+      patch.stageVerification = buildVerificationPatch(latest.stageVerification, 'oa', res.verifiedSummary || res.message, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.oaCurrentApprover || undefined,
+        afterValue: '已结束且归档通过',
+        evidenceSource: 'oa_sent_list_and_pdf',
+        archiveVersion: res.attachment?.archiveVersion,
+      });
+    } else if (res.pdfExportFailed) {
+      patch.oaApprovalState = 'finished';
+      patch.oaArchiveState = 'failed';
+      patch.oaArchiveError = res.message;
+      patch.oaCurrentApprover = '已结束';
+      patch.oaFlowStageNote = res.stageNote || '已结束，归档失败（点击「重抓 PDF」仅重新导出，不重复发起）';
+      patch.stageVerification = invalidateVerificationPatch(latest.stageVerification, 'oa', res.message, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.oaCurrentApprover || undefined,
+        afterValue: '已结束但归档失败',
+        evidenceSource: 'oa_pdf_export_gate',
+      });
+    } else if (res.rejected || res.withdrawn) {
+      patch.oaApprovalState = res.rejected ? 'rejected' : 'withdrawn';
+      if (res.currentApprover !== undefined) patch.oaCurrentApprover = res.currentApprover;
+      patch.stageVerification = invalidateVerificationPatch(latest.stageVerification, 'oa', res.message, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.oaCurrentApprover || undefined,
+        afterValue: res.rejected ? '已驳回' : '已撤回',
+        evidenceSource: 'oa_sent_list',
+      });
+    } else if (res.clearCurrentApprover) {
+      // 关键修复（O1）：回流提交后若已发列表暂未查到新行，强制清空旧会签人并作废过期已核验标记！
+      patch.oaCurrentApprover = '';
+      patch.oaApprovalState = res.oaApprovalState || 'pending_sync';
+      patch.oaFlowStageNote = res.stageNote || '已推进，待同步新节点';
+      patch.stageVerification = invalidateVerificationPatch(
+        latest.stageVerification,
+        'oa',
+        res.stageNote || '已推进，待同步新待办人',
+        {
+          businessKey: bizKey,
+          actionType,
+          attemptId,
+          beforeValue: latest.oaCurrentApprover || undefined,
+          afterValue: '已推进，待同步',
+          evidenceSource: 'oa_returned_todo_routed',
+        }
+      );
+    } else {
+      if (res.currentApprover !== undefined) patch.oaCurrentApprover = res.currentApprover;
+      if (res.verifiedSummary) {
+        patch.stageVerification = buildVerificationPatch(latest.stageVerification, 'oa', res.verifiedSummary, {
+          businessKey: bizKey,
+          actionType,
+          attemptId,
+          beforeValue: latest.oaCurrentApprover || undefined,
+          afterValue: res.currentApprover || res.oaApprovalState,
+          evidenceSource: 'oa_sent_list',
+        });
+      }
+    }
+
+    return patch;
+  }
+
+  /**
+   * 后台巡检、手动推进、只读核验、重抓 PDF 共用的采购状态更新器（区分草稿/准备中/驳回/撤回/审核中/通过/归档失败！）
+   */
+  private buildProcurementPollCasePatch(
+    latest: CaseData,
+    res: ProcurementPollResult,
+    actionType: 'poll' | 'readonly_verify' | 'reexport',
+    attemptId: string
+  ): Partial<CaseData> {
+    const nowIso = new Date().toISOString();
+    const bizKey = res.trackingNo || latest.procurementTrackingNo || latest.shortName;
+    const patch: Partial<CaseData> = {
+      lastPollAt: nowIso,
+      lastPollSummary: res.message,
+    };
+
+    if (res.trackingNo) patch.procurementTrackingNo = res.trackingNo;
+    if (res.procurementStatus) patch.procurementStatus = res.procurementStatus;
+    if (res.procurementArchiveState) patch.procurementArchiveState = res.procurementArchiveState;
+
+    if (res.approved) {
+      patch.procurementStatus = 'approved';
+      patch.procurementArchiveState = 'archived';
+      patch.procurementArchiveError = undefined;
+      patch.stageVerification = buildVerificationPatch(latest.stageVerification, 'procurement', res.verifiedSummary || res.message, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.procurementStatus,
+        afterValue: '已审批通过并归档',
+        evidenceSource: 'procurement_list_and_pdf',
+        archiveVersion: res.attachment?.archiveVersion,
+      });
+    } else if (res.pdfExportFailed) {
+      patch.procurementStatus = 'approved';
+      patch.procurementArchiveState = 'failed';
+      patch.procurementArchiveError = res.message;
+      patch.stageVerification = invalidateVerificationPatch(latest.stageVerification, 'procurement', res.message, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.procurementStatus,
+        afterValue: '已通过但归档失败',
+        evidenceSource: 'procurement_pdf_export_gate',
+      });
+    } else if (
+      res.rejected ||
+      res.withdrawn ||
+      res.procurementStatus === 'draft' ||
+      res.procurementStatus === 'preparing'
+    ) {
+      patch.stageVerification = invalidateVerificationPatch(latest.stageVerification, 'procurement', res.message, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.procurementStatus,
+        afterValue: res.procurementStatus || (res.rejected ? 'rejected' : 'withdrawn'),
+        evidenceSource: 'procurement_list',
+      });
+    } else if (res.verifiedSummary) {
+      patch.stageVerification = buildVerificationPatch(latest.stageVerification, 'procurement', res.verifiedSummary, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.procurementStatus,
+        afterValue: res.procurementStatus || 'in_review',
+        evidenceSource: 'procurement_list',
+      });
+    }
+
+    return patch;
   }
 
   startApprovalPolling(runInitialSoon = false): void {
@@ -442,8 +655,8 @@ export class WorkflowOrchestrator {
       newImagePaths?: string[];
     }
   ): Promise<{ caseData: CaseData; plan: EnhancedWorkflowPlan }> {
-    const current = this.db.getCase(caseId);
-    if (!current) throw new Error(`未找到事项：${caseId}`);
+    const existing = this.db.getCase(caseId);
+    if (!existing) throw new Error(`未找到事项：${caseId}`);
 
     const newFiles = [...(patch.newAttachmentPaths || []), ...(patch.newImagePaths || [])];
     for (const fp of newFiles) {
@@ -454,53 +667,63 @@ export class WorkflowOrchestrator {
       }
     }
 
-    if (patch.userRequest !== undefined) current.rawUserRequest = patch.userRequest;
-    if (patch.projectName !== undefined && patch.projectName.trim()) {
-      current.projectName = patch.projectName.trim();
-    }
-    if (patch.shortName !== undefined && patch.shortName.trim()) {
-      current.shortName = patch.shortName.trim();
-    } else if (patch.projectName?.trim() && !current.shortName) {
-      current.shortName = patch.projectName.trim().slice(0, 14);
-    }
-    if (patch.oaTitle !== undefined) current.oaTitle = patch.oaTitle;
-    if (patch.oaBody !== undefined) current.oaBody = patch.oaBody;
-    if (patch.applyReason !== undefined) current.applyReason = patch.applyReason;
-    if (patch.fundingChannelText !== undefined) current.fundingSource = patch.fundingChannelText;
-    if (patch.isOwnDeptFunding !== undefined) current.isOwnDeptFunding = patch.isOwnDeptFunding;
-    if (patch.fundingCardId !== undefined) current.fundingCardId = patch.fundingCardId || undefined;
-    if (patch.supplierText !== undefined) current.supplierName = patch.supplierText;
-    if (patch.oaFlow) {
-      const normalized = normalizeOaFlow(patch.oaFlow);
-      current.oaFlow = normalized;
-      current.reviewerName = normalized.deputyLeaderNames?.[0] || current.reviewerName;
-      this.db.recordOaFlowHistory(normalized, {
-        fundingSource: current.fundingSource,
-        supplierName: current.supplierName,
-      });
-    } else if (patch.fundingChannelText || patch.supplierText) {
-      this.db.recordOaFlowHistory(undefined, {
-        fundingSource: current.fundingSource,
-        supplierName: current.supplierName,
-      });
-    }
+    const saved = this.db.patchCase(caseId, (current) => {
+      const nextPatch: Partial<CaseData> = {};
+      if (patch.userRequest !== undefined) nextPatch.rawUserRequest = patch.userRequest;
+      if (patch.projectName !== undefined && patch.projectName.trim()) {
+        nextPatch.projectName = patch.projectName.trim();
+      }
+      if (patch.shortName !== undefined && patch.shortName.trim()) {
+        nextPatch.shortName = patch.shortName.trim();
+      } else if (patch.projectName?.trim() && !current.shortName) {
+        nextPatch.shortName = patch.projectName.trim().slice(0, 14);
+      }
+      if (patch.oaTitle !== undefined) nextPatch.oaTitle = patch.oaTitle;
+      if (patch.oaBody !== undefined) nextPatch.oaBody = patch.oaBody;
+      if (patch.applyReason !== undefined) nextPatch.applyReason = patch.applyReason;
+      if (patch.fundingChannelText !== undefined) nextPatch.fundingSource = patch.fundingChannelText;
+      if (patch.isOwnDeptFunding !== undefined) nextPatch.isOwnDeptFunding = patch.isOwnDeptFunding;
+      if (patch.fundingCardId !== undefined) nextPatch.fundingCardId = patch.fundingCardId || undefined;
+      if (patch.supplierText !== undefined) nextPatch.supplierName = patch.supplierText;
+      if (patch.oaFlow) {
+        const normalized = normalizeOaFlow(patch.oaFlow);
+        nextPatch.oaFlow = normalized;
+        nextPatch.reviewerName = normalized.deputyLeaderNames?.[0] || current.reviewerName;
+        this.db.recordOaFlowHistory(normalized, {
+          fundingSource: nextPatch.fundingSource ?? current.fundingSource,
+          supplierName: nextPatch.supplierName ?? current.supplierName,
+        });
+      } else if (patch.fundingChannelText || patch.supplierText) {
+        this.db.recordOaFlowHistory(undefined, {
+          fundingSource: nextPatch.fundingSource ?? current.fundingSource,
+          supplierName: nextPatch.supplierName ?? current.supplierName,
+        });
+      }
 
-    const total = current.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
-    current.budgetTier = inferBudgetTier(total);
-
-    const plan = this.getCasePlan(current);
-    this.syncStageSkeleton(current, plan);
-    const saved = this.db.upsertCase(current);
+      const merged: CaseData = { ...current, ...nextPatch };
+      const total = merged.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+      merged.budgetTier = inferBudgetTier(total);
+      const plan = this.getCasePlan(merged);
+      this.syncStageSkeleton(merged, plan);
+      return {
+        ...nextPatch,
+        budgetTier: merged.budgetTier,
+        stageStatus: merged.stageStatus,
+      };
+    });
 
     for (const fp of newFiles) {
       if (!fp || !fs.existsSync(fp)) continue;
-      const imp = await this.archive.importExternalFile(saved, fp);
+      const latestForImport = this.db.getCase(caseId) || saved;
+      const imp = await this.archive.importExternalFile(latestForImport, fp);
       if (imp.parsedItems && imp.parsedItems.length > 0) {
-        const refreshed = this.db.getCase(caseId) || saved;
-        refreshed.items = imp.parsedItems;
-        const newTotal = imp.parsedItems.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
-        refreshed.budgetTier = inferBudgetTier(newTotal);
-        this.db.upsertCase(refreshed);
+        this.db.patchCase(caseId, () => {
+          const newTotal = imp.parsedItems!.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+          return {
+            items: imp.parsedItems,
+            budgetTier: inferBudgetTier(newTotal),
+          };
+        });
       }
       this.db.appendLog({
         caseId,
@@ -511,10 +734,15 @@ export class WorkflowOrchestrator {
       });
     }
 
-    const finalCase = this.db.getCase(caseId) || saved;
-    const finalPlan = this.getCasePlan(finalCase);
-    this.syncStageSkeleton(finalCase, finalPlan);
-    const persisted = this.db.upsertCase(finalCase);
+    let finalPlan!: EnhancedWorkflowPlan;
+    const persisted = this.db.patchCase(caseId, (latest) => {
+      finalPlan = this.getCasePlan(latest);
+      const nextStatus = { ...latest.stageStatus };
+      const copy: CaseData = { ...latest, stageStatus: nextStatus };
+      this.syncStageSkeleton(copy, finalPlan);
+      return { stageStatus: copy.stageStatus };
+    });
+
     this.db.appendLog({
       caseId,
       stage: 'intake',
@@ -527,12 +755,12 @@ export class WorkflowOrchestrator {
   }
 
   markStageAwaitingApproval(caseId: string, stage: WorkflowStageId): CaseData {
-    const current = this.db.getCase(caseId);
-    if (!current) throw new Error(`未找到事项：${caseId}`);
-    current.stageStatus[stage] = 'awaiting_approval';
-    if (stage === 'oa') current.oaSentConfirmed = true;
-    current.pendingInteraction = null;
-    const saved = this.db.upsertCase(current);
+    const saved = this.db.patchCase(caseId, (current) => ({
+      stageStatus: { ...current.stageStatus, [stage]: 'awaiting_approval' },
+      ...(stage === 'oa' ? { oaSentConfirmed: true, oaApprovalState: 'in_progress' as const } : {}),
+      ...(stage === 'procurement' ? { procurementStatus: 'in_review' as const } : {}),
+      pendingInteraction: null,
+    }));
     this.db.appendLog({
       caseId,
       stage,
@@ -560,40 +788,45 @@ export class WorkflowOrchestrator {
       unit?: string;
     }
   ): { caseData: CaseData; plan: EnhancedWorkflowPlan } {
-    const current = this.db.getCase(caseId);
-    if (!current) throw new Error(`未找到事项：${caseId}`);
-
-    current.items = current.items.map((it) => {
-      if (it.id !== itemId) return it;
-      const next: ProcurementItem = { ...it };
-      if (patch.itemKind !== undefined) next.itemKind = patch.itemKind;
-      if (patch.goodsSubType !== undefined) next.goodsSubType = patch.goodsSubType;
-      if (patch.unitPrice !== undefined && Number.isFinite(patch.unitPrice)) next.unitPrice = patch.unitPrice;
-      if (patch.quantity !== undefined && Number.isFinite(patch.quantity)) next.quantity = patch.quantity;
-      if (patch.unit !== undefined) next.unit = patch.unit;
-      if (patch.assetBucketOverride === 'auto') {
-        delete next.assetBucketOverride;
-      } else if (patch.assetBucketOverride !== undefined) {
-        next.assetBucketOverride = patch.assetBucketOverride;
-      }
-      return next;
+    let computedPlan!: EnhancedWorkflowPlan;
+    const saved = this.db.patchCase(caseId, (current) => {
+      const nextItems = current.items.map((it) => {
+        if (it.id !== itemId) return it;
+        const next: ProcurementItem = { ...it };
+        if (patch.itemKind !== undefined) next.itemKind = patch.itemKind;
+        if (patch.goodsSubType !== undefined) next.goodsSubType = patch.goodsSubType;
+        if (patch.unitPrice !== undefined && Number.isFinite(patch.unitPrice)) next.unitPrice = patch.unitPrice;
+        if (patch.quantity !== undefined && Number.isFinite(patch.quantity)) next.quantity = patch.quantity;
+        if (patch.unit !== undefined) next.unit = patch.unit;
+        if (patch.assetBucketOverride === 'auto') {
+          delete next.assetBucketOverride;
+        } else if (patch.assetBucketOverride !== undefined) {
+          next.assetBucketOverride = patch.assetBucketOverride;
+        }
+        return next;
+      });
+      const total = nextItems.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+      const nextTier = inferBudgetTier(total);
+      const nextStatus = { ...current.stageStatus };
+      const preview: CaseData = { ...current, items: nextItems, budgetTier: nextTier, stageStatus: nextStatus };
+      computedPlan = this.getCasePlan(preview);
+      this.syncStageSkeleton(preview, computedPlan);
+      return {
+        items: nextItems,
+        budgetTier: nextTier,
+        stageStatus: preview.stageStatus,
+      };
     });
 
-    const total = current.items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
-    current.budgetTier = inferBudgetTier(total);
-    const plan = this.getCasePlan(current);
-    this.syncStageSkeleton(current, plan);
-
-    const saved = this.db.upsertCase(current);
     this.db.appendLog({
       caseId,
       stage: 'intake',
       level: 'info',
       track: 'user',
-      message: `已调整采购明细分类，重新判定全流程路线：${plan.branchLabel}（财务入口：${plan.financeEntry}）`,
+      message: `已调整采购明细分类，重新判定全流程路线：${computedPlan.branchLabel}（财务入口：${computedPlan.financeEntry}）`,
     });
     this.emit({ type: 'case_updated', caseId });
-    return { caseData: saved, plan };
+    return { caseData: saved, plan: computedPlan };
   }
 
   private syncStageSkeleton(caseData: CaseData, plan: EnhancedWorkflowPlan): void {
@@ -611,8 +844,7 @@ export class WorkflowOrchestrator {
     caseId: string,
     confirmation: RuleConfirmationInput
   ): { caseData: CaseData; plan: EnhancedWorkflowPlan; savedRule?: LearnedBusinessRule } {
-    const current = this.db.getCase(caseId);
-    if (!current) throw new Error(`未找到事项：${caseId}`);
+    if (!this.db.getCase(caseId)) throw new Error(`未找到事项：${caseId}`);
 
     let savedRule: LearnedBusinessRule | undefined;
     const compiled = compileRuleFromUserConfirmation({ ...confirmation, caseId });
@@ -639,17 +871,23 @@ export class WorkflowOrchestrator {
       ? this.db.listLearnedRules()
       : [...this.db.listLearnedRules(), compiled];
 
-    const plan = evaluateWorkflowWithRules(current, effectiveRules);
-    current.pendingInteraction = null;
-    this.syncStageSkeleton(current, plan);
-    const updated = this.db.upsertCase(current);
+    let plan!: EnhancedWorkflowPlan;
+    const updated = this.db.patchCase(caseId, (current) => {
+      const nextStatus = { ...current.stageStatus };
+      const preview: CaseData = { ...current, stageStatus: nextStatus };
+      plan = evaluateWorkflowWithRules(preview, effectiveRules);
+      this.syncStageSkeleton(preview, plan);
+      return {
+        pendingInteraction: null,
+        stageStatus: preview.stageStatus,
+      };
+    });
     this.emit({ type: 'case_updated', caseId });
     return { caseData: updated, plan, savedRule };
   }
 
   resolveMissingFields(caseId: string, answers: Record<string, string>): CaseData {
-    const current = this.db.getCase(caseId);
-    if (!current) throw new Error(`未找到事项：${caseId}`);
+    if (!this.db.getCase(caseId)) throw new Error(`未找到事项：${caseId}`);
 
     const knownKeys = new Set([
       'projectName',
@@ -670,33 +908,44 @@ export class WorkflowOrchestrator {
       'acceptanceSummary',
     ]);
 
-    for (const [k, rawV] of Object.entries(answers)) {
-      const v = (rawV || '').trim();
-      if (!v) continue;
-      if (knownKeys.has(k)) {
-        (current as unknown as Record<string, unknown>)[k] = v;
-      } else {
-        current.extraFields[k] = v;
-      }
-      // 若回答的是并列审批人/分管校领导/会签岗领导，自动拆解并同步进 oaFlow
-      if (/reviewer|approver|leader|审批|会签|领导/i.test(k)) {
-        const names = parsePersonNameList(v);
-        if (names.length > 0) {
-          const flow = normalizeOaFlow(current.oaFlow);
-          const vps = names.filter((n) => SCHOOL_VICE_PRESIDENTS.includes(n));
-          const others = names.filter((n) => !SCHOOL_VICE_PRESIDENTS.includes(n));
-          if (vps.length > 0) {
-            flow.vicePresidentNames = Array.from(new Set([...(flow.vicePresidentNames || []), ...vps]));
+    const saved = this.db.patchCase(caseId, (current) => {
+      const nextPatch: Partial<CaseData> = {
+        extraFields: { ...current.extraFields },
+        pendingInteraction: null,
+      };
+      let nextOaFlow = current.oaFlow;
+
+      for (const [k, rawV] of Object.entries(answers)) {
+        const v = (rawV || '').trim();
+        if (!v) continue;
+        if (knownKeys.has(k)) {
+          (nextPatch as unknown as Record<string, unknown>)[k] = v;
+        } else {
+          nextPatch.extraFields![k] = v;
+        }
+        // 若回答的是并列审批人/分管校领导/会签岗领导，自动拆解并同步进 oaFlow
+        if (/reviewer|approver|leader|审批|会签|领导/i.test(k)) {
+          const names = parsePersonNameList(v);
+          if (names.length > 0) {
+            const flow = normalizeOaFlow(nextOaFlow);
+            const vps = names.filter((n) => SCHOOL_VICE_PRESIDENTS.includes(n));
+            const others = names.filter((n) => !SCHOOL_VICE_PRESIDENTS.includes(n));
+            if (vps.length > 0) {
+              flow.vicePresidentNames = Array.from(new Set([...(flow.vicePresidentNames || []), ...vps]));
+            }
+            if (others.length > 0) {
+              flow.countersignNames = Array.from(new Set([...(flow.countersignNames || []), ...others]));
+              flow.skipCountersign = false;
+            }
+            nextOaFlow = normalizeOaFlow(flow);
+            nextPatch.oaFlow = nextOaFlow;
+            this.db.recordOaFlowHistory(nextOaFlow);
           }
-          if (others.length > 0) {
-            flow.countersignNames = Array.from(new Set([...(flow.countersignNames || []), ...others]));
-            flow.skipCountersign = false;
-          }
-          current.oaFlow = normalizeOaFlow(flow);
-          this.db.recordOaFlowHistory(current.oaFlow);
         }
       }
-    }
+
+      return nextPatch;
+    });
 
     this.db.enrichMemoryFromCollected({
       applicantName: answers.applicantName,
@@ -712,11 +961,9 @@ export class WorkflowOrchestrator {
         : undefined,
     });
 
-    current.pendingInteraction = null;
-    const saved = this.db.upsertCase(current);
     this.db.appendLog({
       caseId,
-      stage: current.checkpoint?.stage || 'intake',
+      stage: saved.checkpoint?.stage || 'intake',
       level: 'info',
       track: 'user',
       message: `已补充确认 ${Object.keys(answers).length} 项信息`,
@@ -730,6 +977,8 @@ export class WorkflowOrchestrator {
     options?: {
       forceSubmitCurrentStage?: boolean;
       targetStage?: WorkflowStageId;
+      /** 仅在用户执行只读核验并明确确认来源系统未发单后，才允许重新发起补发 */
+      confirmRecreateAfterVerify?: boolean;
       oaSubmitEdits?: {
         oaTitle?: string;
         oaBody?: string;
@@ -740,261 +989,384 @@ export class WorkflowOrchestrator {
     caseData: CaseData;
     result: PlaybookStageResult;
   }> {
-    if (this.runningCases.has(caseId)) {
-      throw new Error('该事项正在自动执行中，请稍候');
-    }
-    const current = this.db.getCase(caseId);
-    if (!current) throw new Error(`未找到事项：${caseId}`);
-
-    // 若用户在 OA 核对卡上微调了标题、正文全文或各级审批人员，先落盘再执行填报与发送
-    if (options?.oaSubmitEdits) {
-      if (options.oaSubmitEdits.oaTitle !== undefined) current.oaTitle = options.oaSubmitEdits.oaTitle;
-      if (options.oaSubmitEdits.oaBody !== undefined) current.oaBody = options.oaSubmitEdits.oaBody;
-      if (options.oaSubmitEdits.oaFlow) {
-        const normalized = normalizeOaFlow(options.oaSubmitEdits.oaFlow);
-        current.oaFlow = normalized;
-        this.db.recordOaFlowHistory(normalized);
-      }
-      this.db.upsertCase(current);
+    const attemptId = this.newAttemptId('adv');
+    if (!this.acquireCaseLock(caseId, 'advance', attemptId)) {
+      throw new Error('该事项正在自动执行或巡检中，请稍候再试');
     }
 
-    const plan = this.getCasePlan(current);
-    this.syncStageSkeleton(current, plan);
-
-    if (current.pendingInteraction?.kind === 'rule_proposal') {
-      throw new Error('请先确认当前事项的新业务规则草案，系统记录规则后再继续执行。');
-    }
-
-    const nextStage =
-      options?.targetStage ||
-      plan.orderedStages.find(
-        (s) => current.stageStatus[s] !== 'done' && current.stageStatus[s] !== 'skipped'
-      );
-
-    if (!nextStage) {
-      return {
-        caseData: current,
-        result: { outcome: 'completed', message: '该事项全部环节均已完成！' },
-      };
-    }
-
-    this.runningCases.add(caseId);
-    const prevStageStatus = current.stageStatus[nextStage];
     try {
-      current.stageStatus[nextStage] = 'running';
-      current.pendingInteraction = null;
-      current.checkpoint = {
-        stage: nextStage,
-        subStep: prevStageStatus === 'awaiting_approval' ? 'resume_poll' : 'started',
-        retryCount: (current.checkpoint?.retryCount || 0) + 1,
-        updatedAt: new Date().toISOString(),
-      };
-      this.db.upsertCase(current);
-      this.emit({ type: 'case_updated', caseId });
+      let current = this.db.getCase(caseId);
+      if (!current) throw new Error(`未找到事项：${caseId}`);
 
-      const settings = this.db.getSettings();
-      const ctx: PlaybookContext = {
-        db: this.db,
-        archive: this.archive,
-        session: this.session,
-        agent: this.agent,
-        caseData: current,
-        plan,
-        memory: this.db.getMemoryProfile(),
-        learnedRules: this.db.listLearnedRules(),
-        submitPolicy: settings.stageSubmitPolicy[nextStage],
-        log: (level, track, message, screenshotPath) => {
-          this.db.appendLog({ caseId, stage: nextStage, level, track, message, screenshotPath });
-          this.emit({ type: 'log', caseId, message });
-        },
-      };
-
-      const forceSubmit = Boolean(options?.forceSubmitCurrentStage);
-      let res: PlaybookStageResult;
-      try {
-        // 【防重复发起断点中继】：若 OA / 采购已处于等待审批中，点击「自动推进 / 断点续跑」直接巡检待办回流（加签/推会签/连过空节点）与已发进度，绝不重复新建模板！
-        if (
-          nextStage === 'oa' &&
-          prevStageStatus === 'awaiting_approval' &&
-          !options?.targetStage &&
-          !forceSubmit
-        ) {
-          const pollRes = await pollOaApprovalAndExport(ctx);
-          const nowIso = new Date().toISOString();
-          const patch: Partial<CaseData> = {
-            lastPollAt: nowIso,
-            lastPollSummary: pollRes.message,
-            ...(pollRes.foundInSent || pollRes.routedNextNode || pollRes.approved ? { oaSentConfirmed: true } : {}),
-            ...(pollRes.addSignDone ? { oaAddSignDone: true } : {}),
-            ...(pollRes.affairId ? { oaAffairId: pollRes.affairId } : {}),
-            ...(pollRes.currentApprover ? { oaCurrentApprover: pollRes.currentApprover } : {}),
-            ...(pollRes.stageNote ? { oaFlowStageNote: pollRes.stageNote } : {}),
-            ...(pollRes.verifiedSummary
-              ? {
-                  stageVerification: {
-                    ...(current.stageVerification || {}),
-                    oa: { verified: true, summary: pollRes.verifiedSummary, verifiedAt: nowIso },
-                  },
-                }
-              : {}),
-          };
-          if (pollRes.approved) {
-            res = { outcome: 'completed', message: pollRes.message, updatedCase: { ...patch, oaCurrentApprover: '已结束' } };
-          } else if (pollRes.pdfExportFailed) {
-            res = {
-              outcome: 'error',
-              message: pollRes.message,
-              updatedCase: patch,
-              screenshotPath: pollRes.screenshotPath,
-              teachContext: {
-                system: 'oa',
-                intentKey: 'oa.open_print_form',
-                intentLabel: '致远 OA 完结单打开打印预览页',
-              },
-            };
-          } else if (pollRes.needsManual) {
-            res = { outcome: 'needs_manual_approver', message: pollRes.message, updatedCase: patch };
-          } else {
-            res = { outcome: 'submitted_awaiting_approval', message: pollRes.message, updatedCase: patch };
+      // 若用户在 OA 核对卡上微调了标题、正文全文或各级审批人员，先原子落盘再执行填报与发送
+      if (options?.oaSubmitEdits) {
+        current = this.db.patchCase(caseId, () => {
+          const p: Partial<CaseData> = {};
+          if (options.oaSubmitEdits!.oaTitle !== undefined) p.oaTitle = options.oaSubmitEdits!.oaTitle;
+          if (options.oaSubmitEdits!.oaBody !== undefined) p.oaBody = options.oaSubmitEdits!.oaBody;
+          if (options.oaSubmitEdits!.oaFlow) {
+            const normalized = normalizeOaFlow(options.oaSubmitEdits!.oaFlow);
+            p.oaFlow = normalized;
+            this.db.recordOaFlowHistory(normalized);
           }
-        } else if (
-          nextStage === 'procurement' &&
-          prevStageStatus === 'awaiting_approval' &&
-          !options?.targetStage &&
-          !forceSubmit
-        ) {
-          const pollRes = await pollProcurementApprovalAndExport(ctx);
-          const nowIso = new Date().toISOString();
-          if (pollRes.approved) {
-            res = {
-              outcome: 'completed',
-              message: pollRes.message,
-              updatedCase: {
-                lastPollAt: nowIso,
-                lastPollSummary: pollRes.message,
-                ...(pollRes.trackingNo ? { procurementTrackingNo: pollRes.trackingNo } : {}),
-                ...(pollRes.verifiedSummary
-                  ? {
-                      stageVerification: {
-                        ...(current.stageVerification || {}),
-                        procurement: { verified: true, summary: pollRes.verifiedSummary, verifiedAt: nowIso },
-                      },
-                    }
-                  : {}),
-              },
-            };
-          } else if (pollRes.pdfExportFailed) {
-            res = {
-              outcome: 'error',
-              message: pollRes.message,
-              screenshotPath: pollRes.screenshotPath,
-              updatedCase: {
-                lastPollAt: nowIso,
-                lastPollSummary: pollRes.message,
-                ...(pollRes.trackingNo ? { procurementTrackingNo: pollRes.trackingNo } : {}),
-              },
-              teachContext: {
-                system: 'procurement',
-                intentKey: 'procurement.print_form',
-                intentLabel: '采购系统打开打印《采购申请表》',
-              },
-            };
-          } else {
-            res = {
-              outcome: 'submitted_awaiting_approval',
-              message: pollRes.message,
-              updatedCase: {
-                lastPollAt: nowIso,
-                lastPollSummary: pollRes.message,
-                ...(pollRes.trackingNo ? { procurementTrackingNo: pollRes.trackingNo } : {}),
-              },
-            };
-          }
-        } else if (nextStage === 'oa') {
-          res = await runOaPlaybook(ctx, forceSubmit);
-        } else if (nextStage === 'procurement') {
-          res = await runProcurementPlaybook(ctx, forceSubmit);
-        } else if (nextStage === 'asset') {
-          res = await runAssetPlaybook(ctx, forceSubmit);
-        } else if (nextStage === 'acceptance') {
-          res = await runAcceptancePlaybook(ctx, forceSubmit);
-        } else {
-          res = await runFinancePlaybook(ctx, forceSubmit);
-        }
-      } catch (err) {
-        res = {
-          outcome: 'error',
-          message: err instanceof Error ? err.message : String(err),
-        };
-      }
-
-      const latest = this.db.getCase(caseId) || current;
-      if (res.updatedCase) {
-        Object.assign(latest, res.updatedCase);
-      }
-
-      if (res.outcome === 'completed') {
-        latest.stageStatus[nextStage] = 'done';
-        latest.pendingInteraction = null;
-      } else if (res.outcome === 'submitted_awaiting_approval') {
-        latest.stageStatus[nextStage] = 'awaiting_approval';
-        latest.pendingInteraction = null;
-      } else if (res.outcome === 'needs_submit_confirm') {
-        latest.stageStatus[nextStage] = 'awaiting_submit_confirm';
-        latest.pendingInteraction = res.pendingInteraction || null;
-      } else if (res.outcome === 'needs_input') {
-        latest.stageStatus[nextStage] = 'awaiting_input';
-        latest.pendingInteraction = res.pendingInteraction || null;
-      } else if (res.outcome === 'needs_offline_files') {
-        latest.stageStatus[nextStage] = 'awaiting_offline_files';
-        latest.pendingInteraction = res.pendingInteraction || null;
-      } else if (res.outcome === 'needs_manual_approver') {
-        latest.stageStatus[nextStage] = 'awaiting_input';
-        latest.pendingInteraction = {
-          id: `oa_pick_${Date.now()}`,
-          caseId,
-          kind: 'oa_manual_approver',
-          stage: nextStage,
-          title: '请在致远 OA 弹窗中确认加签/审批人员并点击确定',
-          description: res.message,
-          createdAt: new Date().toISOString(),
-        };
-      } else if (res.outcome === 'needs_captcha') {
-        latest.stageStatus[nextStage] = 'awaiting_input';
-        latest.pendingInteraction = {
-          id: `cap_${Date.now()}`,
-          caseId,
-          kind: 'captcha_or_takeover',
-          stage: nextStage,
-          title: '请在弹出的浏览器窗口输入校验码或企业微信扫码登录',
-          description: res.message,
-          createdAt: new Date().toISOString(),
-        };
-      } else {
-        latest.stageStatus[nextStage] = 'error';
-        latest.pendingInteraction = buildStageErrorInteraction(
-          caseId,
-          nextStage,
-          res.message,
-          settings.ssoLoginUrl,
-          res.screenshotPath,
-          res.teachContext
-        );
-        this.db.appendLog({
-          caseId,
-          stage: nextStage,
-          level: 'error',
-          track: 'script',
-          message: `${STAGE_LABELS[nextStage]} 执行受阻：${res.message}`,
-          screenshotPath: res.screenshotPath,
+          return p;
         });
       }
 
-      const saved = this.db.upsertCase(latest);
-      this.emit({ type: 'case_updated', caseId });
-      return { caseData: saved, result: res };
+      const plan = this.getCasePlan(current);
+      if (current.pendingInteraction?.kind === 'rule_proposal') {
+        throw new Error('请先确认当前事项的新业务规则草案，系统记录规则后再继续执行。');
+      }
+
+      const nextStage =
+        options?.targetStage ||
+        plan.orderedStages.find(
+          (s) => current!.stageStatus[s] !== 'done' && current!.stageStatus[s] !== 'skipped'
+        );
+
+      if (!nextStage) {
+        return {
+          caseData: current,
+          result: { outcome: 'completed', message: '该事项全部环节均已完成！' },
+        };
+      }
+
+      // 前置归档材料未齐门禁（修复 O4：OA/采购归档 PDF 失败时禁止推进依赖它的下游环节！）
+      const targetIdx = plan.orderedStages.indexOf(nextStage);
+      if (targetIdx > 0) {
+        for (const prevS of plan.orderedStages.slice(0, targetIdx)) {
+          if (current.stageStatus[prevS] === 'skipped') continue;
+          if (prevS === 'oa' && current.oaArchiveState === 'failed' && current.stageStatus.oa !== 'done') {
+            return {
+              caseData: current,
+              result: {
+                outcome: 'error',
+                message: '前置环节「致远 OA 请示」虽已结束但归档 PDF 失败，材料未齐，已阻止推进下游环节；请先点击 OA「重抓 PDF ↻」。',
+              },
+            };
+          }
+          if (
+            prevS === 'procurement' &&
+            current.procurementArchiveState === 'failed' &&
+            current.stageStatus.procurement !== 'done'
+          ) {
+            return {
+              caseData: current,
+              result: {
+                outcome: 'error',
+                message: '前置环节「采购申请」虽已通过但归档 PDF 失败，材料未齐，已阻止推进下游环节；请先点击采购「重抓 PDF ↻」。',
+              },
+            };
+          }
+        }
+      }
+
+      return await this.withBrowserLock(async () => {
+        const freshBefore = this.db.getCase(caseId);
+        if (!freshBefore) throw new Error(`未找到事项：${caseId}`);
+        const prevStageStatus = freshBefore.stageStatus[nextStage];
+
+        const runningCase = this.db.patchCase(caseId, (latest) => {
+          const nextStatus = { ...latest.stageStatus };
+          const preview: CaseData = { ...latest, stageStatus: nextStatus };
+          this.syncStageSkeleton(preview, plan);
+          preview.stageStatus[nextStage] = 'running';
+          return {
+            stageStatus: preview.stageStatus,
+            pendingInteraction: null,
+            checkpoint: {
+              stage: nextStage,
+              subStep: prevStageStatus === 'awaiting_approval' ? 'resume_poll' : 'started',
+              retryCount: (latest.checkpoint?.retryCount || 0) + 1,
+              updatedAt: new Date().toISOString(),
+            },
+          };
+        });
+        this.emit({ type: 'case_updated', caseId });
+
+        const settings = this.db.getSettings();
+        const ctx: PlaybookContext = {
+          db: this.db,
+          archive: this.archive,
+          session: this.session,
+          agent: this.agent,
+          caseData: runningCase,
+          plan,
+          memory: this.db.getMemoryProfile(),
+          learnedRules: this.db.listLearnedRules(),
+          submitPolicy: settings.stageSubmitPolicy[nextStage],
+          attemptId,
+          log: (level, track, message, screenshotPath) => {
+            this.db.appendLog({ caseId, stage: nextStage, level, track, message, screenshotPath });
+            this.emit({ type: 'log', caseId, message });
+          },
+        };
+
+        const forceSubmit = Boolean(options?.forceSubmitCurrentStage);
+        let res: PlaybookStageResult;
+        try {
+          // 【保护 1：OA 已结束但归档失败时重试只做只读重抓，绝不重新发起新请示！】
+          if (
+            nextStage === 'oa' &&
+            runningCase.oaApprovalState === 'finished' &&
+            runningCase.oaArchiveState === 'failed' &&
+            !options?.confirmRecreateAfterVerify
+          ) {
+            const reexp = await reexportOaPdfReadOnly(ctx);
+            const patch = this.buildOaPollCasePatch(runningCase, reexp, 'reexport', attemptId);
+            if (reexp.approved) {
+              res = { outcome: 'completed', message: reexp.message, updatedCase: patch };
+            } else {
+              res = {
+                outcome: 'error',
+                message: reexp.message,
+                updatedCase: patch,
+                screenshotPath: reexp.screenshotPath,
+                teachContext: {
+                  system: 'oa',
+                  intentKey: 'oa.open_print_form',
+                  intentLabel: '致远 OA 完结单打开打印预览页',
+                },
+              };
+            }
+          } else if (
+            nextStage === 'procurement' &&
+            runningCase.procurementStatus === 'approved' &&
+            runningCase.procurementArchiveState === 'failed' &&
+            !options?.confirmRecreateAfterVerify
+          ) {
+            const reexp = await reexportProcurementPdfReadOnly(ctx);
+            const patch = this.buildProcurementPollCasePatch(runningCase, reexp, 'reexport', attemptId);
+            if (reexp.approved) {
+              res = { outcome: 'completed', message: reexp.message, updatedCase: patch };
+            } else {
+              res = {
+                outcome: 'error',
+                message: reexp.message,
+                updatedCase: patch,
+                screenshotPath: reexp.screenshotPath,
+                teachContext: {
+                  system: 'procurement',
+                  intentKey: 'procurement.print_form',
+                  intentLabel: '采购系统打开打印《采购申请表》',
+                },
+              };
+            }
+          } else if (nextStage === 'oa' && prevStageStatus === 'awaiting_approval' && !forceSubmit) {
+            // 【保护 2：分离只读核验、断点中继与确认补发，绝不允许 targetStage 绕过巡检直接重发！】
+            if (options?.targetStage && !options?.confirmRecreateAfterVerify) {
+              const verifyRes = await verifyOaStatusReadOnly(ctx);
+              const patch = this.buildOaPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+              if (verifyRes.rejected || verifyRes.withdrawn || verifyRes.ambiguous) {
+                res = { outcome: 'error', message: verifyRes.message, updatedCase: patch };
+              } else if (verifyRes.foundInSent) {
+                res = {
+                  outcome: 'submitted_awaiting_approval',
+                  message: `${verifyRes.message}（来源系统已查到本单，已禁止重复发起）`,
+                  updatedCase: patch,
+                };
+              } else {
+                res = {
+                  outcome: 'error',
+                  message: `${verifyRes.message} 如确认需要重新补发，请点击「确认未发后补发」。`,
+                  updatedCase: patch,
+                };
+              }
+            } else if (options?.targetStage && options?.confirmRecreateAfterVerify) {
+              // 即使勾选了确认补发，仍先做一次只读防重校验，确认为未发/驳回/撤回才允许新建！
+              const verifyRes = await verifyOaStatusReadOnly(ctx);
+              if (verifyRes.foundInSent && !verifyRes.rejected && !verifyRes.withdrawn) {
+                const patch = this.buildOaPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+                res = {
+                  outcome: 'submitted_awaiting_approval',
+                  message: `补发拦截：只读核验发现致远 OA 已存在本事项（${verifyRes.currentApprover || verifyRes.oaApprovalState || '在途'}），已阻止重复提交！`,
+                  updatedCase: patch,
+                };
+              } else {
+                res = await runOaPlaybook(ctx, forceSubmit);
+              }
+            } else {
+              const pollRes = await pollOaApprovalAndExport(ctx);
+              const patch = this.buildOaPollCasePatch(runningCase, pollRes, 'poll', attemptId);
+              if (pollRes.approved) {
+                res = { outcome: 'completed', message: pollRes.message, updatedCase: patch };
+              } else if (pollRes.pdfExportFailed) {
+                res = {
+                  outcome: 'error',
+                  message: pollRes.message,
+                  updatedCase: patch,
+                  screenshotPath: pollRes.screenshotPath,
+                  teachContext: {
+                    system: 'oa',
+                    intentKey: 'oa.open_print_form',
+                    intentLabel: '致远 OA 完结单打开打印预览页',
+                  },
+                };
+              } else if (pollRes.rejected || pollRes.withdrawn || pollRes.ambiguous) {
+                res = { outcome: 'error', message: pollRes.message, updatedCase: patch };
+              } else if (pollRes.needsManual) {
+                res = { outcome: 'needs_manual_approver', message: pollRes.message, updatedCase: patch };
+              } else {
+                res = { outcome: 'submitted_awaiting_approval', message: pollRes.message, updatedCase: patch };
+              }
+            }
+          } else if (nextStage === 'procurement' && prevStageStatus === 'awaiting_approval' && !forceSubmit) {
+            if (options?.targetStage && !options?.confirmRecreateAfterVerify) {
+              const verifyRes = await verifyProcurementStatusReadOnly(ctx);
+              const patch = this.buildProcurementPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+              if (
+                verifyRes.rejected ||
+                verifyRes.withdrawn ||
+                verifyRes.ambiguous ||
+                verifyRes.procurementStatus === 'draft' ||
+                verifyRes.procurementStatus === 'preparing'
+              ) {
+                res = { outcome: 'error', message: verifyRes.message, updatedCase: patch };
+              } else if (verifyRes.procurementStatus === 'in_review' || verifyRes.procurementStatus === 'approved') {
+                res = {
+                  outcome: 'submitted_awaiting_approval',
+                  message: `${verifyRes.message}（来源系统已查到本单，已禁止重复发起）`,
+                  updatedCase: patch,
+                };
+              } else {
+                res = {
+                  outcome: 'error',
+                  message: `${verifyRes.message} 如确认需要重新补发，请点击「确认未发后补发」。`,
+                  updatedCase: patch,
+                };
+              }
+            } else if (options?.targetStage && options?.confirmRecreateAfterVerify) {
+              const verifyRes = await verifyProcurementStatusReadOnly(ctx);
+              if (verifyRes.procurementStatus === 'in_review' || verifyRes.procurementStatus === 'approved') {
+                const patch = this.buildProcurementPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+                res = {
+                  outcome: 'submitted_awaiting_approval',
+                  message: `补发拦截：只读核验发现采购系统已存在本单在途/通过记录${verifyRes.trackingNo ? `（追踪号 ${verifyRes.trackingNo}）` : ''}，已阻止重复发起！`,
+                  updatedCase: patch,
+                };
+              } else {
+                res = await runProcurementPlaybook(ctx, forceSubmit);
+              }
+            } else {
+              const pollRes = await pollProcurementApprovalAndExport(ctx);
+              const patch = this.buildProcurementPollCasePatch(runningCase, pollRes, 'poll', attemptId);
+              if (pollRes.approved) {
+                res = { outcome: 'completed', message: pollRes.message, updatedCase: patch };
+              } else if (pollRes.pdfExportFailed) {
+                res = {
+                  outcome: 'error',
+                  message: pollRes.message,
+                  screenshotPath: pollRes.screenshotPath,
+                  updatedCase: patch,
+                  teachContext: {
+                    system: 'procurement',
+                    intentKey: 'procurement.print_form',
+                    intentLabel: '采购系统打开打印《采购申请表》',
+                  },
+                };
+              } else if (
+                pollRes.rejected ||
+                pollRes.withdrawn ||
+                pollRes.ambiguous ||
+                pollRes.procurementStatus === 'draft' ||
+                pollRes.procurementStatus === 'preparing'
+              ) {
+                res = { outcome: 'error', message: pollRes.message, updatedCase: patch };
+              } else {
+                res = { outcome: 'submitted_awaiting_approval', message: pollRes.message, updatedCase: patch };
+              }
+            }
+          } else if (nextStage === 'oa') {
+            res = await runOaPlaybook(ctx, forceSubmit);
+          } else if (nextStage === 'procurement') {
+            res = await runProcurementPlaybook(ctx, forceSubmit);
+          } else if (nextStage === 'asset') {
+            res = await runAssetPlaybook(ctx, forceSubmit);
+          } else if (nextStage === 'acceptance') {
+            res = await runAcceptancePlaybook(ctx, forceSubmit);
+          } else {
+            res = await runFinancePlaybook(ctx, forceSubmit);
+          }
+        } catch (err) {
+          res = {
+            outcome: 'error',
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        const saved = this.db.patchCase(caseId, (latest) => {
+          const patch: Partial<CaseData> = { ...(res.updatedCase || {}) };
+          const nextStageStatus = { ...latest.stageStatus, ...(patch.stageStatus || {}) };
+
+          if (res.outcome === 'completed') {
+            nextStageStatus[nextStage] = 'done';
+            patch.pendingInteraction = null;
+          } else if (res.outcome === 'submitted_awaiting_approval') {
+            nextStageStatus[nextStage] = 'awaiting_approval';
+            patch.pendingInteraction = null;
+          } else if (res.outcome === 'needs_submit_confirm') {
+            nextStageStatus[nextStage] = 'awaiting_submit_confirm';
+            patch.pendingInteraction = res.pendingInteraction || null;
+          } else if (res.outcome === 'needs_input') {
+            nextStageStatus[nextStage] = 'awaiting_input';
+            patch.pendingInteraction = res.pendingInteraction || null;
+          } else if (res.outcome === 'needs_offline_files') {
+            nextStageStatus[nextStage] = 'awaiting_offline_files';
+            patch.pendingInteraction = res.pendingInteraction || null;
+          } else if (res.outcome === 'needs_manual_approver') {
+            nextStageStatus[nextStage] = 'awaiting_input';
+            patch.pendingInteraction = {
+              id: `oa_pick_${Date.now()}`,
+              caseId,
+              kind: 'oa_manual_approver',
+              stage: nextStage,
+              title: '请在致远 OA 弹窗中确认加签/审批人员并点击确定',
+              description: res.message,
+              createdAt: new Date().toISOString(),
+            };
+          } else if (res.outcome === 'needs_captcha') {
+            nextStageStatus[nextStage] = 'awaiting_input';
+            patch.pendingInteraction = {
+              id: `cap_${Date.now()}`,
+              caseId,
+              kind: 'captcha_or_takeover',
+              stage: nextStage,
+              title: '请在弹出的浏览器窗口输入校验码或企业微信扫码登录',
+              description: res.message,
+              createdAt: new Date().toISOString(),
+            };
+          } else {
+            nextStageStatus[nextStage] = 'error';
+            patch.pendingInteraction = buildStageErrorInteraction(
+              caseId,
+              nextStage,
+              res.message,
+              settings.ssoLoginUrl,
+              res.screenshotPath,
+              res.teachContext
+            );
+          }
+
+          patch.stageStatus = nextStageStatus;
+          return patch;
+        });
+
+        if (res.outcome === 'error') {
+          this.db.appendLog({
+            caseId,
+            stage: nextStage,
+            level: 'error',
+            track: 'script',
+            message: `${STAGE_LABELS[nextStage]} 执行受阻：${res.message}`,
+            screenshotPath: res.screenshotPath,
+          });
+        }
+
+        this.emit({ type: 'case_updated', caseId });
+        return { caseData: saved, result: res };
+      });
     } finally {
-      this.runningCases.delete(caseId);
+      this.releaseCaseLock(caseId, attemptId);
     }
   }
 
@@ -1009,161 +1381,205 @@ export class WorkflowOrchestrator {
       const advanced: string[] = [];
       const summaries: string[] = [];
 
-      for (const c of cases) {
-        if (this.runningCases.has(c.id)) continue;
+      for (const candidate of cases) {
         const waitingStage = (['oa', 'procurement'] as WorkflowStageId[]).find(
-          (s) => c.stageStatus[s] === 'awaiting_approval'
+          (s) => candidate.stageStatus[s] === 'awaiting_approval'
         );
         if (!waitingStage) continue;
-        checked++;
 
-        const plan = this.getCasePlan(c);
-        const ctx: PlaybookContext = {
-          db: this.db,
-          archive: this.archive,
-          session: this.session,
-          agent: this.agent,
-          caseData: c,
-          plan,
-          memory: this.db.getMemoryProfile(),
-          learnedRules: this.db.listLearnedRules(),
-          submitPolicy: this.db.getSettings().stageSubmitPolicy[waitingStage],
-          log: (level, track, message, screenshotPath) => {
-            this.db.appendLog({ caseId: c.id, stage: waitingStage, level, track, message, screenshotPath });
-          },
-        };
+        const attemptId = this.newAttemptId('poll');
+        if (!this.acquireCaseLock(candidate.id, 'poll', attemptId)) {
+          summaries.push(`${candidate.shortName || candidate.projectName}：事项正被占用，本轮跳过`);
+          continue;
+        }
 
-        const nowIso = new Date().toISOString();
+        try {
+          await this.withBrowserLock(async () => {
+            const fresh = this.db.getCase(candidate.id);
+            if (!fresh || fresh.stageStatus[waitingStage] !== 'awaiting_approval') return;
+            checked++;
 
-        if (waitingStage === 'oa') {
-          const res = await pollOaApprovalAndExport(ctx);
-          c.lastPollAt = nowIso;
-          c.lastPollSummary = res.message;
-          if (res.foundInSent || res.routedNextNode || res.approved) c.oaSentConfirmed = true;
-          if (res.addSignDone) c.oaAddSignDone = true;
-          if (res.affairId) c.oaAffairId = res.affairId;
-          if (res.currentApprover) c.oaCurrentApprover = res.currentApprover;
-          if (res.stageNote) c.oaFlowStageNote = res.stageNote;
-          if (res.verifiedSummary) {
-            c.stageVerification = {
-              ...(c.stageVerification || {}),
-              oa: { verified: true, summary: res.verifiedSummary, verifiedAt: nowIso },
+            const plan = this.getCasePlan(fresh);
+            const settings = this.db.getSettings();
+            const ctx: PlaybookContext = {
+              db: this.db,
+              archive: this.archive,
+              session: this.session,
+              agent: this.agent,
+              caseData: fresh,
+              plan,
+              memory: this.db.getMemoryProfile(),
+              learnedRules: this.db.listLearnedRules(),
+              submitPolicy: settings.stageSubmitPolicy[waitingStage],
+              attemptId,
+              log: (level, track, message, screenshotPath) => {
+                this.db.appendLog({ caseId: fresh.id, stage: waitingStage, level, track, message, screenshotPath });
+              },
             };
-          }
-          summaries.push(`${c.shortName || c.projectName}：${res.message}`);
 
-          if (res.approved) {
-            c.stageStatus.oa = 'done';
-            c.oaCurrentApprover = '已结束';
-            c.pendingInteraction = null;
-            this.db.upsertCase(c);
-            this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
-            advanced.push(c.id);
-            this.emit({ type: 'notification', caseId: c.id, message: res.message });
-            this.emit({ type: 'case_updated', caseId: c.id });
-          } else if (res.pdfExportFailed) {
-            c.pendingInteraction = buildStageErrorInteraction(
-              c.id,
-              'oa',
-              res.message,
-              this.db.getSettings().ssoLoginUrl,
-              res.screenshotPath,
-              {
-                system: 'oa',
-                intentKey: 'oa.open_print_form',
-                intentLabel: '致远 OA 完结单打开打印预览页',
+            const nowIso = new Date().toISOString();
+
+            if (waitingStage === 'oa') {
+              const res = await pollOaApprovalAndExport(ctx);
+              summaries.push(`${fresh.shortName || fresh.projectName}：${res.message}`);
+
+              this.db.patchCase(fresh.id, (latest) => {
+                const patch = this.buildOaPollCasePatch(latest, res, 'poll', attemptId);
+                const nextStatus = { ...latest.stageStatus };
+                if (res.approved) {
+                  nextStatus.oa = 'done';
+                  patch.pendingInteraction = null;
+                } else if (res.pdfExportFailed) {
+                  // 统一与手动推进口径（修复 O4）：OA 已结束但归档失败 => 置为 error（不保留 awaiting_approval 也不置 done！）
+                  nextStatus.oa = 'error';
+                  patch.pendingInteraction = buildStageErrorInteraction(
+                    fresh.id,
+                    'oa',
+                    res.message,
+                    settings.ssoLoginUrl,
+                    res.screenshotPath,
+                    {
+                      system: 'oa',
+                      intentKey: 'oa.open_print_form',
+                      intentLabel: '致远 OA 完结单打开打印预览页',
+                    }
+                  );
+                } else if (res.rejected || res.withdrawn || res.ambiguous) {
+                  nextStatus.oa = 'error';
+                  patch.pendingInteraction = buildStageErrorInteraction(
+                    fresh.id,
+                    'oa',
+                    res.message,
+                    settings.ssoLoginUrl,
+                    res.screenshotPath
+                  );
+                } else if (res.needsManual) {
+                  patch.pendingInteraction = {
+                    id: `oa_poll_pick_${Date.now()}`,
+                    caseId: fresh.id,
+                    kind: 'oa_manual_approver',
+                    stage: 'oa',
+                    title: '回流待办需您确认加签/下一节点人员',
+                    description: res.message,
+                    createdAt: nowIso,
+                  };
+                } else if (res.routedNextNode) {
+                  patch.pendingInteraction = null;
+                }
+                patch.stageStatus = nextStatus;
+                return patch;
+              });
+
+              if (res.approved) {
+                this.db.appendLog({ caseId: fresh.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
+                advanced.push(fresh.id);
+                this.emit({ type: 'notification', caseId: fresh.id, message: res.message });
+              } else if (res.pdfExportFailed || res.rejected || res.withdrawn || res.ambiguous) {
+                this.db.appendLog({
+                  caseId: fresh.id,
+                  stage: 'oa',
+                  level: 'error',
+                  track: 'script',
+                  message: res.message,
+                  screenshotPath: res.screenshotPath,
+                });
+                this.emit({ type: 'notification', caseId: fresh.id, message: res.message });
+              } else if (res.needsManual) {
+                this.db.appendLog({ caseId: fresh.id, stage: 'oa', level: 'warn', track: 'script', message: res.message });
+                this.emit({ type: 'notification', caseId: fresh.id, message: res.message });
+              } else if (res.routedNextNode) {
+                this.db.appendLog({ caseId: fresh.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
+                this.emit({ type: 'notification', caseId: fresh.id, message: res.message });
               }
-            );
-            this.db.upsertCase(c);
-            this.db.appendLog({
-              caseId: c.id,
-              stage: 'oa',
-              level: 'error',
-              track: 'script',
-              message: res.message,
-              screenshotPath: res.screenshotPath,
-            });
-            this.emit({ type: 'notification', caseId: c.id, message: res.message });
-            this.emit({ type: 'case_updated', caseId: c.id });
-          } else if (res.needsManual) {
-            c.pendingInteraction = {
-              id: `oa_poll_pick_${Date.now()}`,
-              caseId: c.id,
-              kind: 'oa_manual_approver',
-              stage: 'oa',
-              title: '回流待办需您确认加签/下一节点人员',
-              description: res.message,
-              createdAt: nowIso,
-            };
-            this.db.upsertCase(c);
-            this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'warn', track: 'script', message: res.message });
-            this.emit({ type: 'notification', caseId: c.id, message: res.message });
-            this.emit({ type: 'case_updated', caseId: c.id });
-          } else if (res.routedNextNode) {
-            c.pendingInteraction = null;
-            this.db.upsertCase(c);
-            this.db.appendLog({ caseId: c.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
-            this.emit({ type: 'notification', caseId: c.id, message: res.message });
-            this.emit({ type: 'case_updated', caseId: c.id });
-          } else {
-            this.db.upsertCase(c);
-            this.emit({ type: 'case_updated', caseId: c.id });
-          }
-        } else if (waitingStage === 'procurement') {
-          const res = await pollProcurementApprovalAndExport(ctx);
-          c.lastPollAt = nowIso;
-          c.lastPollSummary = res.message;
-          if (res.trackingNo) c.procurementTrackingNo = res.trackingNo;
-          if (res.verifiedSummary) {
-            c.stageVerification = {
-              ...(c.stageVerification || {}),
-              procurement: { verified: true, summary: res.verifiedSummary, verifiedAt: nowIso },
-            };
-          }
-          summaries.push(`${c.shortName || c.projectName}：${res.message}`);
+              this.emit({ type: 'case_updated', caseId: fresh.id });
+            } else if (waitingStage === 'procurement') {
+              const res = await pollProcurementApprovalAndExport(ctx);
+              summaries.push(`${fresh.shortName || fresh.projectName}：${res.message}`);
 
-          if (res.approved) {
-            c.stageStatus.procurement = 'done';
-            c.pendingInteraction = null;
-            this.db.upsertCase(c);
-            this.db.appendLog({
-              caseId: c.id,
-              stage: 'procurement',
-              level: 'success',
-              track: 'script',
-              message: res.message,
-            });
-            advanced.push(c.id);
-            this.emit({ type: 'notification', caseId: c.id, message: res.message });
-            this.emit({ type: 'case_updated', caseId: c.id });
-          } else if (res.pdfExportFailed) {
-            c.pendingInteraction = buildStageErrorInteraction(
-              c.id,
-              'procurement',
-              res.message,
-              this.db.getSettings().ssoLoginUrl,
-              res.screenshotPath,
-              {
-                system: 'procurement',
-                intentKey: 'procurement.print_form',
-                intentLabel: '采购系统打开打印《采购申请表》',
+              this.db.patchCase(fresh.id, (latest) => {
+                const patch = this.buildProcurementPollCasePatch(latest, res, 'poll', attemptId);
+                const nextStatus = { ...latest.stageStatus };
+                if (res.approved) {
+                  nextStatus.procurement = 'done';
+                  patch.pendingInteraction = null;
+                } else if (res.pdfExportFailed) {
+                  nextStatus.procurement = 'error';
+                  patch.pendingInteraction = buildStageErrorInteraction(
+                    fresh.id,
+                    'procurement',
+                    res.message,
+                    settings.ssoLoginUrl,
+                    res.screenshotPath,
+                    {
+                      system: 'procurement',
+                      intentKey: 'procurement.print_form',
+                      intentLabel: '采购系统打开打印《采购申请表》',
+                    }
+                  );
+                } else if (
+                  res.rejected ||
+                  res.withdrawn ||
+                  res.ambiguous ||
+                  res.procurementStatus === 'draft' ||
+                  res.procurementStatus === 'preparing'
+                ) {
+                  nextStatus.procurement = 'error';
+                  patch.pendingInteraction = buildStageErrorInteraction(
+                    fresh.id,
+                    'procurement',
+                    res.message,
+                    settings.ssoLoginUrl,
+                    res.screenshotPath
+                  );
+                }
+                patch.stageStatus = nextStatus;
+                return patch;
+              });
+
+              if (res.approved) {
+                this.db.appendLog({
+                  caseId: fresh.id,
+                  stage: 'procurement',
+                  level: 'success',
+                  track: 'script',
+                  message: res.message,
+                });
+                advanced.push(fresh.id);
+                this.emit({ type: 'notification', caseId: fresh.id, message: res.message });
+              } else if (
+                res.pdfExportFailed ||
+                res.rejected ||
+                res.withdrawn ||
+                res.ambiguous ||
+                res.procurementStatus === 'draft' ||
+                res.procurementStatus === 'preparing'
+              ) {
+                this.db.appendLog({
+                  caseId: fresh.id,
+                  stage: 'procurement',
+                  level: 'error',
+                  track: 'script',
+                  message: res.message,
+                  screenshotPath: res.screenshotPath,
+                });
+                this.emit({ type: 'notification', caseId: fresh.id, message: res.message });
               }
-            );
-            this.db.upsertCase(c);
-            this.db.appendLog({
-              caseId: c.id,
-              stage: 'procurement',
-              level: 'error',
-              track: 'script',
-              message: res.message,
-              screenshotPath: res.screenshotPath,
-            });
-            this.emit({ type: 'notification', caseId: c.id, message: res.message });
-            this.emit({ type: 'case_updated', caseId: c.id });
-          } else {
-            this.db.upsertCase(c);
-            this.emit({ type: 'case_updated', caseId: c.id });
-          }
+              this.emit({ type: 'case_updated', caseId: fresh.id });
+            }
+          });
+        } catch (err) {
+          // 单项异常绝不阻塞后续其他事项的巡检！（P0-03）
+          const errMsg = err instanceof Error ? err.message : String(err);
+          summaries.push(`${candidate.shortName || candidate.projectName}：巡检异常（${errMsg}）`);
+          this.db.appendLog({
+            caseId: candidate.id,
+            stage: waitingStage,
+            level: 'error',
+            track: 'script',
+            message: `后台巡检单项异常（不影响其余事项）：${errMsg}`,
+          });
+        } finally {
+          this.releaseCaseLock(candidate.id, attemptId);
         }
       }
 
@@ -1174,89 +1590,215 @@ export class WorkflowOrchestrator {
   }
 
   /**
-   * 重新抓取并经过正文质检导出 OA / 采购归档 PDF（便于一键替换历史未加载完的灰屏 PDF）
+   * 100% 只读核验 OA / 采购来源系统真实状态（绝不点击任何提交/同意/加签/新建按钮！）
+   */
+  async verifyCaseStageReadOnly(
+    caseId: string,
+    stage: 'oa' | 'procurement'
+  ): Promise<{ ok: boolean; found: boolean; state?: string; message: string; caseData?: CaseData }> {
+    const attemptId = this.newAttemptId('verify');
+    if (!this.acquireCaseLock(caseId, 'readonly_verify', attemptId)) {
+      return { ok: false, found: false, message: '该事项正在执行或巡检中，请稍候再试' };
+    }
+    try {
+      return await this.withBrowserLock(async () => {
+        const current = this.db.getCase(caseId);
+        if (!current) return { ok: false, found: false, message: '未找到该事项' };
+
+        const plan = this.getCasePlan(current);
+        const settings = this.db.getSettings();
+        const ctx: PlaybookContext = {
+          db: this.db,
+          archive: this.archive,
+          session: this.session,
+          agent: this.agent,
+          caseData: current,
+          plan,
+          memory: this.db.getMemoryProfile(),
+          learnedRules: this.db.listLearnedRules(),
+          submitPolicy: settings.stageSubmitPolicy[stage],
+          attemptId,
+          log: (level, track, message, screenshotPath) => {
+            this.db.appendLog({ caseId, stage, level, track, message, screenshotPath });
+            this.emit({ type: 'log', caseId, message });
+          },
+        };
+
+        if (stage === 'oa') {
+          const res = await verifyOaStatusReadOnly(ctx);
+          const updated = this.db.patchCase(caseId, (latest) => {
+            const patch = this.buildOaPollCasePatch(latest, res, 'readonly_verify', attemptId);
+            if (res.rejected || res.withdrawn) {
+              patch.stageStatus = { ...latest.stageStatus, oa: 'error' };
+            }
+            return patch;
+          });
+          this.db.appendLog({
+            caseId,
+            stage: 'oa',
+            level: res.foundInSent ? 'info' : 'warn',
+            track: 'script',
+            message: res.message,
+          });
+          this.emit({ type: 'case_updated', caseId });
+          return {
+            ok: true,
+            found: Boolean(res.foundInSent),
+            state: res.oaApprovalState,
+            message: res.message,
+            caseData: updated,
+          };
+        } else {
+          const res = await verifyProcurementStatusReadOnly(ctx);
+          const updated = this.db.patchCase(caseId, (latest) => {
+            const patch = this.buildProcurementPollCasePatch(latest, res, 'readonly_verify', attemptId);
+            if (
+              res.rejected ||
+              res.withdrawn ||
+              res.procurementStatus === 'draft' ||
+              res.procurementStatus === 'preparing'
+            ) {
+              patch.stageStatus = { ...latest.stageStatus, procurement: 'error' };
+            }
+            return patch;
+          });
+          this.db.appendLog({
+            caseId,
+            stage: 'procurement',
+            level: res.procurementStatus && res.procurementStatus !== 'not_submitted' ? 'info' : 'warn',
+            track: 'script',
+            message: res.message,
+          });
+          this.emit({ type: 'case_updated', caseId });
+          return {
+            ok: true,
+            found: Boolean(res.procurementStatus && res.procurementStatus !== 'not_submitted' && res.procurementStatus !== 'unknown'),
+            state: res.procurementStatus,
+            message: res.message,
+            caseData: updated,
+          };
+        }
+      });
+    } catch (err) {
+      return { ok: false, found: false, message: err instanceof Error ? err.message : String(err) };
+    } finally {
+      this.releaseCaseLock(caseId, attemptId);
+    }
+  }
+
+  /**
+   * 100% 只读重新抓取并经过正文质检导出 OA / 采购归档 PDF（彻底隔离重抓与待办提交，根治 O2！）
    */
   async reexportStagePdf(
     caseId: string,
     stage: 'oa' | 'procurement'
   ): Promise<{ ok: boolean; message: string }> {
-    if (this.runningCases.has(caseId)) {
-      return { ok: false, message: '该事项正在执行中，请稍候再试' };
+    const attemptId = this.newAttemptId('reexport');
+    if (!this.acquireCaseLock(caseId, 'reexport', attemptId)) {
+      return { ok: false, message: '该事项正在执行或巡检中，请稍候再试' };
     }
-    const current = this.db.getCase(caseId);
-    if (!current) return { ok: false, message: '未找到该事项' };
-
-    this.runningCases.add(caseId);
     try {
-      const plan = this.getCasePlan(current);
-      const settings = this.db.getSettings();
-      const ctx: PlaybookContext = {
-        db: this.db,
-        archive: this.archive,
-        session: this.session,
-        agent: this.agent,
-        caseData: current,
-        plan,
-        memory: this.db.getMemoryProfile(),
-        learnedRules: this.db.listLearnedRules(),
-        submitPolicy: settings.stageSubmitPolicy[stage],
-        log: (level, track, message, screenshotPath) => {
-          this.db.appendLog({ caseId, stage, level, track, message, screenshotPath });
-          this.emit({ type: 'log', caseId, message });
-        },
-      };
+      return await this.withBrowserLock(async () => {
+        const current = this.db.getCase(caseId);
+        if (!current) return { ok: false, message: '未找到该事项' };
 
-      const nowIso = new Date().toISOString();
-      if (stage === 'oa') {
-        const res = await pollOaApprovalAndExport(ctx);
-        current.lastPollAt = nowIso;
-        current.lastPollSummary = res.message;
-        if (res.affairId) current.oaAffairId = res.affairId;
-        if (res.approved) {
-          current.stageStatus.oa = 'done';
-          current.oaCurrentApprover = '已结束';
-          current.pendingInteraction = null;
-          if (res.verifiedSummary) {
-            current.stageVerification = {
-              ...(current.stageVerification || {}),
-              oa: { verified: true, summary: res.verifiedSummary, verifiedAt: nowIso },
-            };
-          }
-          this.db.upsertCase(current);
-          this.db.appendLog({ caseId, stage: 'oa', level: 'success', track: 'script', message: `重新导出归档成功：${res.message}` });
+        const plan = this.getCasePlan(current);
+        const settings = this.db.getSettings();
+        const ctx: PlaybookContext = {
+          db: this.db,
+          archive: this.archive,
+          session: this.session,
+          agent: this.agent,
+          caseData: current,
+          plan,
+          memory: this.db.getMemoryProfile(),
+          learnedRules: this.db.listLearnedRules(),
+          submitPolicy: settings.stageSubmitPolicy[stage],
+          attemptId,
+          log: (level, track, message, screenshotPath) => {
+            this.db.appendLog({ caseId, stage, level, track, message, screenshotPath });
+            this.emit({ type: 'log', caseId, message });
+          },
+        };
+
+        if (stage === 'oa') {
+          const res = await reexportOaPdfReadOnly(ctx);
+          this.db.patchCase(caseId, (latest) => {
+            const patch = this.buildOaPollCasePatch(latest, res, 'reexport', attemptId);
+            const nextStatus = { ...latest.stageStatus };
+            if (res.approved) {
+              nextStatus.oa = 'done';
+              patch.pendingInteraction = null;
+            } else if (res.pdfExportFailed && latest.stageStatus.oa !== 'done') {
+              nextStatus.oa = 'error';
+              patch.pendingInteraction = buildStageErrorInteraction(
+                caseId,
+                'oa',
+                res.message,
+                settings.ssoLoginUrl,
+                res.screenshotPath,
+                {
+                  system: 'oa',
+                  intentKey: 'oa.open_print_form',
+                  intentLabel: '致远 OA 完结单打开打印预览页',
+                }
+              );
+            }
+            patch.stageStatus = nextStatus;
+            return patch;
+          });
+          this.db.appendLog({
+            caseId,
+            stage: 'oa',
+            level: res.approved ? 'success' : 'warn',
+            track: 'script',
+            message: res.approved ? `只读重抓归档成功：${res.message}` : `只读重抓未完成：${res.message}`,
+            screenshotPath: res.screenshotPath,
+          });
           this.emit({ type: 'case_updated', caseId });
-          return { ok: true, message: res.message };
-        }
-        this.db.upsertCase(current);
-        this.emit({ type: 'case_updated', caseId });
-        return { ok: false, message: res.message };
-      } else {
-        const res = await pollProcurementApprovalAndExport(ctx);
-        current.lastPollAt = nowIso;
-        current.lastPollSummary = res.message;
-        if (res.trackingNo) current.procurementTrackingNo = res.trackingNo;
-        if (res.approved) {
-          current.stageStatus.procurement = 'done';
-          current.pendingInteraction = null;
-          if (res.verifiedSummary) {
-            current.stageVerification = {
-              ...(current.stageVerification || {}),
-              procurement: { verified: true, summary: res.verifiedSummary, verifiedAt: nowIso },
-            };
-          }
-          this.db.upsertCase(current);
-          this.db.appendLog({ caseId, stage: 'procurement', level: 'success', track: 'script', message: `重新导出归档成功：${res.message}` });
+          return { ok: Boolean(res.approved), message: res.message };
+        } else {
+          const res = await reexportProcurementPdfReadOnly(ctx);
+          this.db.patchCase(caseId, (latest) => {
+            const patch = this.buildProcurementPollCasePatch(latest, res, 'reexport', attemptId);
+            const nextStatus = { ...latest.stageStatus };
+            if (res.approved) {
+              nextStatus.procurement = 'done';
+              patch.pendingInteraction = null;
+            } else if (res.pdfExportFailed && latest.stageStatus.procurement !== 'done') {
+              nextStatus.procurement = 'error';
+              patch.pendingInteraction = buildStageErrorInteraction(
+                caseId,
+                'procurement',
+                res.message,
+                settings.ssoLoginUrl,
+                res.screenshotPath,
+                {
+                  system: 'procurement',
+                  intentKey: 'procurement.print_form',
+                  intentLabel: '采购系统打开打印《采购申请表》',
+                }
+              );
+            }
+            patch.stageStatus = nextStatus;
+            return patch;
+          });
+          this.db.appendLog({
+            caseId,
+            stage: 'procurement',
+            level: res.approved ? 'success' : 'warn',
+            track: 'script',
+            message: res.approved ? `只读重抓归档成功：${res.message}` : `只读重抓未完成：${res.message}`,
+            screenshotPath: res.screenshotPath,
+          });
           this.emit({ type: 'case_updated', caseId });
-          return { ok: true, message: res.message };
+          return { ok: Boolean(res.approved), message: res.message };
         }
-        this.db.upsertCase(current);
-        this.emit({ type: 'case_updated', caseId });
-        return { ok: false, message: res.message };
-      }
+      });
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) };
     } finally {
-      this.runningCases.delete(caseId);
+      this.releaseCaseLock(caseId, attemptId);
     }
   }
 

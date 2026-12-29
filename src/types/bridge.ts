@@ -151,6 +151,7 @@ export interface OaDesktopBridge {
     options?: {
       forceSubmitCurrentStage?: boolean;
       targetStage?: WorkflowStageId;
+      confirmRecreateAfterVerify?: boolean;
       oaSubmitEdits?: {
         oaTitle?: string;
         oaBody?: string;
@@ -159,6 +160,10 @@ export interface OaDesktopBridge {
     }
   ): Promise<{ caseData: CaseData; result: { outcome: string; message: string } }>;
   pollApprovals(): Promise<{ checked: number; advanced: string[]; summaries?: string[] }>;
+  verifyStageReadOnly(
+    caseId: string,
+    stage: 'oa' | 'procurement'
+  ): Promise<{ ok: boolean; found: boolean; state?: string; message: string }>;
   reexportStagePdf(caseId: string, stage: 'oa' | 'procurement'): Promise<{ ok: boolean; message: string }>;
   importCaseFiles(
     caseId: string,

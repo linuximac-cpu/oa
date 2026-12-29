@@ -224,6 +224,7 @@ function registerIpcHandlers(): void {
       options?: {
         forceSubmitCurrentStage?: boolean;
         targetStage?: WorkflowStageId;
+        confirmRecreateAfterVerify?: boolean;
         oaSubmitEdits?: {
           oaTitle?: string;
           oaBody?: string;
@@ -234,6 +235,10 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('case:poll-approvals', () => orchestrator.pollAllWaitingApprovals());
+
+  ipcMain.handle('case:verify-stage-readonly', (_e, caseId: string, stage: 'oa' | 'procurement') =>
+    orchestrator.verifyCaseStageReadOnly(caseId, stage)
+  );
 
   ipcMain.handle('case:reexport-pdf', (_e, caseId: string, stage: 'oa' | 'procurement') =>
     orchestrator.reexportStagePdf(caseId, stage)

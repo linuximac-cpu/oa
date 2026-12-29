@@ -72,11 +72,23 @@ export function buildSafeFileName(
 export function getStandardAttachmentName(
   kind: AttachmentKind,
   projectName: string,
-  extra?: { invoiceLast6?: string; photoIndex?: number; originalName?: string; customLabel?: string }
+  extra?: {
+    invoiceLast6?: string;
+    photoIndex?: number;
+    originalName?: string;
+    customLabel?: string;
+    assetEntryNo?: string;
+    itemIndex?: number;
+  }
 ): { fileName: string; truncated: boolean } {
   const base = sanitizeFileSegment(projectName) || '未命名事项';
   const origExt = extra?.originalName?.match(/\.[a-zA-Z0-9]+$/)?.[0]?.toLowerCase() || '';
   const origStem = extra?.originalName ? extra.originalName.replace(/\.[a-zA-Z0-9]+$/, '') : '';
+  const assetDistinguisher = extra?.assetEntryNo
+    ? `_${sanitizeFileSegment(extra.assetEntryNo).slice(-12)}`
+    : extra?.itemIndex && extra.itemIndex > 1
+      ? `_${extra.itemIndex}`
+      : '';
 
   switch (kind) {
     case 'oa_approval_pdf':
@@ -108,11 +120,11 @@ export function getStandardAttachmentName(
       return buildSafeFileName(base, `实物照_${idx}`, origExt || '.jpg');
     }
     case 'asset_fixed_pdf':
-      return buildSafeFileName(base, '固定资产入库单', '.pdf');
+      return buildSafeFileName(base, `固定资产入库单${assetDistinguisher}`, '.pdf');
     case 'asset_low_value_pdf':
-      return buildSafeFileName(base, '低值品入库单', '.pdf');
+      return buildSafeFileName(base, `低值品入库单${assetDistinguisher}`, '.pdf');
     case 'asset_consumable_pdf':
-      return buildSafeFileName(base, '易耗品入库单', '.pdf');
+      return buildSafeFileName(base, `易耗品入库单${assetDistinguisher}`, '.pdf');
     case 'completion_notice_pdf':
       return buildSafeFileName(base, '办结通知书', '.pdf');
     case 'budget_or_minutes': {
