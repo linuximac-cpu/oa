@@ -190,6 +190,16 @@ export class WorkflowOrchestrator {
     this.onEvent?.(evt);
   }
 
+  private clearPendingSubmitField(
+    existing: CaseData['pendingSubmit'] | undefined,
+    stage: WorkflowStageId
+  ): CaseData['pendingSubmit'] | undefined {
+    if (!existing || !existing[stage]) return existing;
+    const next = { ...existing };
+    delete next[stage];
+    return next;
+  }
+
   /**
    * 后台巡检、手动推进、只读核验、重抓 PDF 共用的 OA 状态更新器（彻底消除多分支口径不一致、旧会签人残留与已结束/归档混同！）
    */
@@ -206,13 +216,31 @@ export class WorkflowOrchestrator {
       lastPollSummary: res.message,
     };
 
-    if (res.foundInSent || res.routedNextNode || res.approved) patch.oaSentConfirmed = true;
+    if (res.foundInSent || res.routedNextNode || res.approved) {
+      patch.oaSentConfirmed = true;
+      if (latest.pendingSubmit?.oa) {
+        patch.pendingSubmit = this.clearPendingSubmitField(latest.pendingSubmit, 'oa');
+      }
+    }
     if (res.addSignDone) patch.oaAddSignDone = true;
     if (res.affairId) patch.oaAffairId = res.affairId;
     if (res.summaryId) patch.oaSummaryId = res.summaryId;
     if (res.oaApprovalState) patch.oaApprovalState = res.oaApprovalState;
     if (res.oaArchiveState) patch.oaArchiveState = res.oaArchiveState;
     if (res.stageNote !== undefined) patch.oaFlowStageNote = res.stageNote;
+
+    if (res.lookupFailed) {
+      patch.oaApprovalState = 'unknown';
+      patch.stageVerification = invalidateVerificationPatch(latest.stageVerification, 'oa', res.message, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.oaCurrentApprover || undefined,
+        afterValue: '查单失败(状态不明)',
+        evidenceSource: 'oa_lookup_failed',
+      });
+      return patch;
+    }
 
     if (res.approved) {
       patch.oaApprovalState = 'finished';
@@ -244,6 +272,9 @@ export class WorkflowOrchestrator {
       });
     } else if (res.rejected || res.withdrawn) {
       patch.oaApprovalState = res.rejected ? 'rejected' : 'withdrawn';
+      if (latest.pendingSubmit?.oa) {
+        patch.pendingSubmit = this.clearPendingSubmitField(latest.pendingSubmit, 'oa');
+      }
       if (res.currentApprover !== undefined) patch.oaCurrentApprover = res.currentApprover;
       patch.stageVerification = invalidateVerificationPatch(latest.stageVerification, 'oa', res.message, {
         businessKey: bizKey,
@@ -289,7 +320,7 @@ export class WorkflowOrchestrator {
   }
 
   /**
-   * 后台巡检、手动推进、只读核验、重抓 PDF 共用的采购状态更新器（区分草稿/准备中/驳回/撤回/审核中/通过/归档失败！）
+   * 后台巡检、手动推进、只读核验、重抓 PDF 共用的采购状态更新器（区分查单失败/草稿/准备中/驳回/撤回/审核中/通过/归档失败！）
    */
   private buildProcurementPollCasePatch(
     latest: CaseData,
@@ -307,6 +338,30 @@ export class WorkflowOrchestrator {
     if (res.trackingNo) patch.procurementTrackingNo = res.trackingNo;
     if (res.procurementStatus) patch.procurementStatus = res.procurementStatus;
     if (res.procurementArchiveState) patch.procurementArchiveState = res.procurementArchiveState;
+
+    if (res.lookupFailed) {
+      patch.procurementStatus = 'unknown';
+      patch.stageVerification = invalidateVerificationPatch(latest.stageVerification, 'procurement', res.message, {
+        businessKey: bizKey,
+        actionType,
+        attemptId,
+        beforeValue: latest.procurementStatus,
+        afterValue: '查单失败(状态不明)',
+        evidenceSource: 'procurement_lookup_failed',
+      });
+      return patch;
+    }
+
+    if (
+      latest.pendingSubmit?.procurement &&
+      (res.approved ||
+        res.procurementStatus === 'in_review' ||
+        res.procurementStatus === 'approved' ||
+        res.rejected ||
+        res.withdrawn)
+    ) {
+      patch.pendingSubmit = this.clearPendingSubmitField(latest.pendingSubmit, 'procurement');
+    }
 
     if (res.approved) {
       patch.procurementStatus = 'approved';
@@ -1064,6 +1119,12 @@ export class WorkflowOrchestrator {
       return await this.withBrowserLock(async () => {
         const freshBefore = this.db.getCase(caseId);
         if (!freshBefore) throw new Error(`未找到事项：${caseId}`);
+        if (freshBefore.version !== current.version) {
+          return {
+            caseData: freshBefore,
+            result: { outcome: 'error', message: '排队期间事项已更新，已取消旧计划，请按最新状态重新推进。' },
+          };
+        }
         const prevStageStatus = freshBefore.stageStatus[nextStage];
 
         const runningCase = this.db.patchCase(caseId, (latest) => {
@@ -1081,7 +1142,7 @@ export class WorkflowOrchestrator {
               updatedAt: new Date().toISOString(),
             },
           };
-        });
+        }, { expectedVersion: freshBefore.version });
         this.emit({ type: 'case_updated', caseId });
 
         const settings = this.db.getSettings();
@@ -1152,12 +1213,78 @@ export class WorkflowOrchestrator {
                 },
               };
             }
-          } else if (nextStage === 'oa' && prevStageStatus === 'awaiting_approval' && !forceSubmit) {
-            // 【保护 2：分离只读核验、断点中继与确认补发，绝不允许 targetStage 绕过巡检直接重发！】
+          } else if (
+            nextStage === 'procurement' &&
+            runningCase.pendingSubmit?.procurement
+          ) {
+            // 【保护 1.5（P0-03）：前次采购提交已发 POST（如 HTTP 202/超时未回执）处于待确认态，普通推进严禁再次 POST，必须转只读查证！】
+            const pend = runningCase.pendingSubmit.procurement;
+            const verifyRes = await verifyProcurementStatusReadOnly(ctx);
+            const patch = this.buildProcurementPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+            if (verifyRes.procurementStatus === 'in_review' || verifyRes.procurementStatus === 'approved') {
+              res = {
+                outcome: 'submitted_awaiting_approval',
+                message: `已通过只读查证确认前次采购提交生效：${verifyRes.message}`,
+                updatedCase: patch,
+              };
+            } else if (verifyRes.rejected || verifyRes.withdrawn) {
+              res = {
+                outcome: 'error',
+                message: verifyRes.message,
+                updatedCase: patch,
+              };
+            } else {
+              // 来源系统尚未确认生成记录（或查单不可达）：保持 pendingSubmit 锁定，绝不发出第 2 次 POST！
+              res = {
+                outcome: 'error',
+                message: `采购前次提交请求（尝试号 ${pend.attemptId}${pend.httpStatus ? `，HTTP ${pend.httpStatus}` : ''}）尚在待确认态，只读查证未明确确认回执（${verifyRes.message}）；已禁止再次提交防重，请等待来源系统明确回执后再核验。`,
+                updatedCase: {
+                  ...patch,
+                  pendingSubmit: runningCase.pendingSubmit,
+                  checkpoint: {
+                    stage: 'procurement',
+                    subStep: 'pending_submit_verify',
+                    portalSystem: 'procurement',
+                    retryCount: (runningCase.checkpoint?.retryCount || 0) + 1,
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              };
+            }
+          } else if (
+            nextStage === 'oa' &&
+            runningCase.pendingSubmit?.oa
+          ) {
+            const pend = runningCase.pendingSubmit.oa;
+            const verifyRes = await verifyOaStatusReadOnly(ctx);
+            const patch = this.buildOaPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+            if (verifyRes.foundInSent && !verifyRes.rejected && !verifyRes.withdrawn) {
+              res = {
+                outcome: 'submitted_awaiting_approval',
+                message: `已通过只读查证确认前次致远 OA 提交生效：${verifyRes.message}`,
+                updatedCase: patch,
+              };
+            } else if (verifyRes.rejected || verifyRes.withdrawn) {
+              res = { outcome: 'error', message: verifyRes.message, updatedCase: patch };
+            } else {
+              res = {
+                outcome: 'error',
+                message: `致远 OA 前次发送请求（尝试号 ${pend.attemptId}）尚在待确认态，只读查证未明确确认回执（${verifyRes.message}）；已禁止重复发送，请等待来源系统明确回执后再核验。`,
+                updatedCase: {
+                  ...patch,
+                  pendingSubmit: runningCase.pendingSubmit,
+                },
+              };
+            }
+          } else if (
+            nextStage === 'oa' &&
+            (prevStageStatus === 'awaiting_approval' || options?.confirmRecreateAfterVerify)
+          ) {
+            // 【保护 2：分离只读核验、断点中继与确认补发，查单失败或状态不明时严禁落入补发流程！（P0-01）】
             if (options?.targetStage && !options?.confirmRecreateAfterVerify) {
               const verifyRes = await verifyOaStatusReadOnly(ctx);
               const patch = this.buildOaPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
-              if (verifyRes.rejected || verifyRes.withdrawn || verifyRes.ambiguous) {
+              if (verifyRes.lookupFailed || verifyRes.rejected || verifyRes.withdrawn || verifyRes.ambiguous) {
                 res = { outcome: 'error', message: verifyRes.message, updatedCase: patch };
               } else if (verifyRes.foundInSent) {
                 res = {
@@ -1172,18 +1299,35 @@ export class WorkflowOrchestrator {
                   updatedCase: patch,
                 };
               }
-            } else if (options?.targetStage && options?.confirmRecreateAfterVerify) {
-              // 即使勾选了确认补发，仍先做一次只读防重校验，确认为未发/驳回/撤回才允许新建！
+            } else if (options?.confirmRecreateAfterVerify) {
+              // 即使勾选了确认补发，必须先只读查单成功且明确确认为 not_sent/rejected/withdrawn 才允许新建！查单失败/unknown/ambiguous 一律中止！
               const verifyRes = await verifyOaStatusReadOnly(ctx);
-              if (verifyRes.foundInSent && !verifyRes.rejected && !verifyRes.withdrawn) {
-                const patch = this.buildOaPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+              const patch = this.buildOaPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+              if (verifyRes.lookupFailed || verifyRes.ambiguous || verifyRes.oaApprovalState === 'unknown') {
+                res = {
+                  outcome: 'error',
+                  message: `补发拦截：致远 OA 只读查单失败或状态不明（${verifyRes.message}），严禁落入补发流程！`,
+                  updatedCase: patch,
+                };
+              } else if (verifyRes.foundInSent && !verifyRes.rejected && !verifyRes.withdrawn) {
                 res = {
                   outcome: 'submitted_awaiting_approval',
                   message: `补发拦截：只读核验发现致远 OA 已存在本事项（${verifyRes.currentApprover || verifyRes.oaApprovalState || '在途'}），已阻止重复提交！`,
                   updatedCase: patch,
                 };
-              } else {
+              } else if (
+                verifyRes.oaApprovalState === 'not_sent' ||
+                verifyRes.rejected ||
+                verifyRes.withdrawn
+              ) {
+                this.db.requireCurrentCase(runningCase);
                 res = await runOaPlaybook(ctx, forceSubmit);
+              } else {
+                res = {
+                  outcome: 'error',
+                  message: `补发拦截：致远 OA 当前处于待同步状态（${verifyRes.oaApprovalState || 'unknown'}），未明确确认为未发/驳回/撤回，已阻止补发！`,
+                  updatedCase: patch,
+                };
               }
             } else {
               const pollRes = await pollOaApprovalAndExport(ctx);
@@ -1210,11 +1354,15 @@ export class WorkflowOrchestrator {
                 res = { outcome: 'submitted_awaiting_approval', message: pollRes.message, updatedCase: patch };
               }
             }
-          } else if (nextStage === 'procurement' && prevStageStatus === 'awaiting_approval' && !forceSubmit) {
+          } else if (
+            nextStage === 'procurement' &&
+            (prevStageStatus === 'awaiting_approval' || options?.confirmRecreateAfterVerify)
+          ) {
             if (options?.targetStage && !options?.confirmRecreateAfterVerify) {
               const verifyRes = await verifyProcurementStatusReadOnly(ctx);
               const patch = this.buildProcurementPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
               if (
+                verifyRes.lookupFailed ||
                 verifyRes.rejected ||
                 verifyRes.withdrawn ||
                 verifyRes.ambiguous ||
@@ -1235,17 +1383,42 @@ export class WorkflowOrchestrator {
                   updatedCase: patch,
                 };
               }
-            } else if (options?.targetStage && options?.confirmRecreateAfterVerify) {
+            } else if (options?.confirmRecreateAfterVerify) {
+              // P0-01 强约束：采购查单失败/unknown/ambiguous 时必须直接中止，严禁落入补发流程！
               const verifyRes = await verifyProcurementStatusReadOnly(ctx);
-              if (verifyRes.procurementStatus === 'in_review' || verifyRes.procurementStatus === 'approved') {
-                const patch = this.buildProcurementPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+              const patch = this.buildProcurementPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
+              if (
+                verifyRes.lookupFailed ||
+                verifyRes.ambiguous ||
+                !verifyRes.procurementStatus ||
+                verifyRes.procurementStatus === 'unknown'
+              ) {
+                res = {
+                  outcome: 'error',
+                  message: `补发拦截：采购只读查单失败或状态不明（${verifyRes.message}），严禁落入补发流程！`,
+                  updatedCase: patch,
+                };
+              } else if (verifyRes.procurementStatus === 'in_review' || verifyRes.procurementStatus === 'approved') {
                 res = {
                   outcome: 'submitted_awaiting_approval',
                   message: `补发拦截：只读核验发现采购系统已存在本单在途/通过记录${verifyRes.trackingNo ? `（追踪号 ${verifyRes.trackingNo}）` : ''}，已阻止重复发起！`,
                   updatedCase: patch,
                 };
-              } else {
+              } else if (
+                verifyRes.procurementStatus === 'not_submitted' ||
+                verifyRes.rejected ||
+                verifyRes.withdrawn ||
+                verifyRes.procurementStatus === 'draft' ||
+                verifyRes.procurementStatus === 'preparing'
+              ) {
+                this.db.requireCurrentCase(runningCase);
                 res = await runProcurementPlaybook(ctx, forceSubmit);
+              } else {
+                res = {
+                  outcome: 'error',
+                  message: `补发拦截：采购只读查单未返回可补发状态（${verifyRes.procurementStatus}），已中止补发！`,
+                  updatedCase: patch,
+                };
               }
             } else {
               const pollRes = await pollProcurementApprovalAndExport(ctx);
@@ -1294,6 +1467,14 @@ export class WorkflowOrchestrator {
           };
         }
 
+        const latestResult = this.db.getCase(caseId);
+        if (!latestResult) throw new Error('办理期间事项已删除');
+        if (this.db.hasExternalCaseDivergence(ctx.caseData, latestResult)) {
+          return {
+            caseData: latestResult,
+            result: { outcome: 'error', message: '办理期间事项已更新，已丢弃过期结果，请先只读核验。' },
+          };
+        }
         const saved = this.db.patchCase(caseId, (latest) => {
           const patch: Partial<CaseData> = { ...(res.updatedCase || {}) };
           const nextStageStatus = { ...latest.stageStatus, ...(patch.stageStatus || {}) };
@@ -1349,7 +1530,7 @@ export class WorkflowOrchestrator {
 
           patch.stageStatus = nextStageStatus;
           return patch;
-        });
+        }, { expectedVersion: latestResult.version });
 
         if (res.outcome === 'error') {
           this.db.appendLog({
@@ -1397,6 +1578,7 @@ export class WorkflowOrchestrator {
           await this.withBrowserLock(async () => {
             const fresh = this.db.getCase(candidate.id);
             if (!fresh || fresh.stageStatus[waitingStage] !== 'awaiting_approval') return;
+            const baseCase = structuredClone(fresh);
             checked++;
 
             const plan = this.getCasePlan(fresh);
@@ -1421,54 +1603,65 @@ export class WorkflowOrchestrator {
 
             if (waitingStage === 'oa') {
               const res = await pollOaApprovalAndExport(ctx);
+              const latestNow = this.db.getCase(fresh.id);
+              if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow)) {
+                const msg = `巡检期间事项已更新（v${baseCase.version ?? 1} → v${latestNow?.version ?? '?'}），已丢弃过期巡检结果防止覆盖新版数据`;
+                summaries.push(`${fresh.shortName || fresh.projectName}：${msg}`);
+                this.db.appendLog({ caseId: fresh.id, stage: 'oa', level: 'warn', track: 'script', message: msg });
+                return;
+              }
               summaries.push(`${fresh.shortName || fresh.projectName}：${res.message}`);
 
-              this.db.patchCase(fresh.id, (latest) => {
-                const patch = this.buildOaPollCasePatch(latest, res, 'poll', attemptId);
-                const nextStatus = { ...latest.stageStatus };
-                if (res.approved) {
-                  nextStatus.oa = 'done';
-                  patch.pendingInteraction = null;
-                } else if (res.pdfExportFailed) {
-                  // 统一与手动推进口径（修复 O4）：OA 已结束但归档失败 => 置为 error（不保留 awaiting_approval 也不置 done！）
-                  nextStatus.oa = 'error';
-                  patch.pendingInteraction = buildStageErrorInteraction(
-                    fresh.id,
-                    'oa',
-                    res.message,
-                    settings.ssoLoginUrl,
-                    res.screenshotPath,
-                    {
-                      system: 'oa',
-                      intentKey: 'oa.open_print_form',
-                      intentLabel: '致远 OA 完结单打开打印预览页',
-                    }
-                  );
-                } else if (res.rejected || res.withdrawn || res.ambiguous) {
-                  nextStatus.oa = 'error';
-                  patch.pendingInteraction = buildStageErrorInteraction(
-                    fresh.id,
-                    'oa',
-                    res.message,
-                    settings.ssoLoginUrl,
-                    res.screenshotPath
-                  );
-                } else if (res.needsManual) {
-                  patch.pendingInteraction = {
-                    id: `oa_poll_pick_${Date.now()}`,
-                    caseId: fresh.id,
-                    kind: 'oa_manual_approver',
-                    stage: 'oa',
-                    title: '回流待办需您确认加签/下一节点人员',
-                    description: res.message,
-                    createdAt: nowIso,
-                  };
-                } else if (res.routedNextNode) {
-                  patch.pendingInteraction = null;
-                }
-                patch.stageStatus = nextStatus;
-                return patch;
-              });
+              this.db.patchCase(
+                fresh.id,
+                (latest) => {
+                  const patch = this.buildOaPollCasePatch(latest, res, 'poll', attemptId);
+                  const nextStatus = { ...latest.stageStatus };
+                  if (res.approved) {
+                    nextStatus.oa = 'done';
+                    patch.pendingInteraction = null;
+                  } else if (res.pdfExportFailed) {
+                    // 统一与手动推进口径（修复 O4）：OA 已结束但归档失败 => 置为 error（不保留 awaiting_approval 也不置 done！）
+                    nextStatus.oa = 'error';
+                    patch.pendingInteraction = buildStageErrorInteraction(
+                      fresh.id,
+                      'oa',
+                      res.message,
+                      settings.ssoLoginUrl,
+                      res.screenshotPath,
+                      {
+                        system: 'oa',
+                        intentKey: 'oa.open_print_form',
+                        intentLabel: '致远 OA 完结单打开打印预览页',
+                      }
+                    );
+                  } else if (res.rejected || res.withdrawn || res.ambiguous) {
+                    nextStatus.oa = 'error';
+                    patch.pendingInteraction = buildStageErrorInteraction(
+                      fresh.id,
+                      'oa',
+                      res.message,
+                      settings.ssoLoginUrl,
+                      res.screenshotPath
+                    );
+                  } else if (res.needsManual) {
+                    patch.pendingInteraction = {
+                      id: `oa_poll_pick_${Date.now()}`,
+                      caseId: fresh.id,
+                      kind: 'oa_manual_approver',
+                      stage: 'oa',
+                      title: '回流待办需您确认加签/下一节点人员',
+                      description: res.message,
+                      createdAt: nowIso,
+                    };
+                  } else if (res.routedNextNode) {
+                    patch.pendingInteraction = null;
+                  }
+                  patch.stageStatus = nextStatus;
+                  return patch;
+                },
+                { expectedVersion: latestNow.version ?? 1 }
+              );
 
               if (res.approved) {
                 this.db.appendLog({ caseId: fresh.id, stage: 'oa', level: 'success', track: 'script', message: res.message });
@@ -1494,47 +1687,58 @@ export class WorkflowOrchestrator {
               this.emit({ type: 'case_updated', caseId: fresh.id });
             } else if (waitingStage === 'procurement') {
               const res = await pollProcurementApprovalAndExport(ctx);
+              const latestNow = this.db.getCase(fresh.id);
+              if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow)) {
+                const msg = `巡检期间事项已更新（v${baseCase.version ?? 1} → v${latestNow?.version ?? '?'}），已丢弃过期巡检结果防止覆盖新版数据`;
+                summaries.push(`${fresh.shortName || fresh.projectName}：${msg}`);
+                this.db.appendLog({ caseId: fresh.id, stage: 'procurement', level: 'warn', track: 'script', message: msg });
+                return;
+              }
               summaries.push(`${fresh.shortName || fresh.projectName}：${res.message}`);
 
-              this.db.patchCase(fresh.id, (latest) => {
-                const patch = this.buildProcurementPollCasePatch(latest, res, 'poll', attemptId);
-                const nextStatus = { ...latest.stageStatus };
-                if (res.approved) {
-                  nextStatus.procurement = 'done';
-                  patch.pendingInteraction = null;
-                } else if (res.pdfExportFailed) {
-                  nextStatus.procurement = 'error';
-                  patch.pendingInteraction = buildStageErrorInteraction(
-                    fresh.id,
-                    'procurement',
-                    res.message,
-                    settings.ssoLoginUrl,
-                    res.screenshotPath,
-                    {
-                      system: 'procurement',
-                      intentKey: 'procurement.print_form',
-                      intentLabel: '采购系统打开打印《采购申请表》',
-                    }
-                  );
-                } else if (
-                  res.rejected ||
-                  res.withdrawn ||
-                  res.ambiguous ||
-                  res.procurementStatus === 'draft' ||
-                  res.procurementStatus === 'preparing'
-                ) {
-                  nextStatus.procurement = 'error';
-                  patch.pendingInteraction = buildStageErrorInteraction(
-                    fresh.id,
-                    'procurement',
-                    res.message,
-                    settings.ssoLoginUrl,
-                    res.screenshotPath
-                  );
-                }
-                patch.stageStatus = nextStatus;
-                return patch;
-              });
+              this.db.patchCase(
+                fresh.id,
+                (latest) => {
+                  const patch = this.buildProcurementPollCasePatch(latest, res, 'poll', attemptId);
+                  const nextStatus = { ...latest.stageStatus };
+                  if (res.approved) {
+                    nextStatus.procurement = 'done';
+                    patch.pendingInteraction = null;
+                  } else if (res.pdfExportFailed) {
+                    nextStatus.procurement = 'error';
+                    patch.pendingInteraction = buildStageErrorInteraction(
+                      fresh.id,
+                      'procurement',
+                      res.message,
+                      settings.ssoLoginUrl,
+                      res.screenshotPath,
+                      {
+                        system: 'procurement',
+                        intentKey: 'procurement.print_form',
+                        intentLabel: '采购系统打开打印《采购申请表》',
+                      }
+                    );
+                  } else if (
+                    res.rejected ||
+                    res.withdrawn ||
+                    res.ambiguous ||
+                    res.procurementStatus === 'draft' ||
+                    res.procurementStatus === 'preparing'
+                  ) {
+                    nextStatus.procurement = 'error';
+                    patch.pendingInteraction = buildStageErrorInteraction(
+                      fresh.id,
+                      'procurement',
+                      res.message,
+                      settings.ssoLoginUrl,
+                      res.screenshotPath
+                    );
+                  }
+                  patch.stageStatus = nextStatus;
+                  return patch;
+                },
+                { expectedVersion: latestNow.version ?? 1 }
+              );
 
               if (res.approved) {
                 this.db.appendLog({
@@ -1590,7 +1794,7 @@ export class WorkflowOrchestrator {
   }
 
   /**
-   * 100% 只读核验 OA / 采购来源系统真实状态（绝不点击任何提交/同意/加签/新建按钮！）
+   * 100% 只读核验 OA / 采购来源系统真实状态（P0-01 零写操作、查单失败返 ok:false；P0-03 严格按 baseVersion 条件回写防迟到查询覆盖新版字段！）
    */
   async verifyCaseStageReadOnly(
     caseId: string,
@@ -1604,6 +1808,8 @@ export class WorkflowOrchestrator {
       return await this.withBrowserLock(async () => {
         const current = this.db.getCase(caseId);
         if (!current) return { ok: false, found: false, message: '未找到该事项' };
+        const baseCase = structuredClone(current);
+        const baseVersion = current.version ?? 1;
 
         const plan = this.getCasePlan(current);
         const settings = this.db.getSettings();
@@ -1626,21 +1832,50 @@ export class WorkflowOrchestrator {
 
         if (stage === 'oa') {
           const res = await verifyOaStatusReadOnly(ctx);
-          const updated = this.db.patchCase(caseId, (latest) => {
-            const patch = this.buildOaPollCasePatch(latest, res, 'readonly_verify', attemptId);
-            if (res.rejected || res.withdrawn) {
-              patch.stageStatus = { ...latest.stageStatus, oa: 'error' };
-            }
-            return patch;
-          });
+          const latestNow = this.db.getCase(caseId);
+          if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow) || (latestNow.version ?? 1) !== baseVersion) {
+            const conflictMsg = `只读查单期间事项已更新（v${baseVersion} → v${latestNow?.version ?? '?'}），已丢弃过期查询结果防止覆盖新版业务字段，请重新核验`;
+            this.db.appendLog({ caseId, stage: 'oa', level: 'warn', track: 'script', message: conflictMsg });
+            return {
+              ok: false,
+              found: false,
+              state: 'stale_discarded',
+              message: conflictMsg,
+              caseData: latestNow || current,
+            };
+          }
+          const updated = this.db.patchCase(
+            caseId,
+            (latest) => {
+              const patch = this.buildOaPollCasePatch(latest, res, 'readonly_verify', attemptId);
+              if (latest.pendingSubmit?.oa && res.foundInSent && !res.rejected && !res.withdrawn) {
+                patch.stageStatus = { ...latest.stageStatus, oa: 'awaiting_approval' };
+                patch.pendingInteraction = null;
+              }
+              if (res.rejected || res.withdrawn) {
+                patch.stageStatus = { ...latest.stageStatus, oa: 'error' };
+              }
+              return patch;
+            },
+            { expectedVersion: baseVersion }
+          );
           this.db.appendLog({
             caseId,
             stage: 'oa',
-            level: res.foundInSent ? 'info' : 'warn',
+            level: res.lookupFailed ? 'error' : res.foundInSent ? 'info' : 'warn',
             track: 'script',
             message: res.message,
           });
           this.emit({ type: 'case_updated', caseId });
+          if (res.lookupFailed) {
+            return {
+              ok: false,
+              found: false,
+              state: 'unknown',
+              message: res.message,
+              caseData: updated,
+            };
+          }
           return {
             ok: true,
             found: Boolean(res.foundInSent),
@@ -1650,26 +1885,60 @@ export class WorkflowOrchestrator {
           };
         } else {
           const res = await verifyProcurementStatusReadOnly(ctx);
-          const updated = this.db.patchCase(caseId, (latest) => {
-            const patch = this.buildProcurementPollCasePatch(latest, res, 'readonly_verify', attemptId);
-            if (
-              res.rejected ||
-              res.withdrawn ||
-              res.procurementStatus === 'draft' ||
-              res.procurementStatus === 'preparing'
-            ) {
-              patch.stageStatus = { ...latest.stageStatus, procurement: 'error' };
-            }
-            return patch;
-          });
+          const latestNow = this.db.getCase(caseId);
+          if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow) || (latestNow.version ?? 1) !== baseVersion) {
+            const conflictMsg = `只读查单期间事项已更新（v${baseVersion} → v${latestNow?.version ?? '?'}），已丢弃过期查询结果防止覆盖新版追踪号或状态，请重新核验`;
+            this.db.appendLog({ caseId, stage: 'procurement', level: 'warn', track: 'script', message: conflictMsg });
+            return {
+              ok: false,
+              found: false,
+              state: 'stale_discarded',
+              message: conflictMsg,
+              caseData: latestNow || current,
+            };
+          }
+          const updated = this.db.patchCase(
+            caseId,
+            (latest) => {
+              const patch = this.buildProcurementPollCasePatch(latest, res, 'readonly_verify', attemptId);
+              if (res.procurementStatus === 'in_review' || res.procurementStatus === 'approved') {
+                if (latest.stageStatus.procurement !== 'done' && latest.stageStatus.procurement !== 'skipped') {
+                  patch.stageStatus = { ...latest.stageStatus, procurement: 'awaiting_approval' };
+                  if (latest.pendingInteraction?.stage === 'procurement') patch.pendingInteraction = null;
+                }
+              } else if (
+                res.rejected ||
+                res.withdrawn ||
+                res.procurementStatus === 'draft' ||
+                res.procurementStatus === 'preparing'
+              ) {
+                patch.stageStatus = { ...latest.stageStatus, procurement: 'error' };
+              }
+              return patch;
+            },
+            { expectedVersion: baseVersion }
+          );
           this.db.appendLog({
             caseId,
             stage: 'procurement',
-            level: res.procurementStatus && res.procurementStatus !== 'not_submitted' ? 'info' : 'warn',
+            level: res.lookupFailed
+              ? 'error'
+              : res.procurementStatus && res.procurementStatus !== 'not_submitted'
+                ? 'info'
+                : 'warn',
             track: 'script',
             message: res.message,
           });
           this.emit({ type: 'case_updated', caseId });
+          if (res.lookupFailed) {
+            return {
+              ok: false,
+              found: false,
+              state: 'unknown',
+              message: res.message,
+              caseData: updated,
+            };
+          }
           return {
             ok: true,
             found: Boolean(res.procurementStatus && res.procurementStatus !== 'not_submitted' && res.procurementStatus !== 'unknown'),
@@ -1687,7 +1956,7 @@ export class WorkflowOrchestrator {
   }
 
   /**
-   * 100% 只读重新抓取并经过正文质检导出 OA / 采购归档 PDF（彻底隔离重抓与待办提交，根治 O2！）
+   * 100% 只读重新抓取并经过正文质检导出 OA / 采购归档 PDF（彻底隔离重抓与待办提交，且防并发过期回写！）
    */
   async reexportStagePdf(
     caseId: string,
@@ -1701,6 +1970,7 @@ export class WorkflowOrchestrator {
       return await this.withBrowserLock(async () => {
         const current = this.db.getCase(caseId);
         if (!current) return { ok: false, message: '未找到该事项' };
+        const baseCase = structuredClone(current);
 
         const plan = this.getCasePlan(current);
         const settings = this.db.getSettings();
@@ -1723,30 +1993,40 @@ export class WorkflowOrchestrator {
 
         if (stage === 'oa') {
           const res = await reexportOaPdfReadOnly(ctx);
-          this.db.patchCase(caseId, (latest) => {
-            const patch = this.buildOaPollCasePatch(latest, res, 'reexport', attemptId);
-            const nextStatus = { ...latest.stageStatus };
-            if (res.approved) {
-              nextStatus.oa = 'done';
-              patch.pendingInteraction = null;
-            } else if (res.pdfExportFailed && latest.stageStatus.oa !== 'done') {
-              nextStatus.oa = 'error';
-              patch.pendingInteraction = buildStageErrorInteraction(
-                caseId,
-                'oa',
-                res.message,
-                settings.ssoLoginUrl,
-                res.screenshotPath,
-                {
-                  system: 'oa',
-                  intentKey: 'oa.open_print_form',
-                  intentLabel: '致远 OA 完结单打开打印预览页',
-                }
-              );
-            }
-            patch.stageStatus = nextStatus;
-            return patch;
-          });
+          const latestNow = this.db.getCase(caseId);
+          if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow)) {
+            const msg = `重抓期间事项已变更（v${baseCase.version ?? 1} → v${latestNow?.version ?? '?'}），已丢弃过期回写防止覆盖新版数据`;
+            this.db.appendLog({ caseId, stage: 'oa', level: 'warn', track: 'script', message: msg });
+            return { ok: false, message: msg };
+          }
+          this.db.patchCase(
+            caseId,
+            (latest) => {
+              const patch = this.buildOaPollCasePatch(latest, res, 'reexport', attemptId);
+              const nextStatus = { ...latest.stageStatus };
+              if (res.approved) {
+                nextStatus.oa = 'done';
+                patch.pendingInteraction = null;
+              } else if (res.pdfExportFailed && latest.stageStatus.oa !== 'done') {
+                nextStatus.oa = 'error';
+                patch.pendingInteraction = buildStageErrorInteraction(
+                  caseId,
+                  'oa',
+                  res.message,
+                  settings.ssoLoginUrl,
+                  res.screenshotPath,
+                  {
+                    system: 'oa',
+                    intentKey: 'oa.open_print_form',
+                    intentLabel: '致远 OA 完结单打开打印预览页',
+                  }
+                );
+              }
+              patch.stageStatus = nextStatus;
+              return patch;
+            },
+            { expectedVersion: latestNow.version ?? 1 }
+          );
           this.db.appendLog({
             caseId,
             stage: 'oa',
@@ -1759,30 +2039,40 @@ export class WorkflowOrchestrator {
           return { ok: Boolean(res.approved), message: res.message };
         } else {
           const res = await reexportProcurementPdfReadOnly(ctx);
-          this.db.patchCase(caseId, (latest) => {
-            const patch = this.buildProcurementPollCasePatch(latest, res, 'reexport', attemptId);
-            const nextStatus = { ...latest.stageStatus };
-            if (res.approved) {
-              nextStatus.procurement = 'done';
-              patch.pendingInteraction = null;
-            } else if (res.pdfExportFailed && latest.stageStatus.procurement !== 'done') {
-              nextStatus.procurement = 'error';
-              patch.pendingInteraction = buildStageErrorInteraction(
-                caseId,
-                'procurement',
-                res.message,
-                settings.ssoLoginUrl,
-                res.screenshotPath,
-                {
-                  system: 'procurement',
-                  intentKey: 'procurement.print_form',
-                  intentLabel: '采购系统打开打印《采购申请表》',
-                }
-              );
-            }
-            patch.stageStatus = nextStatus;
-            return patch;
-          });
+          const latestNow = this.db.getCase(caseId);
+          if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow)) {
+            const msg = `重抓期间事项已变更（v${baseCase.version ?? 1} → v${latestNow?.version ?? '?'}），已丢弃过期回写防止覆盖新版数据`;
+            this.db.appendLog({ caseId, stage: 'procurement', level: 'warn', track: 'script', message: msg });
+            return { ok: false, message: msg };
+          }
+          this.db.patchCase(
+            caseId,
+            (latest) => {
+              const patch = this.buildProcurementPollCasePatch(latest, res, 'reexport', attemptId);
+              const nextStatus = { ...latest.stageStatus };
+              if (res.approved) {
+                nextStatus.procurement = 'done';
+                patch.pendingInteraction = null;
+              } else if (res.pdfExportFailed && latest.stageStatus.procurement !== 'done') {
+                nextStatus.procurement = 'error';
+                patch.pendingInteraction = buildStageErrorInteraction(
+                  caseId,
+                  'procurement',
+                  res.message,
+                  settings.ssoLoginUrl,
+                  res.screenshotPath,
+                  {
+                    system: 'procurement',
+                    intentKey: 'procurement.print_form',
+                    intentLabel: '采购系统打开打印《采购申请表》',
+                  }
+                );
+              }
+              patch.stageStatus = nextStatus;
+              return patch;
+            },
+            { expectedVersion: latestNow.version ?? 1 }
+          );
           this.db.appendLog({
             caseId,
             stage: 'procurement',

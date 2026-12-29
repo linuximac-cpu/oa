@@ -419,7 +419,10 @@ function createWindow(): void {
   }
 }
 
-app.whenReady().then(() => {
+// 同一用户目录仅允许一个主进程写入 LocalDb 和办理外部业务。
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else app.whenReady().then(() => {
   initBackend();
   registerIpcHandlers();
   createWindow();

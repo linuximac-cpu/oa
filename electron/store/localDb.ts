@@ -49,6 +49,8 @@ export class LocalDb {
   private readonly dataDir: string;
   private readonly dbPath: string;
   private readonly backupPath: string;
+  private readonly archiveRoot: string;
+  private lastDiskJson = '';
   private state: DatabaseSnapshot;
 
   constructor(dataDir: string, defaultArchiveRoot?: string) {
@@ -56,8 +58,8 @@ export class LocalDb {
     this.dataDir = dataDir;
     this.dbPath = path.join(dataDir, 'fvti-oa-db.json');
     this.backupPath = path.join(dataDir, 'fvti-oa-db.bak.json');
-    const archiveRoot = defaultArchiveRoot || path.join(os.homedir(), 'Documents', '校内事项归档');
-    this.state = this.load(archiveRoot);
+    this.archiveRoot = defaultArchiveRoot || path.join(os.homedir(), 'Documents', '校内事项归档');
+    this.state = this.load(this.archiveRoot);
   }
 
   getDataDir(): string {
@@ -80,12 +82,40 @@ export class LocalDb {
     };
   }
 
+  /**
+   * 跨 LocalDb 实例写一致保护（P0-03）：读写前检测磁盘快照是否被其他实例更新，若变更则先同步最新磁盘状态，杜绝后写者抹掉前写者字段！
+   */
+  private syncFromDiskIfChanged(): void {
+    if (!fs.existsSync(this.dbPath)) return;
+    try {
+      const raw = fs.readFileSync(this.dbPath, 'utf8');
+      if (!raw || raw === this.lastDiskJson) return;
+      const parsed = JSON.parse(raw) as Partial<DatabaseSnapshot>;
+      if (!parsed || typeof parsed !== 'object') return;
+      this.state = {
+        ...this.state,
+        ...(parsed.settings ? { settings: parsed.settings } : {}),
+        ...(parsed.memoryProfile ? { memoryProfile: parsed.memoryProfile } : {}),
+        ...(Array.isArray(parsed.cases) ? { cases: parsed.cases } : {}),
+        ...(Array.isArray(parsed.attachments) ? { attachments: parsed.attachments } : {}),
+        ...(Array.isArray(parsed.learnedRules) ? { learnedRules: parsed.learnedRules } : {}),
+        ...(Array.isArray(parsed.learnedMappings) ? { learnedMappings: parsed.learnedMappings } : {}),
+        ...(Array.isArray(parsed.learnedUiActions) ? { learnedUiActions: parsed.learnedUiActions } : {}),
+        ...(Array.isArray(parsed.logs) ? { logs: parsed.logs } : {}),
+      };
+      this.lastDiskJson = raw;
+    } catch {
+      // ignore transient parse error
+    }
+  }
+
   private load(archiveRoot: string): DatabaseSnapshot {
     const initial = this.createInitialState(archiveRoot);
     for (const candidate of [this.dbPath, this.backupPath]) {
       if (!fs.existsSync(candidate)) continue;
       try {
-        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as Partial<DatabaseSnapshot>;
+        const rawText = fs.readFileSync(candidate, 'utf8');
+        const parsed = JSON.parse(rawText) as Partial<DatabaseSnapshot>;
         const defaults = createDefaultSettings(archiveRoot);
         const mergedPolicy = {
           ...defaults.stageSubmitPolicy,
@@ -123,16 +153,27 @@ export class LocalDb {
         existingHist.presidents = mergeUnique(existingHist.presidents, normDefaultFlow.presidentNames || []);
         existingHist.secretaries = mergeUnique(existingHist.secretaries, normDefaultFlow.secretaryNames || []);
 
-        // 软件被意外关闭后重新启动时，自动恢复停留在 running 的中断状态，严防死锁或误重发
+        // 软件被意外关闭后重新启动时，自动恢复停留在 running 的中断状态，严防死锁或误重发（P0-03：纳入 oaSummaryId 与 pendingSubmit 保护）
         const recoveredCases: CaseData[] = (Array.isArray(parsed.cases) ? parsed.cases : []).map((c) => {
           const st = { ...c.stageStatus };
           let mutated = false;
           for (const key of ['oa', 'procurement', 'acceptance', 'asset', 'finance'] as const) {
             if (st[key] === 'running') {
-              if (key === 'oa' && (c.oaSentConfirmed || c.oaCurrentApprover || c.oaAffairId)) {
+              if (c.pendingSubmit?.[key]) {
+                st[key] = 'error';
+              } else if (
+                key === 'oa' &&
+                (c.oaSentConfirmed || c.oaCurrentApprover || c.oaAffairId || c.oaSummaryId)
+              ) {
                 st[key] = 'awaiting_approval';
               } else if (key === 'procurement' && c.procurementTrackingNo) {
                 st[key] = 'awaiting_approval';
+              } else if (
+                key === 'procurement' &&
+                c.checkpoint?.stage === 'procurement' &&
+                c.checkpoint.subStep === 'pending_submit_verify'
+              ) {
+                st[key] = 'error';
               } else {
                 st[key] = 'pending';
               }
@@ -184,10 +225,14 @@ export class LocalDb {
         };
         if (needPersistMigration) {
           try {
-            fs.writeFileSync(this.dbPath, JSON.stringify(loaded, null, 2), 'utf8');
+            const migratedJson = JSON.stringify(loaded, null, 2);
+            fs.writeFileSync(this.dbPath, migratedJson, 'utf8');
+            this.lastDiskJson = migratedJson;
           } catch {
             // non-fatal
           }
+        } else if (candidate === this.dbPath) {
+          this.lastDiskJson = rawText;
         }
         return loaded;
       } catch {
@@ -199,7 +244,7 @@ export class LocalDb {
 
   private persist(): void {
     const json = JSON.stringify(this.state, null, 2);
-    const tmp = `${this.dbPath}.tmp`;
+    const tmp = `${this.dbPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
     fs.writeFileSync(tmp, json, 'utf8');
     if (fs.existsSync(this.dbPath)) {
       try {
@@ -209,6 +254,7 @@ export class LocalDb {
       }
     }
     fs.renameSync(tmp, this.dbPath);
+    this.lastDiskJson = json;
   }
 
   // ---- Settings ----
@@ -217,6 +263,7 @@ export class LocalDb {
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
+    this.syncFromDiskIfChanged();
     this.state.settings = {
       ...this.state.settings,
       ...patch,
@@ -236,6 +283,7 @@ export class LocalDb {
   }
 
   updateMemoryProfile(patch: Partial<UserMemoryProfile>): UserMemoryProfile {
+    this.syncFromDiskIfChanged();
     this.state.memoryProfile = {
       ...this.state.memoryProfile,
       ...patch,
@@ -254,6 +302,7 @@ export class LocalDb {
    * 沉淀 OA 各岗位历史常用审批人员及常用经费/供应商（供各环节点击蓝色历史标签直接选填）
    */
   recordOaFlowHistory(flow?: Partial<OaApprovalFlowConfig>, extra?: { fundingSource?: string; supplierName?: string }): UserMemoryProfile {
+    this.syncFromDiskIfChanged();
     const m = this.state.memoryProfile;
     const hist: OaPersonHistory = { ...createDefaultOaHistory(), ...(m.oaHistory || {}) };
     const pushUnique = (arr: string[], vals: string[]) => {
@@ -298,6 +347,7 @@ export class LocalDb {
     bucket: keyof OaPersonHistory | 'fundingSources' | 'supplierNames' | 'reviewers',
     value: string
   ): UserMemoryProfile {
+    this.syncFromDiskIfChanged();
     const m = this.state.memoryProfile;
     const hist: OaPersonHistory = { ...createDefaultOaHistory(), ...(m.oaHistory || {}) };
     if (bucket === 'fundingSources') {
@@ -326,6 +376,7 @@ export class LocalDb {
     supplier?: { name: string; contact?: string; phone?: string; address?: string; bankName?: string; bankAccount?: string };
     fundingCard?: { accountNo: string; fundName: string; department: string; owner: string; isOwnDept?: boolean };
   }): UserMemoryProfile {
+    this.syncFromDiskIfChanged();
     const m = this.state.memoryProfile;
     let dirty = false;
 
@@ -397,18 +448,47 @@ export class LocalDb {
   }
 
   // ---- Cases ----
+  /**
+   * 比较外部并发修改（P0-03）：若在异步浏览器操作期间数据库发生外部变更（如新版追踪号/状态/标题/人工编辑），
+   * 仅豁免 archiveDirPath 首次由内部 ensureCaseArchiveDir 初始化所带来的单次增版，其余任何字段或版本偏离均视为冲突并丢弃过期回写！
+   */
+  hasExternalCaseDivergence(base: CaseData, latest: CaseData): boolean {
+    const baseVer = base.version ?? 1;
+    const latestVer = latest.version ?? 1;
+    if (latestVer === baseVer) return false;
+    if (base.archiveDirPath || !latest.archiveDirPath || latestVer !== baseVer + 1) return true;
+    const stripBenign = (c: CaseData) => ({
+      ...c,
+      version: 0,
+      updatedAt: '',
+      archiveDirPath: '',
+    });
+    return JSON.stringify(stripBenign(base)) !== JSON.stringify(stripBenign(latest));
+  }
+
+  requireCurrentCase(base: CaseData): CaseData {
+    const latest = this.getCase(base.id);
+    if (!latest || this.hasExternalCaseDivergence(base, latest)) {
+      throw new Error('STALE_CASE_VERSION: 办理期间事项已更新，已中止过期操作，请重新核验');
+    }
+    return latest;
+  }
+
   listCases(): CaseData[] {
+    this.syncFromDiskIfChanged();
     return structuredClone(
       [...this.state.cases].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     );
   }
 
   getCase(caseId: string): CaseData | null {
+    this.syncFromDiskIfChanged();
     const found = this.state.cases.find((c) => c.id === caseId);
     return found ? structuredClone(found) : null;
   }
 
   upsertCase(caseData: CaseData, options?: { allowStaleOverwrite?: boolean }): CaseData {
+    this.syncFromDiskIfChanged();
     const now = new Date().toISOString();
     const idx = this.state.cases.findIndex((c) => c.id === caseData.id);
     const existing = idx >= 0 ? this.state.cases[idx] : undefined;
@@ -417,11 +497,12 @@ export class LocalDb {
     if (
       existing &&
       !options?.allowStaleOverwrite &&
-      caseData.version !== undefined &&
-      caseData.version < existingVersion
+      (caseData.version === undefined ||
+        !Number.isInteger(caseData.version) ||
+        caseData.version !== existingVersion)
     ) {
       throw new Error(
-        `STALE_CASE_VERSION: 拒绝以旧版本快照(v${caseData.version})覆盖较新事项版本(v${existingVersion})`
+        `STALE_CASE_VERSION: 拒绝以不匹配版本快照(v${caseData.version ?? 'missing'})覆盖当前事项版本(v${existingVersion})`
       );
     }
 
@@ -441,19 +522,26 @@ export class LocalDb {
   }
 
   /**
-   * 基于最新存储版本执行原子增量补丁写入（始终读取最新 CaseData、递增 version 并落盘），
-   * 彻底防止并发巡检 / 重抓 / 手动推进之间旧快照整条覆盖新版本！
+   * 基于最新存储版本执行原子增量补丁写入（始终同步磁盘并读取最新 CaseData、递增 version 并落盘），
+   * 支持可选 `expectedVersion` 条件写入，彻底防止并发巡检 / 迟到只读查询 / 跨实例写入覆盖新版本！
    */
   patchCase(
     caseId: string,
-    updater: Partial<CaseData> | ((latest: CaseData) => Partial<CaseData> | void)
+    updater: Partial<CaseData> | ((latest: CaseData) => Partial<CaseData> | void),
+    options?: { expectedVersion?: number }
   ): CaseData {
+    this.syncFromDiskIfChanged();
     const idx = this.state.cases.findIndex((c) => c.id === caseId);
     if (idx < 0) {
       throw new Error(`未找到事项：${caseId}`);
     }
     const latest = structuredClone(this.state.cases[idx]);
     const existingVersion = latest.version ?? 1;
+    if (options?.expectedVersion !== undefined && existingVersion !== options.expectedVersion) {
+      throw new Error(
+        `STALE_CASE_VERSION: 拒绝基于过期版本(v${options.expectedVersion})更新当前事项版本(v${existingVersion})`
+      );
+    }
     let updated: CaseData;
     if (typeof updater === 'function') {
       const res = updater(latest);
@@ -470,6 +558,7 @@ export class LocalDb {
   }
 
   deleteCase(caseId: string): void {
+    this.syncFromDiskIfChanged();
     this.state.cases = this.state.cases.filter((c) => c.id !== caseId);
     this.state.attachments = this.state.attachments.filter((a) => a.caseId !== caseId);
     this.state.logs = this.state.logs.filter((l) => l.caseId !== caseId);
@@ -478,10 +567,12 @@ export class LocalDb {
 
   // ---- Attachments ----
   listAttachments(caseId: string): AttachmentMeta[] {
+    this.syncFromDiskIfChanged();
     return structuredClone(this.state.attachments.filter((a) => a.caseId === caseId));
   }
 
   upsertAttachment(att: AttachmentMeta): AttachmentMeta {
+    this.syncFromDiskIfChanged();
     const idx = this.state.attachments.findIndex((a) => a.id === att.id);
     const cloned = structuredClone(att);
     if (idx >= 0) {
@@ -494,6 +585,7 @@ export class LocalDb {
   }
 
   deleteAttachment(attId: string): void {
+    this.syncFromDiskIfChanged();
     this.state.attachments = this.state.attachments.filter((a) => a.id !== attId);
     this.persist();
   }
@@ -506,6 +598,7 @@ export class LocalDb {
   }
 
   upsertLearnedRule(rule: LearnedBusinessRule): LearnedBusinessRule {
+    this.syncFromDiskIfChanged();
     const next = { ...structuredClone(rule), updatedAt: new Date().toISOString() };
     const idx = this.state.learnedRules.findIndex((r) => r.id === next.id);
     if (idx >= 0) {
@@ -518,6 +611,7 @@ export class LocalDb {
   }
 
   deleteLearnedRule(ruleId: string): void {
+    this.syncFromDiskIfChanged();
     this.state.learnedRules = this.state.learnedRules.filter((r) => r.id !== ruleId);
     this.persist();
   }
@@ -531,6 +625,7 @@ export class LocalDb {
   }
 
   recordLearnedMapping(mapping: Omit<LearnedFieldMapping, 'id' | 'hitCount' | 'updatedAt'>): LearnedFieldMapping {
+    this.syncFromDiskIfChanged();
     const now = new Date().toISOString();
     const existing = this.state.learnedMappings.find(
       (m) =>
@@ -561,6 +656,7 @@ export class LocalDb {
   }
 
   deleteLearnedMapping(mappingId: string): void {
+    this.syncFromDiskIfChanged();
     this.state.learnedMappings = this.state.learnedMappings.filter((m) => m.id !== mappingId);
     this.persist();
   }
@@ -581,6 +677,7 @@ export class LocalDb {
   recordLearnedUiAction(
     input: Omit<LearnedUiAction, 'id' | 'hitCount' | 'failCount' | 'enabled' | 'updatedAt'>
   ): LearnedUiAction {
+    this.syncFromDiskIfChanged();
     const now = new Date().toISOString();
     const verificationState =
       input.verificationState ?? (input.source === 'user_teach' ? 'candidate' : 'verified');
@@ -623,6 +720,7 @@ export class LocalDb {
    * 候选经验首次失败或正式经验连续失败 ≥2 次自动降级停用，下次直接唤醒通义千问视觉自愈重新修正！
    */
   markUiActionOutcome(actionId: string, success: boolean): void {
+    this.syncFromDiskIfChanged();
     const item = this.state.learnedUiActions.find((a) => a.id === actionId);
     if (!item) return;
     if (success) {
@@ -641,6 +739,7 @@ export class LocalDb {
   }
 
   toggleLearnedUiAction(actionId: string, enabled: boolean): void {
+    this.syncFromDiskIfChanged();
     const item = this.state.learnedUiActions.find((a) => a.id === actionId);
     if (!item) return;
     item.enabled = enabled;
@@ -650,6 +749,7 @@ export class LocalDb {
   }
 
   deleteLearnedUiAction(actionId: string): void {
+    this.syncFromDiskIfChanged();
     this.state.learnedUiActions = this.state.learnedUiActions.filter((a) => a.id !== actionId);
     this.persist();
   }
@@ -669,6 +769,7 @@ export class LocalDb {
   importRuleBook(
     bundle: RuleBookExportBundle
   ): { addedRules: number; addedMappings: number; addedUiActions: number } {
+    this.syncFromDiskIfChanged();
     let addedRules = 0;
     let addedMappings = 0;
     let addedUiActions = 0;
@@ -716,6 +817,7 @@ export class LocalDb {
 
   // ---- Execution Logs ----
   appendLog(entry: Omit<ExecutionLogEntry, 'id' | 'timestamp'>): ExecutionLogEntry {
+    this.syncFromDiskIfChanged();
     const full: ExecutionLogEntry = {
       ...entry,
       id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,

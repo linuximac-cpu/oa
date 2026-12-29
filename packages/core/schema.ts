@@ -531,8 +531,21 @@ export interface AssetCompletedItemRecord {
   bucket: AssetBucket;
   entryNo: string;
   amount: number;
+  /** 凭证归档状态：false 表示业务提交已获真实单号但 PDF 尚未归档（重试只重抓 PDF，严禁重复提交入库） */
+  archived?: boolean;
+  archiveError?: string;
   attachmentId?: string;
   verifiedAt: string;
+  archivedAt?: string;
+}
+
+export interface PendingSubmitRecord {
+  caseVersion?: number;
+  attemptId: string;
+  submittedAt: string;
+  businessKey?: string;
+  httpStatus?: number;
+  reason: string;
 }
 
 export interface CaseData {
@@ -602,8 +615,10 @@ export interface CaseData {
   financeBizNo: string;
   financeExpenseRow: string; // 默认：委托业务费
   assetEntryNos: string[];
-  /** 已完成入库并归档的资产明细断点记录（多条物资中途失败重跑时绝不重复提交前序条目） */
+  /** 资产明细业务提交与归档断点记录（支持“已入库未归档”独立重抓，多条物资中途失败重跑绝不重复提交前序条目） */
   assetCompletedItems?: AssetCompletedItemRecord[];
+  /** 已发出外部写请求但尚未收到明确业务回执的未决提交记录（强制先只读查证，严禁再次触发相同 POST！） */
+  pendingSubmit?: Partial<Record<WorkflowStageId, PendingSubmitRecord>>;
   items: ProcurementItem[];
   invoices: InvoiceRecord[];
   /** 扩展动态字段（由新规则或 AI 询问后采集的 1 万以上特有字段） */

@@ -918,7 +918,8 @@ describe('5. Codex 审计 14 项反例与 P0–P1 核心契约回归套件', () 
                   document.getElementById('a_err').textContent = d.msg;
                 } else {
                   document.getElementById('a_err').style.display='none';
-                  document.getElementById('a_no').textContent = '本次入库成功，入库单号：' + d.entryNo + '，物资：' + nm;
+                  document.getElementById('a_no').textContent = '本次入库成功，入库单号：' + d.entryNo + '，物资：' + nm
+                    + ' 数量：' + document.getElementById('a_qty').value + ' 金额：' + document.getElementById('a_total').value;
                 }
               });
           ">提交入库</button>
@@ -970,6 +971,7 @@ describe('5. Codex 审计 14 项反例与 P0–P1 核心契约回归套件', () 
           </table>
           <div><label for="inv_no">发票号码</label><input id="inv_no" /></div>
           <div><label for="inv_d">开票日期</label><input id="inv_d" /></div>
+          <p>26352000000998877665 查验通过 已绑定</p>
           <button type="button" onclick="window._finClicks=(window._finClicks||0)+1">正式提交</button>
         </body></html>`);
         return;

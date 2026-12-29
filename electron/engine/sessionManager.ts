@@ -37,8 +37,10 @@ export interface WindowMatchCriteria {
   mustMatchAnyContentKeywords?: string[];
   /** 强身份绑定：窗口正文必须全部命中 */
   mustMatchAllContentKeywords?: string[];
-  /** 已知主键防冲突：若 URL/frame URL 出现该参数但值与预期不符，直接拒绝该窗口（严防把乙单当甲单） */
+  /** 已知主键防冲突：若 URL/frame URL/DOM 出现该参数但值与预期不符，直接拒绝该窗口（严防把乙单当甲单） */
   rejectConflictingUrlParams?: Record<string, string>;
+  /** 已知主键强命中（任一参数值须在 URL 或 DOM 属性中出现，防止已知单号时复用无编号陌生窗口） */
+  requireUrlOrDomIdMatch?: Record<string, string>;
   /** 排除正文特征（如把列表页误判为详情/打印页） */
   excludeContentPatterns?: RegExp[];
   requiredFieldLabels?: string[];
@@ -837,6 +839,19 @@ export class SessionManager {
       }
       return false;
     };
+    const checkUrlRequiredHit = (targetUrl: string): boolean => {
+      if (!criteria.requireUrlOrDomIdMatch) return true;
+      const entries = Object.entries(criteria.requireUrlOrDomIdMatch).filter(([, v]) => Boolean(v && v.trim()));
+      if (entries.length === 0) return true;
+      for (const [param, expectedVal] of entries) {
+        const esc = param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const m = targetUrl.match(new RegExp(`[?&#]${esc}=([^&#]+)`, 'i'));
+        if (m && m[1] && decodeURIComponent(m[1]).trim() === expectedVal.trim()) {
+          return true;
+        }
+      }
+      return false;
+    };
     if (checkUrlConflict(url)) return { matched: false, score: 0, combinedText: '' };
 
     if (await this.isPageSessionExpired(page)) return { matched: false, score: 0, combinedText: '' };
@@ -854,16 +869,24 @@ export class SessionManager {
     let combinedText = title;
     let matchedFieldCount = 0;
     let matchedBtn = false;
+    const hasReqIdCriteria = Boolean(
+      criteria.requireUrlOrDomIdMatch &&
+        Object.values(criteria.requireUrlOrDomIdMatch).some((v) => Boolean(v && v.trim()))
+    );
+    let requiredIdMatched = !hasReqIdCriteria || checkUrlRequiredHit(url);
 
     for (const frame of page.frames().filter((f) => !f.isDetached())) {
       const frameUrl = frame.url() || '';
       if (checkUrlConflict(frameUrl)) return { matched: false, score: 0, combinedText: '' };
+      if (!requiredIdMatched && checkUrlRequiredHit(frameUrl)) {
+        requiredIdMatched = true;
+      }
       if (criteria.urlPatterns?.some((pat) => frameUrl.toLowerCase().includes(pat.toLowerCase()))) {
         score += 30;
       }
       const info = await frame
         .evaluate(
-          ({ fieldLabels, btnWords }) => {
+          ({ fieldLabels, btnWords, rejectParams, reqParams }) => {
             const txt = (document.body?.innerText || '').slice(0, 8000);
             const inputs = Array.from(
               document.querySelectorAll<HTMLElement>(
@@ -885,18 +908,63 @@ export class SessionManager {
                 return btnWords.some((w) => t === w || (t.includes(w) && t.length <= 16));
               });
             }
-            return { txt, fieldsHit, hasBtn };
+
+            // 采集 DOM 显式主键属性（如 data-summary-id / data-affair-id / hidden input）供防串单校验
+            const extractDomValues = (param: string): string[] => {
+              const kebab = param.replace(/([A-Z])/g, '-$1').toLowerCase();
+              const vals = new Set<string>();
+              document
+                .querySelectorAll<HTMLElement>(`[data-${kebab}], input[name="${param}"], input[id="${param}"]`)
+                .forEach((el) => {
+                  const v =
+                    el.getAttribute(`data-${kebab}`) ||
+                    (el instanceof HTMLInputElement ? el.value : '') ||
+                    '';
+                  if (v.trim()) vals.add(v.trim());
+                });
+              return Array.from(vals);
+            };
+
+            let domConflict = false;
+            for (const [param, expected] of Object.entries(rejectParams)) {
+              if (!expected) continue;
+              const found = extractDomValues(param);
+              if (found.length > 0 && found.every((v) => v !== expected.trim())) {
+                domConflict = true;
+                break;
+              }
+            }
+
+            let domReqHit = false;
+            for (const [param, expected] of Object.entries(reqParams)) {
+              if (!expected) continue;
+              const found = extractDomValues(param);
+              if (found.some((v) => v === expected.trim())) {
+                domReqHit = true;
+                break;
+              }
+            }
+
+            return { txt, fieldsHit, hasBtn, domConflict, domReqHit };
           },
           {
             fieldLabels: criteria.requiredFieldLabels || [],
             btnWords: criteria.buttonKeywords || [],
+            rejectParams: criteria.rejectConflictingUrlParams || {},
+            reqParams: criteria.requireUrlOrDomIdMatch || {},
           }
         )
         .catch(() => null);
       if (!info) continue;
+      if (info.domConflict) return { matched: false, score: 0, combinedText: '' };
+      if (info.domReqHit) requiredIdMatched = true;
       combinedText += ' ' + info.txt.normalize('NFKC');
       matchedFieldCount = Math.max(matchedFieldCount, info.fieldsHit);
       if (info.hasBtn) matchedBtn = true;
+    }
+
+    if (hasReqIdCriteria && !requiredIdMatched) {
+      return { matched: false, score: 0, combinedText };
     }
 
     const compactText = combinedText.replace(/\s+/g, '');
@@ -997,20 +1065,25 @@ export class SessionManager {
     timeoutMs = 7000,
     options?: {
       allowFallbackToSource?: boolean;
+      /** 未弹出新窗口且源页未跳转时，是否允许回退扫描全局已开旧窗口（涉及业务单据行点击时建议设为 false 防串单） */
+      allowGlobalReuse?: boolean;
       rowScopeKeys?: string[];
       rowScopeIdHint?: string;
+      readOnly?: boolean;
+      trackingNo?: string;
     }
   ): Promise<Page | null> {
     if (sourcePage.isClosed()) return null;
     const context = sourcePage.context();
     const prePages = new Set(context.pages());
-    const popupPromise = context.waitForEvent('page', { timeout: timeoutMs }).catch(() => null);
+    const preSourceUrl = sourcePage.url();
+    const popupPromise = sourcePage.waitForEvent('popup', { timeout: timeoutMs }).catch(() => null);
 
     let clicked = false;
     for (const frame of sourcePage.frames().filter((f) => !f.isDetached())) {
       clicked = await frame
         .evaluate(
-          ({ texts, rowKeys, rowIdHint }) => {
+          ({ texts, rowKeys, rowIdHint, readOnly, trackingNo }) => {
             const isVis = (el: HTMLElement) => {
               const r = el.getBoundingClientRect();
               const st = getComputedStyle(el);
@@ -1033,15 +1106,56 @@ export class SessionManager {
                   .normalize('NFKC')
                   .replace(/\s+/g, '');
               };
+              const extractRowExplicitIds = (r: HTMLElement): string[] => {
+                const ids = new Set<string>();
+                const outer = r.outerHTML || '';
+                for (const m of outer.matchAll(/(?:summaryId|affairId)=([-\d]+)/gi)) {
+                  if (m[1]) ids.add(m[1]);
+                }
+                for (const m of outer.matchAll(/data-(?:summary|affair)-id=["']([-\d]+)["']/gi)) {
+                  if (m[1]) ids.add(m[1]);
+                }
+                const cells = Array.from(r.querySelectorAll<HTMLElement>('td, .cell'));
+                for (const c of cells) {
+                  const ct = (c.innerText || c.textContent || '').normalize('NFKC').trim();
+                  const standalone = ct.match(/^(?:(?:追踪号|申请编号|项目编号|编号|单号)[:：]?\s*)?(20\d{10})$/);
+                  if (standalone?.[1]) ids.add(standalone[1]);
+                }
+                return Array.from(ids);
+              };
+
               let targetRow: HTMLElement | undefined;
-              if (rowIdHint) {
-                targetRow = allRows.find(
-                  (r) => (r.innerHTML || '').includes(rowIdHint) || rowText(r).includes(rowIdHint)
-                );
+              if (trackingNo) {
+                const matches = allRows.filter((r) => {
+                  const cells = Array.from(r.querySelectorAll<HTMLElement>('td, .cell')).filter((c) => !c.querySelector('td, .cell'));
+                  const headers = Array.from(r.closest('table')?.querySelectorAll('thead th, thead td, tr:first-child th') || [],
+                    (h) => (h.textContent || '').normalize('NFKC').replace(/\s+/g, ''));
+                  const idCol = headers.includes('追踪号') ? headers.indexOf('追踪号')
+                    : headers.findIndex((h) => /^(?:申请编号|采购申请编号|项目编号|业务编号|流水号|单号|编号)$/.test(h));
+                  const idCells = headers.length ? [cells[idCol]] : cells;
+                  return idCells.some((c) => c?.innerText.normalize('NFKC').replace(/\s+/g, '').replace(/^(追踪号|申请编号|项目编号|编号|单号):?/, '') === trackingNo);
+                });
+                if (matches.length !== 1) return false;
+                targetRow = matches[0];
+              } else if (rowIdHint) {
+                // 第一优先：按结构化 ID 属性（outerHTML）或独立编号单元格精确命中（严禁被备注列子串抢占！）
+                targetRow = allRows.find((r) => extractRowExplicitIds(r).includes(rowIdHint));
+                if (!targetRow) {
+                  // 仅当不存在任何带其他显式 ID 的干扰行时，才检查行自身无冲突的文本命中
+                  targetRow = allRows.find((r) => {
+                    const explicitIds = extractRowExplicitIds(r);
+                    if (explicitIds.length > 0 && !explicitIds.includes(rowIdHint)) return false;
+                    return (r.outerHTML || '').includes(rowIdHint) || rowText(r).includes(rowIdHint);
+                  });
+                }
               }
               if (!targetRow && rowKeys && rowKeys.length > 0) {
                 const cleanKeys = rowKeys.map((k) => k.normalize('NFKC').replace(/\s+/g, '')).filter(Boolean);
                 targetRow = allRows.find((r) => {
+                  if (rowIdHint) {
+                    const explicitIds = extractRowExplicitIds(r);
+                    if (explicitIds.length > 0 && !explicitIds.includes(rowIdHint)) return false;
+                  }
                   const t = rowText(r);
                   return cleanKeys.some((k) => t.includes(k));
                 });
@@ -1078,6 +1192,12 @@ export class SessionManager {
                     (txt.includes(clean) && txt.length <= 160 && rawInner.split('\n').length <= 3) ||
                     (titleAttr.includes(clean) && titleAttr.length <= 160);
                   if (!exactHit && !partialHit) return null;
+                  if (readOnly) {
+                    const control = el.closest<HTMLElement>('button, a, input, [role="button"]') || el;
+                    if ((control instanceof HTMLButtonElement || control instanceof HTMLInputElement) &&
+                        control.type === 'submit' && control.form) return null;
+                    if (!exactHit || /提交|发送|加签|同意|保存|删除|作废/.test(control.innerText.replace(/\s+/g, ''))) return null;
+                  }
                   const isInteractive =
                     /^(A|BUTTON)$/.test(el.tagName) ||
                     el.hasAttribute('onclick') ||
@@ -1106,6 +1226,8 @@ export class SessionManager {
             texts: clickTexts,
             rowKeys: options?.rowScopeKeys || [],
             rowIdHint: options?.rowScopeIdHint || '',
+            readOnly: options?.readOnly,
+            trackingNo: options?.trackingNo,
           }
         )
         .catch(() => false);
@@ -1118,7 +1240,7 @@ export class SessionManager {
     const candidateNewPages: Page[] = [];
     if (newPage && !newPage.isClosed()) candidateNewPages.push(newPage);
     for (const p of context.pages()) {
-      if (!p.isClosed() && !prePages.has(p) && !candidateNewPages.includes(p)) {
+      if (!p.isClosed() && !prePages.has(p) && !candidateNewPages.includes(p) && (await p.opener()) === sourcePage) {
         candidateNewPages.push(p);
       }
     }
@@ -1131,6 +1253,7 @@ export class SessionManager {
       // 若配置了主键冲突检查或严格内容要求，校验新弹出窗口确实归属本单！
       const strictCheckNeeded = Boolean(
         criteria.rejectConflictingUrlParams ||
+          criteria.requireUrlOrDomIdMatch ||
           (criteria.mustMatchAnyContentKeywords && criteria.mustMatchAnyContentKeywords.length > 0) ||
           (criteria.mustMatchAllContentKeywords && criteria.mustMatchAllContentKeywords.length > 0) ||
           (criteria.excludeContentPatterns && criteria.excludeContentPatterns.length > 0)
@@ -1147,8 +1270,18 @@ export class SessionManager {
     }
 
     await new Promise((r) => setTimeout(r, 800));
-    const best = await this.findBestWindow(criteria);
-    if (best) return best;
+    if (!sourcePage.isClosed() && sourcePage.url() !== preSourceUrl) {
+      const sameTabEval = await this.matchesWindowCriteria(sourcePage, {
+        ...criteria,
+        requireUrlPatternMatch: false,
+      });
+      if (sameTabEval.matched) return sourcePage;
+    }
+    const allowGlobalReuse = options?.allowGlobalReuse ?? !options?.rowScopeIdHint;
+    if (allowGlobalReuse) {
+      const best = await this.findBestWindow(criteria);
+      if (best) return best;
+    }
     if (options?.allowFallbackToSource === false) return null;
     return sourcePage.isClosed() ? null : sourcePage;
   }

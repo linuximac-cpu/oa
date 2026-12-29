@@ -11,5 +11,6 @@
     "strict": true,
     "types": ["node"]
   },
-  "include": ["tests", "packages/core", "electron"]
+  "include": ["tests", "packages/core", "electron"],
+  "exclude": ["tests/codex-repro"]
 }
