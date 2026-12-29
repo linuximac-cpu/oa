@@ -58,6 +58,17 @@ oa/
 
 ## 版本更新记录
 
+### v1.2.0（2026-12-29）
+- **引擎架构级升级：「结果核验驱动」三道闸门闭环（彻底杜绝假阳性「等领导审批 / 已完成」与失灵的视觉自愈）**：
+  - 将原 `clickOrRescue` 全面重构为 **`actAndVerifyOrRescue`（结果核验驱动执行器）**：所有关键点击/跳转/提交步骤必须绑定客观后置结果校验 `verify`；即便常规脚本返回点击成功，只要客观结果未达成（如误点无效控件或界面无响应），立即判定假阳性并强制唤醒通义千问视觉读屏自愈（同步传入 `verifySuccess`），且**只有客观结果核验通过后才允许沉淀至「站点经验库」与推进状态栏**；严禁丢弃返回值盲跑或伪造成功。
+  - **收紧常规脚本防误匹配护栏**：`PageAgent.fillByLabels` 新增搜索/筛选栏自动隔离，严禁将列表页搜索框（如「我的采购项目」右上角筛选框）误判为表单字段「项目名称」填写；`PageAgent.clickByTexts` 彻底剔除 `thead / th` 表头单元格与「提交时间 / 保存条件」等非动作名词，杜绝把表头「提交时间」误当成「提交」按钮点击；同步收紧 `shouldSilentSubmit` 静默提交门槛（核心必填项真实填报未达标绝不放行静默提交）。
+- **致远 OA 空节点自动连过、实时同步「已发事项」与「打印设置」质检导出**：
+  - `handleSeeyonBranchOrPersonDialog` 如实回传实际处理的节点名称与是否跳过「空节点」，`handleReturnedOaTodoPopup` 彻底修复会签岗后跳过空节点时把状态倒写回会签岗人员的问题；`pollOaApprovalAndExport` 支持在一轮巡检内**连续自动连过多个后续空节点（最多 5 轮）**，并在每次回流推进后即时刷新「协同工作 → 已发事项」同步最新待办人/「已结束」状态。
+  - 修复 `inspectOaSentList` 对顶部「协同工作」菜单同步 `mouseover + click` 导致悬停下拉关闭的问题，改用 Playwright 原生 `hover()` 展开下拉再点「已发事项」，强校验表格加载，失败时自动唤醒视觉自愈（`oa.open_sent_list`）并沉淀经验库；行匹配优先按 `affairId` 与发起日期过滤，防止同名历史旧单串行。
+  - 新增 `PageAgent.handleSeeyonPrintSettingsDialog`、`SessionManager.waitForPageReadyForPdf` / `exportVerifiedPdf` 与 `packages/core/pdfUtils.ts` 的 `extractPdfText` / `validateExportedPdf`：自动等待详情页与打印预览页全屏灰色 loading 遮罩/转圈动画完全消散，自动在致远「打印设置」弹窗勾选「表单 / 正文 / 处理意见」并点「确定」，导出后复用 `pdfjs-dist` 核验 PDF 正文文本与关键词；**灰屏/空白/错误页 PDF 强制拦截绝不归档且不标完成**，同时在前端新增「重抓 PDF ↻」一键重导按钮。
+- **采购管理系统（及资产 / 验收 / 财务）三道核验闸门全覆盖**：
+  - `runProcurementPlaybook` 严格隔离「我的采购项目」列表页与真实「采购申请填报表单页」，支持自动点击「发起采购申请」并处理「1万以下直购备案 / 货物类 / 服务类」入口选择弹窗；未进入表单立即触发视觉自愈（`procurement.open_apply_form`）并在受阻时中止，绝不误填列表搜索框；提交后强校验追踪号/提交回执/列表审核中记录后才将状态栏更新为「等领导审批」；修复 `pollProcurementApprovalAndExport` 无匹配行时误扫全页历史记录的缺陷，并将三道核验闸门与核验依据展示同步覆盖至资产入库、采购验收与财务报销全环节。
+
 ### v1.1.0（2026-12-25）
 - **架构级升级：通义千问视觉读屏自愈（`qwen-vl-max` Set-of-Mark）+「站点交互经验库」自动纠偏沉淀**：
   - 新增 [`VisualRescueAgent`](electron/engine/visualRescueAgent.ts) 与 `QwenClient.planNextVisualUiAction`：当常规脚本在**致远 OA / 采购管理 / 普诺迪资产 / 采购验收 / 神州浩天财务**任一环节受阻、按钮改版或弹出意外提示框时，不再直接报错卡死，而是自动跨全部 `iframe` 执行 `elementFromPoint` 真实遮挡过滤，仅给视觉最顶层可交互控件贴上醒目红框数字标号（`#1 #2 #3...`）并截屏送入 `qwen-vl-max` 看图决策，自动执行 1~3 步连贯纠偏动作并复拍核验，直到目标达成。

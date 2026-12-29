@@ -58,6 +58,7 @@ interface CasesBoardPageProps {
     }
   ) => Promise<void>;
   onPollApprovals: () => Promise<void>;
+  onReexportPdf?: (caseId: string, stage: 'oa' | 'procurement') => Promise<void>;
   onToggleAutoPoll: (enabled: boolean) => Promise<void>;
   onRemoveHistoryItem?: (bucket: HistoryRemoveBucket, value: string) => Promise<void>;
   onResolveRule: (caseId: string, conf: RuleConfirmationInput) => Promise<void>;
@@ -122,6 +123,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
   onMarkAwaitingApproval,
   onAdvanceCase,
   onPollApprovals,
+  onReexportPdf,
   onToggleAutoPoll,
   onRemoveHistoryItem,
   onResolveRule,
@@ -435,6 +437,47 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                               点击查看解决方法 →
                             </div>
                           )}
+                          {st === 'done' && (
+                            <div style={{ marginTop: 5, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
+                              {detail.caseData.stageVerification?.[stageId]?.summary && (
+                                <div
+                                  style={{
+                                    fontSize: 10,
+                                    color: '#15803d',
+                                    textAlign: 'center',
+                                    maxWidth: 168,
+                                    lineHeight: 1.35,
+                                  }}
+                                  title={detail.caseData.stageVerification[stageId]?.summary}
+                                >
+                                  ✓ {detail.caseData.stageVerification[stageId]?.summary.replace(/^已核验：/, '').slice(0, 36)}
+                                </div>
+                              )}
+                              {onReexportPdf && (stageId === 'oa' || stageId === 'procurement') && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void onReexportPdf(detail.caseData.id, stageId);
+                                  }}
+                                  style={{
+                                    marginTop: 2,
+                                    padding: '2px 7px',
+                                    fontSize: 10,
+                                    color: '#0f766e',
+                                    background: '#f0fdfa',
+                                    border: '1px solid #99f6e4',
+                                    borderRadius: 6,
+                                    cursor: busy ? 'not-allowed' : 'pointer',
+                                  }}
+                                  title="重新等待页面加载完并经过 PDF 正文质检后重新导出替换归档 PDF"
+                                >
+                                  重抓 PDF ↻
+                                </button>
+                              )}
+                            </div>
+                          )}
                           {st === 'awaiting_approval' && (
                             <div style={{ marginTop: 5, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
                               {stageId === 'oa' && detail.caseData.oaCurrentApprover && (
@@ -465,7 +508,35 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                   {detail.caseData.oaFlowStageNote}
                                 </div>
                               )}
-                              {stageId === 'oa' && detail.caseData.lastPollAt && (
+                              {stageId === 'procurement' && detail.caseData.procurementTrackingNo && (
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    color: '#1d4ed8',
+                                    background: '#eff6ff',
+                                    borderRadius: 4,
+                                    padding: '1px 6px',
+                                  }}
+                                >
+                                  追踪号：{detail.caseData.procurementTrackingNo}
+                                </div>
+                              )}
+                              {detail.caseData.stageVerification?.[stageId]?.summary && (
+                                <div
+                                  style={{
+                                    fontSize: 10,
+                                    color: '#0f766e',
+                                    textAlign: 'center',
+                                    maxWidth: 168,
+                                    lineHeight: 1.35,
+                                  }}
+                                  title={detail.caseData.stageVerification[stageId]?.summary}
+                                >
+                                  ✓ {detail.caseData.stageVerification[stageId]?.summary.replace(/^已核验：/, '').slice(0, 32)}
+                                </div>
+                              )}
+                              {(stageId === 'oa' || stageId === 'procurement') && detail.caseData.lastPollAt && (
                                 <div
                                   style={{ fontSize: 10, color: '#64748b' }}
                                   title={
@@ -493,7 +564,11 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                                   borderRadius: 6,
                                   cursor: busy ? 'not-allowed' : 'pointer',
                                 }}
-                                title="会先自动核验 OA「待办工作」与「已发事项」确认确实未发出后，才重新打开模板填报（绝不重复建单）"
+                                title={
+                                  stageId === 'oa'
+                                    ? '会先自动核验 OA「待办工作」与「已发事项」确认确实未发出后，才重新打开模板填报（绝不重复建单）'
+                                    : '重新打开采购管理系统核验填报表单并提交（严格执行三道核验闸门）'
+                                }
                               >
                                 核验/补发 ↻
                               </button>

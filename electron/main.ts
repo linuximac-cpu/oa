@@ -235,6 +235,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('case:poll-approvals', () => orchestrator.pollAllWaitingApprovals());
 
+  ipcMain.handle('case:reexport-pdf', (_e, caseId: string, stage: 'oa' | 'procurement') =>
+    orchestrator.reexportStagePdf(caseId, stage)
+  );
+
   ipcMain.handle(
     'case:import-files',
     async (_e, caseId: string, filePaths: string[], explicitKind?: AttachmentKind) => {

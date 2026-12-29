@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Browser, BrowserContext, chromium, Page } from 'playwright-core';
-import { AppSettings, PortalSystemEntry } from '../../packages/core';
+import {
+  AppSettings,
+  PdfQualityValidationResult,
+  PortalSystemEntry,
+  validateExportedPdf,
+} from '../../packages/core';
 import { LocalDb } from '../store/localDb';
 import { SecretStore } from '../store/secretStore';
 
@@ -950,6 +955,7 @@ export class SessionManager {
             )
           ).filter((el) => {
             if (!isVis(el)) return false;
+            if (el.closest('thead, th, .el-table__header, .ant-table-thead')) return false;
             const r = el.getBoundingClientRect();
             // 排除整块外层大容器（避免误点整页/整卡片）
             return r.height <= 110 && el.children.length <= 8;
@@ -1012,6 +1018,177 @@ export class SessionManager {
   }
 
   /**
+   * 静默导出前等待页面（含所有嵌套 iframe）彻底加载完成：
+   * 1. 等待所有全屏/大面积灰色 loading 遮罩与旋转加载图标（致远 A8 / ElementUI / AntD 等）消失；
+   * 2. 等待真实业务正文渲染达到最小字数并命中预期关键词，避免把转圈加载遮罩打印成 PDF！
+   */
+  async waitForPageReadyForPdf(
+    page: Page,
+    options?: {
+      expectedKeywords?: string[];
+      minTextLength?: number;
+      timeoutMs?: number;
+    }
+  ): Promise<{
+    ready: boolean;
+    hasLoadingMask: boolean;
+    textLength: number;
+    matchedKeywords: string[];
+    reason?: string;
+  }> {
+    if (page.isClosed()) {
+      return { ready: false, hasLoadingMask: false, textLength: 0, matchedKeywords: [], reason: '目标页面已关闭' };
+    }
+
+    const timeoutMs = options?.timeoutMs ?? 14000;
+    const minTextLength = options?.minTextLength ?? 16;
+    const expectedKeywords = (options?.expectedKeywords || [])
+      .map((k) => k.replace(/\s+/g, '').trim())
+      .filter((k) => k.length >= 2);
+
+    await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {});
+
+    const deadline = Date.now() + timeoutMs;
+    let lastMask = false;
+    let lastTextLen = 0;
+    let lastMatched: string[] = [];
+
+    while (Date.now() < deadline) {
+      if (page.isClosed()) {
+        return { ready: false, hasLoadingMask: false, textLength: 0, matchedKeywords: [], reason: '等待渲染期间页面被关闭' };
+      }
+
+      let anyMaskVisible = false;
+      let combinedCompact = '';
+
+      for (const frame of page.frames().filter((f) => !f.isDetached())) {
+        const probe = await frame
+          .evaluate(() => {
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return (
+                r.width > 4 &&
+                r.height > 4 &&
+                st.display !== 'none' &&
+                st.visibility !== 'hidden' &&
+                parseFloat(st.opacity) > 0.05
+              );
+            };
+
+            const vw = Math.max(window.innerWidth, 1);
+            const vh = Math.max(window.innerHeight, 1);
+
+            // 1. 显式 loading 遮罩与旋转加载图标（覆盖致远 Seeyon、ElementUI、AntD、Layui 等）
+            const explicitMasks = Array.from(
+              document.querySelectorAll<HTMLElement>(
+                [
+                  '.el-loading-mask',
+                  '.ant-spin-spinning',
+                  '.ant-spin-blur',
+                  '.layui-layer-loading',
+                  '.seeyon-loading',
+                  '.v5-loading',
+                  '.c-loading',
+                  '.loading-mask',
+                  '.loading_mask',
+                  '.page-loading',
+                  '.page_loading',
+                  '.process_loading',
+                  '.mask_layer',
+                  '.ajax-loading',
+                  '[id*="loading"]',
+                  '[class*="loading-mask"]',
+                  '[class*="loadingMask"]',
+                  'img[src*="loading"]',
+                  'img[src*="spinner"]',
+                  'img[src*="wait"]',
+                ].join(', ')
+              )
+            ).filter((el) => {
+              if (!isVis(el)) return false;
+              const r = el.getBoundingClientRect();
+              // 忽略纯文本里包含“加载”的普通按钮，仅识别真实遮罩或旋转图
+              if (el.tagName === 'IMG') return true;
+              const st = getComputedStyle(el);
+              const isOverlay = st.position === 'fixed' || st.position === 'absolute';
+              const bigEnough = r.width >= vw * 0.25 && r.height >= vh * 0.25;
+              const hasSpinnerChild = Boolean(
+                el.querySelector('img, svg, .spinner, .el-loading-spinner, [class*="spin"], [class*="load"]')
+              );
+              const shortText = (el.innerText || '').trim().length <= 24;
+              return (isOverlay && (bigEnough || hasSpinnerChild)) || (hasSpinnerChild && shortText);
+            });
+
+            let hasMask = explicitMasks.length > 0;
+
+            // 2. 兜底检测致远 OA 常见的匿名全屏灰色遮罩层（position:fixed/absolute，覆盖 ≥35% 视口，带灰色半透明背景且文字极少）
+            if (!hasMask) {
+              const allDivs = Array.from(document.querySelectorAll<HTMLElement>('div'));
+              hasMask = allDivs.some((el) => {
+                if (!isVis(el)) return false;
+                const st = getComputedStyle(el);
+                if (st.position !== 'fixed' && st.position !== 'absolute') return false;
+                const z = parseInt(st.zIndex, 10);
+                if (Number.isNaN(z) || z < 10) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width < vw * 0.35 || r.height < vh * 0.35) return false;
+                const bg = st.backgroundColor || '';
+                const hasOpaqueOrDimBg =
+                  bg !== 'transparent' &&
+                  bg !== 'rgba(0, 0, 0, 0)' &&
+                  !/rgba\(\s*255,\s*255,\s*255,\s*0\)/.test(bg);
+                if (!hasOpaqueOrDimBg) return false;
+                const txtLen = (el.innerText || '').replace(/\s+/g, '').length;
+                const hasFormContent = el.querySelectorAll('table, tr, td, p, h1, h2, h3, form').length >= 2;
+                return !hasFormContent && txtLen <= 20;
+              });
+            }
+
+            const bodyText = (document.body?.innerText || '').replace(/\s+/g, '');
+            return { hasMask, bodyText };
+          })
+          .catch(() => ({ hasMask: false, bodyText: '' }));
+
+        if (probe.hasMask) anyMaskVisible = true;
+        if (probe.bodyText) combinedCompact += probe.bodyText;
+      }
+
+      lastMask = anyMaskVisible;
+      lastTextLen = combinedCompact.length;
+      lastMatched = expectedKeywords.filter((k) => combinedCompact.includes(k));
+
+      const keywordsOk = expectedKeywords.length === 0 || lastMatched.length > 0;
+      if (!anyMaskVisible && lastTextLen >= minTextLength && keywordsOk) {
+        // 遮罩消失且正文就绪后再稳等 350ms，确保图片/公章/表格排版完成绘制
+        await new Promise((r) => setTimeout(r, 350));
+        return {
+          ready: true,
+          hasLoadingMask: false,
+          textLength: lastTextLen,
+          matchedKeywords: lastMatched,
+        };
+      }
+
+      await new Promise((r) => setTimeout(r, 450));
+    }
+
+    const reason = lastMask
+      ? '页面超时仍存在全屏 loading 加载遮罩（未渲染完成）'
+      : lastTextLen < minTextLength
+        ? `页面超时后正文仍过少（仅 ${lastTextLen} 字）`
+        : `页面超时后未出现预期业务正文关键词（期望：${expectedKeywords.slice(0, 4).join(' / ')}）`;
+    return {
+      ready: false,
+      hasLoadingMask: lastMask,
+      textLength: lastTextLen,
+      matchedKeywords: lastMatched,
+      reason,
+    };
+  }
+
+  /**
    * 静默导出任意页面（含 window.open 打印弹窗）为高清 A4 PDF（通过 CDP Page.printToPDF）
    */
   async printPageToPdf(page: Page): Promise<Buffer> {
@@ -1035,6 +1212,109 @@ export class SessionManager {
     } catch {
       return Buffer.from(await page.pdf({ format: 'A4', printBackground: true }));
     }
+  }
+
+  /**
+   * 经过「页面去遮罩等待 → CDP 导出 → pdfjs 文本层质量门禁」全链路核验的安全 PDF 导出器：
+   * 彻底杜绝把灰色转圈加载遮罩、空白页或登录超时页误归档！
+   */
+  async exportVerifiedPdf(
+    page: Page,
+    options?: {
+      expectedKeywords?: string[];
+      minTextLength?: number;
+      docLabel?: string;
+      waitTimeoutMs?: number;
+    }
+  ): Promise<{
+    ok: boolean;
+    buffer?: Buffer;
+    validation: PdfQualityValidationResult;
+    pageReadiness: {
+      ready: boolean;
+      hasLoadingMask: boolean;
+      textLength: number;
+      matchedKeywords: string[];
+      reason?: string;
+    };
+  }> {
+    const docLabel = options?.docLabel || '审批归档 PDF';
+    const expectedKeywords = options?.expectedKeywords || [];
+    const minTextLength = options?.minTextLength ?? 12;
+
+    let readiness = await this.waitForPageReadyForPdf(page, {
+      expectedKeywords,
+      minTextLength,
+      timeoutMs: options?.waitTimeoutMs ?? 14000,
+    });
+
+    // 若页面明确被 loading 遮罩挡住且正文未就绪，禁止直接归档坏 PDF
+    if (!readiness.ready && readiness.hasLoadingMask) {
+      return {
+        ok: false,
+        pageReadiness: readiness,
+        validation: {
+          ok: false,
+          pageCount: 0,
+          byteLength: 0,
+          textLength: 0,
+          matchedKeywords: [],
+          textPreview: '',
+          reason: `${docLabel}导出前拦截：${readiness.reason}`,
+        },
+      };
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (page.isClosed()) {
+        return {
+          ok: false,
+          pageReadiness: readiness,
+          validation: {
+            ok: false,
+            pageCount: 0,
+            byteLength: 0,
+            textLength: 0,
+            matchedKeywords: [],
+            textPreview: '',
+            reason: `${docLabel}导出失败：打印窗口已提前关闭`,
+          },
+        };
+      }
+      const pdfBuf = await this.printPageToPdf(page);
+      const validation = await validateExportedPdf(pdfBuf, {
+        expectedKeywords,
+        minTextLength,
+        docLabel,
+      });
+      if (validation.ok) {
+        return { ok: true, buffer: pdfBuf, validation, pageReadiness: readiness };
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1800));
+        readiness = await this.waitForPageReadyForPdf(page, {
+          expectedKeywords,
+          minTextLength,
+          timeoutMs: 5000,
+        });
+      } else {
+        return { ok: false, buffer: pdfBuf, validation, pageReadiness: readiness };
+      }
+    }
+
+    return {
+      ok: false,
+      pageReadiness: readiness,
+      validation: {
+        ok: false,
+        pageCount: 0,
+        byteLength: 0,
+        textLength: 0,
+        matchedKeywords: [],
+        textPreview: '',
+        reason: `${docLabel}校验未通过`,
+      },
+    };
   }
 
   async bringBrowserToFront(system?: PortalSystemId): Promise<boolean> {

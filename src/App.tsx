@@ -374,6 +374,19 @@ export default function App() {
                 setBusy(false);
               }
             }}
+            onReexportPdf={async (caseId, stage) => {
+              if (!window.oaApi) return;
+              setBusy(true);
+              try {
+                const res = await window.oaApi.reexportStagePdf(caseId, stage);
+                await refreshAll(caseId);
+                showToast(res.ok ? `✅ ${res.message}` : `⚠ ${res.message}`);
+              } catch (err) {
+                showToast(`重新导出失败：${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                setBusy(false);
+              }
+            }}
             onToggleAutoPoll={async (nextEnabled) => {
               if (!window.oaApi) return;
               setBusy(true);

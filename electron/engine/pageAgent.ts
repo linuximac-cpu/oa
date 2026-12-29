@@ -81,6 +81,46 @@ export class PageAgent {
               const st = getComputedStyle(el);
               return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
             };
+            const isSearchFilterControl = (ctrl: HTMLElement): boolean => {
+              if (ctrl.tagName === 'TEXTAREA' || ctrl.tagName === 'SELECT') return false;
+              const inp = ctrl as HTMLInputElement;
+              if ((inp.type || '').toLowerCase() === 'search') return true;
+              const rawMeta = `${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''} ${inp.name || ''} ${inp.id || ''} ${typeof inp.className === 'string' ? inp.className : ''}`;
+              const hasExplicitSearchWord = /搜索|查询|关键字|关键词|检索|筛选|\bsearch\b|\bfilter\b|\bkeyword\b/i.test(rawMeta);
+              // 若紧邻表单字段标签（如 <td>项目名称</td><td><input/></td> 或 .el-form-item__label），则视为正规表单项而非列表搜索框
+              const tdPrev = ctrl.closest('td')?.previousElementSibling;
+              const hasTdFormLabel = Boolean(tdPrev?.textContent?.trim() && !tdPrev.querySelector('input,select,textarea'));
+              const explicitFormItem = ctrl.closest('.el-form-item, .ant-form-item, .form-group, .field-row');
+              const hasExplicitFormLabel = Boolean(
+                explicitFormItem?.querySelector('label, .el-form-item__label, .ant-form-item-label, .label')?.textContent?.trim()
+              );
+              if (hasExplicitSearchWord && !hasTdFormLabel && !hasExplicitFormLabel) {
+                return true;
+              }
+              // 检查是否身处搜索栏容器（如带搜索放大镜图标 / 「高级搜索」「搜索条件」「清空条件」工具条）
+              let parent: HTMLElement | null = ctrl.parentElement;
+              for (let depth = 0; depth < 3 && parent && parent !== document.body; depth++) {
+                const pCls = typeof parent.className === 'string' ? parent.className : '';
+                const pTxt = (parent.innerText || '').slice(0, 120);
+                const hasSearchIcon = Boolean(
+                  parent.querySelector(
+                    '[class*="search"], [class*="Search"], [title*="搜索"], [aria-label*="搜索"], button[class*="search"]'
+                  )
+                );
+                if (
+                  !hasTdFormLabel &&
+                  !hasExplicitFormLabel &&
+                  (/search|filter|query|toolbar/i.test(pCls) ||
+                    /高级搜索|搜索条件|清空条件|保存条件/.test(pTxt) ||
+                    (hasSearchIcon && parent.querySelectorAll('input:not([type="hidden"])').length === 1))
+                ) {
+                  return true;
+                }
+                parent = parent.parentElement;
+              }
+              return false;
+            };
+
             const getLabelFor = (ctrl: HTMLElement): string => {
               const parts: string[] = [];
               const id = ctrl.getAttribute('id');
@@ -97,10 +137,21 @@ export class PageAgent {
                   parts.push(prev.textContent);
                 }
               }
-              const formItem = ctrl.closest('.el-form-item, .form-group, .ant-form-item, .field-row, tr, div');
+              const formItem = ctrl.closest('.el-form-item, .form-group, .ant-form-item, .field-row, tr');
               if (formItem) {
-                const lblEl = formItem.querySelector('label, th, .label, .el-form-item__label');
+                const lblEl = formItem.querySelector('label, th, .label, .el-form-item__label, .ant-form-item-label');
                 if (lblEl?.textContent) parts.push(lblEl.textContent);
+              } else {
+                // 仅在紧邻的小型包裹 div（不含表格且至多含 1 个输入框）内回溯 label，防止跨容器抓到列表页的表头 <th>！
+                const wrapDiv = ctrl.closest('div');
+                if (
+                  wrapDiv &&
+                  !wrapDiv.querySelector('table') &&
+                  wrapDiv.querySelectorAll('input:not([type="hidden"]), textarea, select').length <= 1
+                ) {
+                  const lblEl = wrapDiv.querySelector('label, .label');
+                  if (lblEl?.textContent) parts.push(lblEl.textContent);
+                }
               }
               return parts.join(' ').trim();
             };
@@ -113,9 +164,11 @@ export class PageAgent {
 
             const normTargets = labels.map(norm);
             const normExclude = (exclude || []).map(norm);
+            const targetWantsSearch = labels.some((l) => /搜索|查询|关键字|检索/.test(l));
 
             let best: { el: HTMLElement; score: number } | null = null;
             for (const el of controls) {
+              if (!targetWantsSearch && isSearchFilterControl(el)) continue;
               const rawLbl = getLabelFor(el);
               const nLbl = norm(rawLbl);
               if (!nLbl) continue;
@@ -393,45 +446,93 @@ export class PageAgent {
   }
 
   /**
-   * 跨 Frame 点击文本匹配的按钮/链接/菜单项（兼容 span / div / li 菜单与图标按钮）
+   * 跨 Frame 点击文本匹配的按钮/链接/菜单项（兼容 span / div / li 菜单与图标按钮）：
+   * - 严禁误点表格表头（thead / th / 排序列标题，如「提交时间」误命中「提交」）；
+   * - 对短动词（≤2字，如「提交 / 保存 / 打印 / 发送」），模糊匹配仅允许真正的可交互按钮，并剔除「提交时间 / 保存条件 / 打印记录」等非动作名词。
    */
-  async clickByTexts(page: Page, texts: string[]): Promise<boolean> {
+  async clickByTexts(
+    page: Page,
+    texts: string[],
+    options?: { exactOnly?: boolean; interactiveOnly?: boolean }
+  ): Promise<boolean> {
     for (const frame of this.getActiveFrames(page)) {
       const clicked = await frame
-        .evaluate((candidates: string[]) => {
-          const isVis = (el: HTMLElement) => {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-          };
-          const els = Array.from(
-            document.querySelectorAll<HTMLElement>(
-              'button, input[type="button"], input[type="submit"], a, [role="button"], .el-button, span, li, div[onclick]'
-            )
-          ).filter((el) => isVis(el) && !(el as HTMLButtonElement).disabled);
+        .evaluate(
+          ({ candidates, exactOnly, interactiveOnly }) => {
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
+            const isInTableHeader = (el: HTMLElement) =>
+              Boolean(el.closest('thead, th, .el-table__header, .el-table__header-wrapper, .ant-table-thead, .table-header'));
+            const isStrongInteractive = (el: HTMLElement): boolean => {
+              if (/^(BUTTON|A|INPUT)$/.test(el.tagName)) return true;
+              if (el.getAttribute('role') === 'button' || el.hasAttribute('onclick')) return true;
+              const cls = typeof el.className === 'string' ? el.className : '';
+              if (/(?:^|\s|[-_])(btn|button|el-button|ant-btn|menuitem|tab)(?:$|\s|[-_])/i.test(cls)) return true;
+              if (el.closest('button, a, [role="button"], .el-button, .ant-btn')) return true;
+              return false;
+            };
+            const nonActionNounSuffix = /(时间|日期|状态|数量|记录|列表|历史|条件|总额|金额|编码|编号|名称|人|部门)$/;
 
-          for (const txt of candidates) {
-            const clean = txt.replace(/\s+/g, '');
-            const exact = els.filter(
-              (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === clean
+            const els = Array.from(
+              document.querySelectorAll<HTMLElement>(
+                'button, input[type="button"], input[type="submit"], a, [role="button"], .el-button, .ant-btn, span, li, div[onclick]'
+              )
+            ).filter(
+              (el) =>
+                isVis(el) &&
+                !(el as HTMLButtonElement).disabled &&
+                !isInTableHeader(el) &&
+                (!interactiveOnly || isStrongInteractive(el))
             );
-            if (exact.length > 0) {
-              exact.sort((a, b) => a.children.length - b.children.length);
-              exact[0].click();
-              return true;
+
+            for (const txt of candidates) {
+              const clean = txt.replace(/\s+/g, '');
+              if (!clean) continue;
+              const exact = els.filter(
+                (el) => (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '') === clean
+              );
+              if (exact.length > 0) {
+                exact.sort((a, b) => {
+                  const ai = isStrongInteractive(a) ? 0 : 1;
+                  const bi = isStrongInteractive(b) ? 0 : 1;
+                  if (ai !== bi) return ai - bi;
+                  return a.children.length - b.children.length;
+                });
+                exact[0].click();
+                return true;
+              }
+              if (exactOnly) continue;
+              const fuzzy = els.filter((el) => {
+                const t = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
+                if (!t.includes(clean) || t.length > clean.length + 12) return false;
+                if (clean.length <= 2) {
+                  if (!isStrongInteractive(el)) return false;
+                  if (nonActionNounSuffix.test(t)) return false;
+                }
+                return true;
+              });
+              if (fuzzy.length > 0) {
+                fuzzy.sort((a, b) => {
+                  const ai = isStrongInteractive(a) ? 0 : 1;
+                  const bi = isStrongInteractive(b) ? 0 : 1;
+                  if (ai !== bi) return ai - bi;
+                  return a.children.length - b.children.length;
+                });
+                fuzzy[0].click();
+                return true;
+              }
             }
-            const fuzzy = els.filter((el) => {
-              const t = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
-              return t.includes(clean) && t.length <= clean.length + 14;
-            });
-            if (fuzzy.length > 0) {
-              fuzzy.sort((a, b) => a.children.length - b.children.length);
-              fuzzy[0].click();
-              return true;
-            }
+            return false;
+          },
+          {
+            candidates: texts,
+            exactOnly: Boolean(options?.exactOnly),
+            interactiveOnly: Boolean(options?.interactiveOnly),
           }
-          return false;
-        }, texts)
+        )
         .catch(() => false);
       if (clicked) return true;
     }
@@ -451,12 +552,20 @@ export class PageAgent {
     oaFlow?: OaApprovalFlowConfig,
     fallbackPreferredNames: string[] = [],
     fallbackAllowEmpty = false
-  ): Promise<{ dialogFound: boolean; resolved: boolean; dialogText?: string; detail?: string }> {
+  ): Promise<{
+    dialogFound: boolean;
+    resolved: boolean;
+    dialogText?: string;
+    detail?: string;
+    handledNodes?: Array<{ nodeLabel: string; pickedEmpty: boolean; pickedNames: string[] }>;
+    summaryLabel?: string;
+  }> {
     const flow = oaFlow ? normalizeOaFlow(oaFlow) : undefined;
 
     const resolvePlanFromDialogText = (
       txt: string
     ): {
+      nodeLabel: string;
       branchKeywords: string[];
       personNames: string[];
       pickEmpty: boolean;
@@ -467,10 +576,11 @@ export class PageAgent {
         if (/部门主管\s*[（(]?副职[）)]?|发起者部门主管.*副职/.test(txt)) {
           const names = flow.deputyLeaderNames || [];
           if (flow.skipDeputyLeader) {
-            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+            return { nodeLabel: '部门主管（副职）', branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
           }
           if (names.length > 0) {
             return {
+              nodeLabel: '部门主管（副职）',
               branchKeywords: ['部门主管(副职)', '部门主管（副职）', '副职'],
               personNames: names,
               pickEmpty: false,
@@ -478,6 +588,7 @@ export class PageAgent {
             };
           }
           return {
+            nodeLabel: '部门主管（副职）',
             branchKeywords: ['副职'],
             personNames: [],
             pickEmpty: false,
@@ -490,6 +601,7 @@ export class PageAgent {
           const names = flow.deptHeadNames || [];
           if (names.length > 0) {
             return {
+              nodeLabel: '部门主管（正职）',
               branchKeywords: ['部门主管(正职)', '部门主管（正职）', '正职'],
               personNames: names,
               pickEmpty: false,
@@ -497,6 +609,7 @@ export class PageAgent {
             };
           }
           return {
+            nodeLabel: '部门主管（正职）',
             branchKeywords: ['正职'],
             personNames: [],
             pickEmpty: false,
@@ -508,9 +621,10 @@ export class PageAgent {
         if (/会签岗|会签/.test(txt)) {
           const names = flow.countersignNames || [];
           if (flow.skipCountersign || names.length === 0) {
-            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+            return { nodeLabel: '会签岗', branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
           }
           return {
+            nodeLabel: '会签岗',
             branchKeywords: ['会签岗', '会签'],
             personNames: names,
             pickEmpty: false,
@@ -521,9 +635,10 @@ export class PageAgent {
         if (SCHOOL_VICE_PRESIDENTS.some((vp) => txt.includes(vp))) {
           const vps = flow.vicePresidentNames || [];
           if (vps.length === 0) {
-            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+            return { nodeLabel: '分管校领导', branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
           }
           return {
+            nodeLabel: '分管校领导',
             branchKeywords: vps,
             personNames: vps,
             pickEmpty: false,
@@ -533,9 +648,10 @@ export class PageAgent {
 
         if (/党委副书记|院长/.test(txt)) {
           if (!flow.needPresidentApproval) {
-            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+            return { nodeLabel: '党委副书记/院长', branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
           }
           return {
+            nodeLabel: '党委副书记/院长',
             branchKeywords: ['党委副书记', '院长'],
             personNames: flow.presidentNames || [],
             pickEmpty: false,
@@ -545,9 +661,10 @@ export class PageAgent {
 
         if (/党委书记/.test(txt)) {
           if (!flow.needSecretaryApproval) {
-            return { branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
+            return { nodeLabel: '党委书记', branchKeywords: ['空节点'], personNames: [], pickEmpty: true, multiBranch: false };
           }
           return {
+            nodeLabel: '党委书记',
             branchKeywords: ['党委书记'],
             personNames: flow.secretaryNames || [],
             pickEmpty: false,
@@ -558,6 +675,7 @@ export class PageAgent {
 
       const fallbackNames = fallbackPreferredNames.filter(Boolean);
       return {
+        nodeLabel: fallbackNames.length === 0 && fallbackAllowEmpty ? '后续空节点' : '下一审批节点',
         branchKeywords: fallbackNames.length > 0 ? fallbackNames : fallbackAllowEmpty ? ['空节点'] : [],
         personNames: fallbackNames,
         pickEmpty: fallbackNames.length === 0 && fallbackAllowEmpty,
@@ -905,14 +1023,27 @@ export class PageAgent {
 
     let anyDialogFound = false;
     let lastDialogText = '';
+    const handledNodes: Array<{ nodeLabel: string; pickedEmpty: boolean; pickedNames: string[] }> = [];
 
-    // 最多连续处理 3 轮弹出弹窗（兼容发送后连续询问副职、正职等多级分支）
-    for (let round = 0; round < 3; round++) {
+    const buildSummaryLabel = (): string | undefined => {
+      if (handledNodes.length === 0) return undefined;
+      const last = handledNodes[handledNodes.length - 1];
+      if (last.pickedEmpty) {
+        const emptyLabels = handledNodes.filter((n) => n.pickedEmpty).map((n) => n.nodeLabel);
+        return `跳过空节点（${Array.from(new Set(emptyLabels)).join(' / ')}）`;
+      }
+      return last.pickedNames.length > 0 ? last.pickedNames.join('、') : last.nodeLabel;
+    };
+
+    // 最多连续处理 6 轮弹出弹窗（兼容连续跳过多个空节点或连续询问副职/正职/会签/分管校领导等多级分支）
+    for (let round = 0; round < 6; round++) {
       if (page.isClosed()) {
         return {
           dialogFound: anyDialogFound,
           resolved: true,
           dialogText: lastDialogText,
+          handledNodes,
+          summaryLabel: buildSummaryLabel(),
         };
       }
 
@@ -929,6 +1060,8 @@ export class PageAgent {
             dialogFound: true,
             resolved: false,
             dialogText: alertMsg,
+            handledNodes,
+            summaryLabel: buildSummaryLabel(),
             detail: `致远 OA 弹出「${alertMsg}」，已停止自动点击，避免重复弹框，请在浏览器弹窗中核对并点确定`,
           };
         }
@@ -974,6 +1107,8 @@ export class PageAgent {
           dialogFound: anyDialogFound,
           resolved: anyDialogFound,
           dialogText: lastDialogText,
+          handledNodes,
+          summaryLabel: buildSummaryLabel(),
         };
       }
 
@@ -987,6 +1122,8 @@ export class PageAgent {
           dialogFound: true,
           resolved: false,
           dialogText: lastDialogText,
+          handledNodes,
+          summaryLabel: buildSummaryLabel(),
           detail: plan.missingHint || '当前审批节点尚未预设目标人员',
         };
       }
@@ -1116,9 +1253,13 @@ export class PageAgent {
           dialogFound: true,
           resolved: false,
           dialogText: lastDialogText,
+          handledNodes,
+          summaryLabel: buildSummaryLabel(),
           detail: `在「选择节点执行人」弹窗中未找到匹配分支（期望：${plan.branchKeywords.join('、') || '空节点'}）`,
         };
       }
+
+      let pickedInRound: string[] = plan.pickEmpty ? [] : [...plan.personNames];
 
       // 若点击了「<点击此处选择人员>」，进入 Level 2 选人窗（支持双栏穿梭框及新版组织树选人窗，带 WebVPN 加载等待！）
       if (clickedPersonTrigger) {
@@ -1127,6 +1268,8 @@ export class PageAgent {
             dialogFound: true,
             resolved: false,
             dialogText: lastDialogText,
+            handledNodes,
+            summaryLabel: buildSummaryLabel(),
             detail: '该节点需要点击选择具体审批人，但未预设审批人姓名',
           };
         }
@@ -1138,7 +1281,14 @@ export class PageAgent {
         for (let waitIdx = 0; waitIdx < 8; waitIdx++) {
           await new Promise((r) => setTimeout(r, 450));
           if (hostPage.isClosed()) {
-            return { dialogFound: true, resolved: true, dialogText: lastDialogText };
+            handledNodes.push({ nodeLabel: plan.nodeLabel, pickedEmpty: plan.pickEmpty, pickedNames: pickedInRound });
+            return {
+              dialogFound: true,
+              resolved: true,
+              dialogText: lastDialogText,
+              handledNodes,
+              summaryLabel: buildSummaryLabel(),
+            };
           }
           l2 = await driveLevel2DualListPicker(hostPage, plan.personNames);
           if (l2.found) break;
@@ -1150,6 +1300,8 @@ export class PageAgent {
             dialogFound: true,
             resolved: false,
             dialogText: lastDialogText,
+            handledNodes,
+            summaryLabel: buildSummaryLabel(),
             detail: '已点击「选择人员」但未检测到「备选项/已选项」或「组织架构选人」窗口',
           };
         }
@@ -1158,6 +1310,8 @@ export class PageAgent {
             dialogFound: true,
             resolved: false,
             dialogText: lastDialogText,
+            handledNodes,
+            summaryLabel: buildSummaryLabel(),
             detail: `在致远 OA 选人列表中未找到：${l2.missingNames.join('、')}（已选入：${l2.pickedNames.join('、') || '无'}），请在弹窗中核对姓名并手动勾选确定`,
           };
         }
@@ -1166,9 +1320,12 @@ export class PageAgent {
             dialogFound: true,
             resolved: false,
             dialogText: lastDialogText,
+            handledNodes,
+            summaryLabel: buildSummaryLabel(),
             detail: `已选入 ${l2.pickedNames.join('、')}，但选人弹窗未能自动点击顶层「确定」关闭，请手动点击该选人窗右下角「确定」后继续`,
           };
         }
+        pickedInRound = l2.pickedNames;
         // 等待 Level 1 已选分支行的「<点击此处选择人员>」回填为实际人员（适配 WebVPN 异步回调）
         for (let bIdx = 0; bIdx < 6; bIdx++) {
           await new Promise((r) => setTimeout(r, 300));
@@ -1230,17 +1387,26 @@ export class PageAgent {
             dialogFound: true,
             resolved: false,
             dialogText: preAlert,
+            handledNodes,
+            summaryLabel: buildSummaryLabel(),
             detail: `致远 OA 提示「${preAlert}」，已停止自动点击，请在浏览器窗口核对`,
           };
         }
         await this.clickTopmostModalConfirm(hostPage).catch(() => false);
       }
+      handledNodes.push({
+        nodeLabel: plan.nodeLabel,
+        pickedEmpty: plan.pickEmpty,
+        pickedNames: pickedInRound,
+      });
       await new Promise((r) => setTimeout(r, 800));
       if (page.isClosed() || hostPage.isClosed()) {
         return {
           dialogFound: true,
           resolved: true,
           dialogText: lastDialogText,
+          handledNodes,
+          summaryLabel: buildSummaryLabel(),
         };
       }
       const postAlert = await detectSystemAlertText(hostPage);
@@ -1249,6 +1415,8 @@ export class PageAgent {
           dialogFound: true,
           resolved: false,
           dialogText: postAlert,
+          handledNodes,
+          summaryLabel: buildSummaryLabel(),
           detail: `点击确定后致远 OA 提示「${postAlert}」，已立即中止循环防止叠层黑屏，请在浏览器弹窗中处理`,
         };
       }
@@ -1258,6 +1426,8 @@ export class PageAgent {
       dialogFound: anyDialogFound,
       resolved: anyDialogFound,
       dialogText: lastDialogText,
+      handledNodes,
+      summaryLabel: buildSummaryLabel(),
     };
   }
 
@@ -1590,6 +1760,116 @@ export class PageAgent {
       }
     }
     return false;
+  }
+
+  /**
+   * 处理致远 OA 点击「打印」后弹出的「打印设置」小窗口：
+   * 1. 跨所有可见 frame 识别「打印设置」弹窗（含「表单 / 正文 / 处理意见」复选框）；
+   * 2. 自动确保勾选「表单」「正文」「处理意见（审批意见）」；
+   * 3. 通过顶层命中检测点击「确定」，并捕获新弹出的 `printForm.jsp` 打印预览页！
+   */
+  async handleSeeyonPrintSettingsDialog(
+    page: Page
+  ): Promise<{ found: boolean; confirmed: boolean; printPage?: Page; checkedLabels: string[] }> {
+    if (page.isClosed()) return { found: false, confirmed: false, checkedLabels: [] };
+
+    const candidatePages = [
+      ...page.context().pages().filter((p) => !p.isClosed() && p !== page),
+      page,
+    ];
+
+    let dialogPage: Page | null = null;
+    let dialogFrame: Frame | null = null;
+    const checkedLabels: string[] = [];
+
+    for (const p of candidatePages) {
+      for (const frame of this.getActiveFrames(p)) {
+        if (await this.isFrameVisuallyHidden(frame)) continue;
+        const hit = await frame
+          .evaluate(() => {
+            const isVis = (el: HTMLElement) => {
+              const r = el.getBoundingClientRect();
+              const st = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
+            const modalSelectors =
+              '[role="dialog"], .dialog, .modal, .layui-layer, .el-dialog, .ant-modal, .seeyon-dialog, .common_dialog_box, .ui-dialog, .dialog_main, .c-dialog, .v5-dialog';
+            const visModals = Array.from(document.querySelectorAll<HTMLElement>(modalSelectors)).filter(isVis);
+            const scope: HTMLElement | Document =
+              visModals.find((m) => /打印设置|打印范围|处理意见|表单/.test(m.innerText || '')) || document;
+
+            const txt = (scope instanceof Document ? document.body?.innerText : scope.innerText) || '';
+            const hasTitle = /打印设置|打印内容|打印范围|打印选项/.test(txt);
+            const optionHits = ['表单', '正文', '处理意见', '审批意见', '意见'].filter((k) => txt.includes(k));
+            const checkboxes = Array.from(scope.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).filter(
+              (el) => isVis(el) && !el.disabled
+            );
+
+            if (!((hasTitle && (checkboxes.length > 0 || optionHits.length >= 1)) || (optionHits.length >= 2 && checkboxes.length >= 2))) {
+              return { found: false, labels: [] as string[] };
+            }
+
+            const wantPatterns = [/表单/, /正文/, /处理意见|审批意见|意见/];
+            const labels: string[] = [];
+
+            for (const cb of checkboxes) {
+              const rowText = (
+                cb.closest('label')?.innerText ||
+                (cb.id ? document.querySelector(`label[for="${CSS.escape(cb.id)}"]`)?.textContent : '') ||
+                cb.parentElement?.innerText ||
+                ''
+              )
+                .replace(/\s+/g, '')
+                .trim();
+              if (!rowText || rowText.length > 24) continue;
+              const wanted = wantPatterns.some((re) => re.test(rowText));
+              if (wanted) {
+                if (!cb.checked) {
+                  cb.click();
+                }
+                labels.push(rowText);
+              }
+            }
+
+            return { found: true, labels };
+          })
+          .catch(() => ({ found: false, labels: [] as string[] }));
+
+        if (hit.found) {
+          dialogPage = p;
+          dialogFrame = frame;
+          checkedLabels.push(...hit.labels);
+          break;
+        }
+      }
+      if (dialogPage) break;
+    }
+
+    if (!dialogPage || !dialogFrame) {
+      return { found: false, confirmed: false, checkedLabels: [] };
+    }
+
+    const popupPromise = dialogPage.context().waitForEvent('page', { timeout: 6500 }).catch(() => null);
+    let confirmed = await this.clickTopmostModalConfirm(dialogPage, dialogFrame).catch(() => false);
+    if (!confirmed && !dialogPage.isClosed()) {
+      confirmed = await this.clickByTexts(dialogPage, ['确定', '确 定', '开始打印', '确认打印', '打印'], {
+        interactiveOnly: true,
+      }).catch(() => false);
+    }
+
+    if (!confirmed) {
+      return { found: true, confirmed: false, checkedLabels };
+    }
+
+    const newWin = await popupPromise;
+    if (newWin && !newWin.isClosed()) {
+      await newWin.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
+      await newWin.bringToFront().catch(() => {});
+      return { found: true, confirmed: true, printPage: newWin, checkedLabels };
+    }
+
+    await new Promise((r) => setTimeout(r, 700));
+    return { found: true, confirmed: true, checkedLabels };
   }
 
   /**

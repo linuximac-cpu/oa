@@ -52,6 +52,8 @@ const oaApi = {
   advanceCase: (caseId: string, options?: Record<string, unknown>) =>
     ipcRenderer.invoke('case:advance', caseId, options),
   pollApprovals: () => ipcRenderer.invoke('case:poll-approvals'),
+  reexportStagePdf: (caseId: string, stage: 'oa' | 'procurement') =>
+    ipcRenderer.invoke('case:reexport-pdf', caseId, stage),
   importCaseFiles: (caseId: string, filePaths: string[], explicitKind?: string) =>
     ipcRenderer.invoke('case:import-files', caseId, filePaths, explicitKind),
   generateFastAcceptance: (caseId: string) => ipcRenderer.invoke('case:gen-fast-acceptance', caseId),

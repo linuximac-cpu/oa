@@ -517,6 +517,17 @@ export interface CaseData {
   /** 扩展动态字段（由新规则或 AI 询问后采集的 1 万以上特有字段） */
   extraFields: Record<string, string>;
   stageStatus: Record<WorkflowStageId, StageRunState>;
+  /** 各环节客观核验依据（仅结果核验通过后写入，前端展示“已核验”凭据） */
+  stageVerification?: Partial<
+    Record<
+      WorkflowStageId,
+      {
+        verified: boolean;
+        summary: string;
+        verifiedAt: string;
+      }
+    >
+  >;
   checkpoint?: CaseCheckpoint;
   pendingInteraction?: PendingInteraction | null;
   archiveDirPath?: string;

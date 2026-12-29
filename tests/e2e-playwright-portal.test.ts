@@ -2319,4 +2319,623 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
       fs.rmSync(dir2, { recursive: true, force: true });
     }
   }, 60000);
+
+  it('v1.2.0 致远 OA 会签岗后连续 3 个空节点自动连过（绝不倒写状态回会签岗）+ 自动 hover 进已发事项识别已结束 + 灰屏 loading 遮罩拦截 +「打印设置（表单/正文/处理意见→确定）」与 PDF 正文质检', async () => {
+    const fullTitle = '信息工程学院关于采购实训室安全与秩序管理设施的请示报告';
+    const seeyonTitle = `请示报告文件传阅单-${fullTitle}`;
+    // 连续 3 个空节点：分管校领导(空) -> 党委副书记/院长(空) -> 党委书记(空) -> finished
+    let stage: 'empty_vp' | 'empty_president' | 'empty_secretary' | 'finished' = 'empty_vp';
+    const skippedLog: string[] = [];
+    let printSettingsConfirmed = false;
+    let printSettingsCheckedAll = false;
+    let stuckGreyMaskMode = false;
+
+    const srv = http.createServer((req, res) => {
+      const reqUrl = req.url || '/';
+
+      if (reqUrl === '/login') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <form method="POST" action="/do-login">
+            <input name="username" placeholder="请输入工号" />
+            <input type="password" name="password" placeholder="请输入密码" />
+            <button type="submit">登 录</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/do-login') {
+        res.writeHead(302, { Location: '/portal' });
+        res.end();
+        return;
+      }
+      if (reqUrl === '/portal') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <a href="/seeyon/main.do?method=main" target="_blank">致远OA</a>
+        </body></html>`);
+        return;
+      }
+
+      // 致远 OA 首页：顶部「协同工作」须 hover 才会展开「已发事项」下拉菜单（若同步 click 会把下拉关闭跳走）
+      if (reqUrl.startsWith('/seeyon/main.do')) {
+        const hasTodo = stage !== 'finished';
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>致远A8协同</title>
+          <style>
+            .topbar { background:#1e293b; color:#fff; padding:8px 16px; display:flex; gap:18px; position:relative; }
+            .nav-coop { position:relative; cursor:pointer; padding:4px 8px; }
+            .coop-drop { display:none; position:absolute; top:100%; left:0; background:#fff; color:#0f172a; border:1px solid #cbd5e1; min-width:120px; z-index:50; }
+            .nav-coop:hover .coop-drop { display:block; }
+            .coop-drop a { display:block; padding:8px 12px; color:#0f172a; text-decoration:none; }
+          </style>
+        </head><body>
+          <div class="topbar">
+            <span onclick="showHome()">个人空间</span>
+            <div class="nav-coop" id="nav_coop" onclick="document.getElementById('coop_drop').style.display='none'">
+              <span>协同工作</span>
+              <div class="coop-drop" id="coop_drop">
+                <a href="javascript:void(0)" id="go_sent" onclick="event.stopPropagation(); showSent()">已发事项</a>
+              </div>
+            </div>
+          </div>
+          <div id="view_home">
+            <h3>我的工作</h3>
+            <div><button type="button">待办工作</button> <button type="button">跟踪事项</button></div>
+            ${
+              hasTodo
+                ? `<div class="oa-item" style="margin-top:12px;">
+                    <a href="/seeyon/collaboration.do?method=summary&openFrom=listPending&affairId=889900" target="_blank" title="${seeyonTitle}">${seeyonTitle}</a>
+                    <span>林捷 今日16:38 协同</span>
+                  </div>`
+                : '<p>暂无待办事项</p>'
+            }
+          </div>
+          <div id="view_sent" style="display:none">
+            <h3>已发事项</h3>
+            <table>
+              <thead><tr><th>标题</th><th>发起时间</th><th>当前待办人</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><a href="/seeyon/collaboration.do?method=summary&openFrom=listSent&affairId=889900" target="_blank" title="${seeyonTitle}">请示报告文件传阅单-信息工程学院关于采购实训室安全与秩序管...</a></td>
+                  <td>2026-12-28 10:21</td>
+                  <td>${stage === 'finished' ? '已结束' : '林捷'}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <script>
+            function showHome() {
+              document.getElementById('view_home').style.display = 'block';
+              document.getElementById('view_sent').style.display = 'none';
+            }
+            function showSent() {
+              document.getElementById('view_home').style.display = 'none';
+              document.getElementById('view_sent').style.display = 'block';
+            }
+          </script>
+        </body></html>`);
+        return;
+      }
+
+      // 回流待办弹窗：依次弹出 分管校领导 / 党委副书记(院长) / 党委书记 三个空节点选择窗
+      if (reqUrl.includes('openFrom=listPending')) {
+        const nodeHtml =
+          stage === 'empty_vp'
+            ? `<label><input type="checkbox" value="张兰英" /> 张兰英</label><br/>
+               <label><input type="checkbox" value="陈伟" /> 陈伟</label><br/>
+               <label><input type="checkbox" value="empty" /> 空节点</label>`
+            : stage === 'empty_president'
+              ? `<label><input type="checkbox" value="president" /> 党委副书记/院长</label><br/>
+                 <label><input type="checkbox" value="empty" /> 空节点</label>`
+              : `<label><input type="checkbox" value="secretary" /> 党委书记</label><br/>
+                 <label><input type="checkbox" value="empty" /> 空节点</label>`;
+
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>待办处理</title></head><body>
+          <h2>${seeyonTitle}</h2>
+          <div>部门意见：[陈洁 2026-12-28 15:20] 同意。[彭胜敏 2026-12-28 15:30] 同意。</div>
+          <button id="btn_submit" onclick="document.getElementById('branch_dlg').style.display='block'">提交</button>
+          <div id="branch_dlg" class="seeyon-dialog" style="display:none;position:fixed;inset:80px;background:#fff;border:1px solid #333;padding:16px;z-index:200;">
+            <h4>选择节点执行人（分支和人员选项）</h4>
+            <div id="opts">${nodeHtml}</div>
+            <button id="btn_confirm" onclick="
+              const checked = Array.from(document.querySelectorAll('#opts input:checked')).map(i => i.value);
+              fetch('/api/skip-node', { method:'POST', body: JSON.stringify({ checked }) }).then(() => window.close());
+            ">确定</button>
+          </div>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl === '/api/skip-node') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          const { checked } = JSON.parse(body || '{}');
+          if (checked?.includes('empty')) {
+            skippedLog.push(stage);
+            if (stage === 'empty_vp') stage = 'empty_president';
+            else if (stage === 'empty_president') stage = 'empty_secretary';
+            else if (stage === 'empty_secretary') stage = 'finished';
+          }
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+
+      // 完结详情页：先展示 900ms 全屏灰色 loading 遮罩（与截图 image.png 同款），消散后点「打印」先弹「打印设置（表单/正文/处理意见）」小窗！
+      if (reqUrl.includes('openFrom=listSent')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>审批完结详情</title>
+          <style>
+            .grey-mask { position:fixed; inset:0; background:rgba(128,128,128,0.92); z-index:999; display:flex; align-items:center; justify-content:center; }
+          </style>
+        </head><body>
+          <div id="loading_mask" class="seeyon-loading grey-mask"><span></span></div>
+          <div id="detail_main" style="display:none">
+            <button id="btn_print" onclick="document.getElementById('print_settings').style.display='block'">打印</button>
+            <h2>校内请示报告文件传阅单</h2>
+            <p>${fullTitle}</p>
+          </div>
+          <div id="print_settings" class="seeyon-dialog" style="display:none;position:fixed;top:100px;left:200px;width:360px;background:#fff;border:1px solid #333;padding:16px;z-index:500;">
+            <h4>打印设置</h4>
+            <label><input type="checkbox" id="cb_form" checked /> 表单</label><br/>
+            <label><input type="checkbox" id="cb_body" checked /> 正文</label><br/>
+            <label><input type="checkbox" id="cb_opinion" /> 处理意见</label><br/>
+            <button id="ps_ok" onclick="
+              const okAll = document.getElementById('cb_form').checked && document.getElementById('cb_body').checked && document.getElementById('cb_opinion').checked;
+              fetch('/api/print-settings', { method:'POST', body: JSON.stringify({ okAll }) });
+              window.open('/seeyon/printForm.jsp?affairId=889900', '_blank');
+              document.getElementById('print_settings').style.display='none';
+            ">确定</button>
+          </div>
+          <script>
+            if (!${stuckGreyMaskMode}) {
+              setTimeout(() => {
+                document.getElementById('loading_mask').style.display = 'none';
+                document.getElementById('detail_main').style.display = 'block';
+              }, 900);
+            }
+          </script>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl === '/api/print-settings') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          printSettingsConfirmed = true;
+          printSettingsCheckedAll = Boolean(JSON.parse(body || '{}').okAll);
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+
+      // printForm.jsp：先展示 700ms 灰屏遮罩，再渲染真实审批表正文（测试 PDF 导出前去遮罩等待 + pdfjs 文本层质检！）
+      if (reqUrl.includes('printForm.jsp')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>printForm.jsp</title>
+          <style>.grey-mask { position:fixed; inset:0; background:rgba(136,136,136,0.95); z-index:999; }</style>
+        </head><body>
+          <div id="p_mask" class="loading-mask grey-mask"></div>
+          <div id="p_content" style="display:none">
+            <h2>校内请示报告文件传阅单</h2>
+            <p>文件标题：${fullTitle}</p>
+            <p>拟稿部门：信息工程学院</p>
+            <p>会签意见：陈洁、彭胜敏 同意。流程已结束。</p>
+          </div>
+          <script>
+            if (!${stuckGreyMaskMode}) {
+              setTimeout(() => {
+                document.getElementById('p_mask').style.display = 'none';
+                document.getElementById('p_content').style.display = 'block';
+              }, 700);
+            }
+          </script>
+        </body></html>`);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = (srv.address() as { port: number }).port;
+    const urlBase = `http://127.0.0.1:${port}`;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-v120-oa-'));
+    const db = new LocalDb(dir, path.join(dir, '归档'));
+    const sec = new SecretStore(dir);
+    db.updateSettings({
+      ssoLoginUrl: `${urlBase}/login`,
+      ssoUsername: '2026001',
+      headlessMode: true,
+      visualRescueEnabled: false,
+    });
+    sec.setSecret('ssoPassword', 'pass');
+
+    const arc = new ArchiveManager(db, { templatesDir: path.resolve('packages/core/templates') });
+    const qwen = new QwenClient(() => ({ llm: db.getSettings().llm, apiKey: '' }));
+    const sess = new SessionManager(db, sec);
+    const agent = new PageAgent(db, qwen);
+    const orch = new WorkflowOrchestrator(db, arc, qwen, sess, agent);
+
+    try {
+      const c = createEmptyCase({
+        isOwnDeptFunding: false,
+        projectName: '信息工程学院实训室安全与秩序管理设施采购',
+        shortName: '实训室安全秩序设施采购',
+        oaTitle: fullTitle,
+        oaSentConfirmed: true,
+        oaAddSignDone: true,
+        oaAffairId: '889900',
+        oaCurrentApprover: '陈洁、彭胜敏',
+        oaFlowStageNote: '已自动推送至下一环节（陈洁、彭胜敏）',
+        oaFlow: {
+          deputyLeaderName: '侯阳青',
+          deputyLeaderNames: ['侯阳青'],
+          skipDeputyLeader: false,
+          deptHeadName: '陈洁',
+          deptHeadNames: ['陈洁'],
+          countersignName: '陈洁、彭胜敏',
+          countersignNames: ['陈洁', '彭胜敏'],
+          skipCountersign: false,
+          vicePresidentName: '',
+          vicePresidentNames: [], // 分管校领导=空节点
+          needPresidentApproval: false, // 院长=空节点
+          needSecretaryApproval: false, // 书记=空节点
+        },
+        stageStatus: {
+          oa: 'awaiting_approval',
+          procurement: 'pending',
+          asset: 'pending',
+          acceptance: 'pending',
+          finance: 'pending',
+        },
+      });
+      db.upsertCase(c);
+
+      // 1. 单轮自动巡检：应一气呵成连续跳过 3 个空节点 → 自动 hover 进入「协同工作 → 已发事项」识别「已结束」→ 等遮罩消失 → 勾选「打印设置」3 项并点确定 → 导出通过正文质检的 PDF！
+      const poll = await orch.pollAllWaitingApprovals();
+      expect(skippedLog).toEqual(['empty_vp', 'empty_president', 'empty_secretary']);
+      expect(printSettingsConfirmed).toBe(true);
+      expect(printSettingsCheckedAll).toBe(true);
+      expect(poll.advanced).toContain(c.id);
+
+      const updated = db.getCase(c.id)!;
+      expect(updated.stageStatus.oa).toBe('done');
+      expect(updated.oaCurrentApprover).toBe('已结束');
+      expect(updated.stageVerification?.oa?.verified).toBe(true);
+      expect(updated.stageVerification?.oa?.summary).toContain('正文质检通过');
+
+      const oaPdf = db.listAttachments(c.id).find((a) => a.kind === 'oa_approval_pdf');
+      expect(oaPdf).toBeDefined();
+      const { extractPdfText } = await import('../packages/core');
+      const pdfParsed = await extractPdfText(fs.readFileSync(oaPdf!.localPath));
+      expect(pdfParsed.ok).toBe(true);
+      expect(pdfParsed.text.replace(/\s+/g, '')).toContain('实训室安全与秩序管理设施');
+      expect(pdfParsed.text.replace(/\s+/g, '')).toContain('同意');
+
+      // 2. 验证永久灰屏遮罩页绝不会被误导出归档！
+      stuckGreyMaskMode = true;
+      const ctxBrowser = await sess.ensureBrowser();
+      const stuckPage = await ctxBrowser.newPage();
+      await stuckPage.goto(`${urlBase}/seeyon/printForm.jsp?affairId=889900`, { waitUntil: 'domcontentloaded' });
+      const badExport = await sess.exportVerifiedPdf(stuckPage, {
+        expectedKeywords: ['请示', '传阅单'],
+        docLabel: '灰屏遮罩拦截测试 PDF',
+        waitTimeoutMs: 1400,
+      });
+      expect(badExport.ok).toBe(false);
+      expect(badExport.validation.reason).toMatch(/loading|遮罩/);
+      await stuckPage.close();
+    } finally {
+      await sess.close();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it('v1.2.0 采购系统三道核验闸门：严禁误填「我的采购项目」搜索框与误点表头「提交时间」→ 入口选择弹窗「1万以下直购备案+货物类」→ 提交失败强制唤醒视觉自愈并核验追踪号后才变「等领导审批」', async () => {
+    let entryButtonText = '非常规自定义新增入口'; // 第一阶段故意隐藏「发起采购申请」，验证闸门一阻断、不乱填搜索框、不假报等审批
+    let searchBoxTyped = '';
+    let submitTimeHeaderClicks = 0;
+    let decoySubmitClicks = 0;
+    let submittedRecord: { name: string; trackingNo: string } | null = null;
+    let vlCalls = 0;
+
+    const srv = http.createServer((req, res) => {
+      const reqUrl = req.url || '/';
+
+      if (reqUrl === '/login') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <form method="POST" action="/do-login">
+            <input name="username" placeholder="请输入工号" />
+            <input type="password" name="password" placeholder="请输入密码" />
+            <button type="submit">登 录</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (reqUrl === '/do-login') {
+        res.writeHead(302, { Location: '/portal' });
+        res.end();
+        return;
+      }
+      if (reqUrl === '/portal') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <a href="/purchase/my-projects" target="_blank">采购管理</a>
+        </body></html>`);
+        return;
+      }
+
+      // 高度还原截图 Pasted_Graphic_15.png 的「我的采购项目」列表页
+      if (reqUrl === '/purchase/my-projects') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>采购管理系统</title></head><body>
+          <div>采购管理系统</div>
+          <div>个人业务 &gt; 我的采购项目</div>
+          <button id="btn_apply" type="button" onclick="document.getElementById('entry_modal').style.display='block'">${entryButtonText}</button>
+          <div class="filter-bar">
+            <span>审核状态</span>
+            <button type="button">全部</button>
+            <button type="button">审核中</button>
+            <input id="list_search" type="text" placeholder="请输入项目名称、追踪号" oninput="fetch('/api/search-hit?v=' + encodeURIComponent(this.value))" />
+            <span class="search-icon" title="搜索">🔍</span>
+            <a>高级搜索</a>
+            <a>保存条件</a>
+            <a>清空条件</a>
+          </div>
+          <div>共${submittedRecord ? 1 : 0}项，预算总额${submittedRecord ? 6600 : 0}元</div>
+          <table>
+            <thead>
+              <tr>
+                <th>追踪号</th>
+                <th>项目名称</th>
+                <th><span id="hdr_submit_time" onclick="fetch('/api/hdr-click')">提交时间</span></th>
+                <th>预算</th>
+                <th>进度</th>
+              </tr>
+            </thead>
+            <tbody id="list_body">
+              ${
+                submittedRecord
+                  ? `<tr><td>${submittedRecord.trackingNo}</td><td>${submittedRecord.name}</td><td>2026-12-28</td><td>6600</td><td>审核中</td></tr>`
+                  : '<tr><td colspan="5">抱歉，没有找到相关的数据。</td></tr>'
+              }
+            </tbody>
+          </table>
+
+          <!-- 用户确认的入口选择弹窗：「1万以下直购备案 / 货物类 / 服务类」 -->
+          <div id="entry_modal" class="el-dialog" style="display:none;position:fixed;top:120px;left:220px;background:#fff;border:1px solid #333;padding:16px;z-index:300;">
+            <h4>请选择采购方式与类型</h4>
+            <div style="margin:8px 0;">
+              <label><input type="radio" name="tier" value="under10k" /> 1万以下直购备案</label>
+              <label><input type="radio" name="tier" value="over10k" /> 1万以上分散采购</label>
+            </div>
+            <div style="margin:8px 0;">
+              <label><input type="radio" name="kind" value="goods" /> 货物类</label>
+              <label><input type="radio" name="kind" value="service" /> 服务类</label>
+            </div>
+            <button type="button" onclick="
+              const t = document.querySelector('input[name=tier]:checked')?.value;
+              const k = document.querySelector('input[name=kind]:checked')?.value;
+              if (t === 'under10k' && k === 'goods') {
+                window.location.href = '/purchase/apply-form';
+              }
+            ">确定</button>
+          </div>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl.startsWith('/api/search-hit')) {
+        const u = new URL(reqUrl, 'http://127.0.0.1');
+        searchBoxTyped = u.searchParams.get('v') || '';
+        res.writeHead(200);
+        res.end('ok');
+        return;
+      }
+      if (reqUrl === '/api/hdr-click') {
+        submitTimeHeaderClicks++;
+        res.writeHead(200);
+        res.end('ok');
+        return;
+      }
+
+      // 真正的采购申请填报表单：故意放一个无效的「提交」按钮 + 一个真正的「最终发起采购」按钮，测试闸门三未核验到结果时自动唤醒视觉读屏自愈！
+      if (reqUrl === '/purchase/apply-form') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>新建采购申请 - 1万以下直购备案</title></head><body>
+          <h2>1万以下直购备案 - 货物类采购申请</h2>
+          <table>
+            <tr><td>*申购单位</td><td><input value="信息工程学院" readonly /></td></tr>
+            <tr><td>*项目名称</td><td><input id="f_proj" /></td></tr>
+            <tr><td>*经费来源</td><td><input id="f_fund" /></td></tr>
+            <tr><td>*申购理由</td><td><textarea id="f_reason"></textarea></td></tr>
+            <tr><td>*供应商</td><td><input id="f_sup" /></td></tr>
+            <tr><td>采购明细导入</td><td><input id="f_excel" type="file" /></td></tr>
+          </table>
+          <!-- 假阳性诱饵按钮：文案叫「提交申请」但点下去啥也不干，验证闸门三发现结果未达成后立即唤醒通义千问视觉读屏！ -->
+          <button id="decoy_submit" type="button" onclick="fetch('/api/decoy')">提交申请</button>
+          <button id="real_commit_btn" type="button" onclick="
+            const nm = document.getElementById('f_proj').value;
+            fetch('/api/real-proc-submit', { method:'POST', body: JSON.stringify({ name: nm }) }).then(() => {
+              document.getElementById('result_box').innerHTML = '<div>提交成功！追踪号：202612290009</div><table><tbody><tr><td>202612290009</td><td>' + nm + '</td><td>审核中</td></tr></tbody></table>';
+            });
+          ">最终发起采购</button>
+          <div id="result_box"></div>
+        </body></html>`);
+        return;
+      }
+
+      if (reqUrl === '/api/decoy') {
+        decoySubmitClicks++;
+        res.writeHead(200);
+        res.end('ok');
+        return;
+      }
+      if (reqUrl === '/api/real-proc-submit') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}');
+          submittedRecord = { name: parsed.name || '', trackingNo: '202612290009' };
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = (srv.address() as { port: number }).port;
+    const urlBase = `http://127.0.0.1:${port}`;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fvti-v120-proc-'));
+    const db = new LocalDb(dir, path.join(dir, '归档'));
+    const sec = new SecretStore(dir);
+    db.updateSettings({
+      ssoLoginUrl: `${urlBase}/login`,
+      ssoUsername: '2026001',
+      headlessMode: true,
+      visualRescueEnabled: false, // 阶段 1 先关闭视觉自愈，测试闸门一绝不乱填搜索框、绝不假报等审批
+      stageSubmitPolicy: {
+        oa: 'L3_confirm',
+        procurement: 'L2_conditional',
+        asset: 'L1_silent',
+        acceptance: 'L1_silent',
+        finance: 'L3_confirm',
+      },
+    });
+    sec.setSecret('ssoPassword', 'pass');
+    sec.setSecret('llmApiKey', 'sk-mock-v120');
+
+    const arc = new ArchiveManager(db, { templatesDir: path.resolve('packages/core/templates') });
+    const mockTransport: LlmTransport = {
+      async chat(params) {
+        const userMsg = params.messages.find((m) => m.role === 'user');
+        let payloadText = '';
+        if (userMsg) {
+          if (typeof userMsg.content === 'string') payloadText = userMsg.content;
+          else if (Array.isArray(userMsg.content)) {
+            for (const part of userMsg.content) {
+              if (part.type === 'text' && part.text) payloadText += part.text;
+            }
+          }
+        }
+        try {
+          const parsed = JSON.parse(payloadText) as {
+            visibleTextSnippet?: string;
+            elements?: VisualMarkElement[];
+          };
+          if (Array.isArray(parsed.elements)) {
+            vlCalls++;
+            if ((parsed.visibleTextSnippet || '').includes('202612290009')) {
+              return JSON.stringify({
+                status: 'done',
+                observation: '页面已出现提交成功与追踪号 202612290009',
+                reasoning: '采购申请已真正提交并生成追踪号',
+                actions: [],
+                verifyHint: { expectTextPresent: ['202612290009'] },
+              });
+            }
+            const realBtn = parsed.elements.find((e) => e.text.includes('最终发起采购') || e.idHint === 'real_commit_btn');
+            if (realBtn) {
+              return JSON.stringify({
+                status: 'act',
+                observation: '常规提交申请按钮无响应，应点击真正提交按钮「最终发起采购」',
+                reasoning: '改点最终发起采购按钮以提交表单并生成追踪号',
+                actions: [{ action: 'click', markId: realBtn.markId, purpose: '点击最终发起采购' }],
+              });
+            }
+          }
+        } catch {
+          // non-JSON prompt
+        }
+        return JSON.stringify({ actions: [], questionsForUser: [] });
+      },
+    };
+    const qwen = new QwenClient(() => ({ llm: db.getSettings().llm, apiKey: sec.getSecret('llmApiKey') }), mockTransport);
+    const sess = new SessionManager(db, sec);
+    const agent = new PageAgent(db, qwen);
+    const orch = new WorkflowOrchestrator(db, arc, qwen, sess, agent);
+
+    try {
+      const c = createEmptyCase({
+        isOwnDeptFunding: true,
+        projectName: '信息工程学院实训室安全与秩序管理设施采购',
+        shortName: '实训室安全秩序设施采购',
+        fundingSource: '实训室建设专项经费',
+        applyReason: '保障实训室安全管理需要',
+        supplierName: '福州实训科技公司',
+        items: [
+          {
+            id: 'it1',
+            name: '防撞警示柱',
+            itemKind: 'goods',
+            goodsSubType: 'general',
+            unitPrice: 330,
+            quantity: 20,
+            brand: '海康',
+            spec: 'HK-100',
+            techParams: '不锈钢',
+            unit: '个',
+            acceptanceResult: '合格',
+          },
+        ],
+        stageStatus: {
+          oa: 'skipped',
+          procurement: 'pending',
+          asset: 'pending',
+          acceptance: 'pending',
+          finance: 'pending',
+        },
+      });
+      db.upsertCase(c);
+
+      // 阶段 1：无法进入表单时，闸门一必须直接阻断，绝不在搜索框打字、绝不点表头「提交时间」、绝不把状态标为「等领导审批」！
+      const blocked = await orch.advanceCase(c.id);
+      expect(blocked.result.outcome).toBe('error');
+      expect(db.getCase(c.id)?.stageStatus.procurement).toBe('error');
+      expect(searchBoxTyped).toBe(''); // 列表搜索框一字未动！
+      expect(submitTimeHeaderClicks).toBe(0); // 表头「提交时间」绝未被误点！
+      expect(blocked.caseData.pendingInteraction?.stageErrorInfo?.teachContext?.intentKey).toBe(
+        'procurement.open_apply_form'
+      );
+
+      // 阶段 2：恢复真实「发起采购申请」按钮并开启视觉自愈：
+      // 应自动点击「发起采购申请」→ 自动在入口弹窗选「1万以下直购备案 + 货物类 + 确定」→ 填报真实表单 →
+      // 点诱饵「提交申请」后闸门三发现无提交回执 → 自动唤醒通义千问视觉读屏点击「最终发起采购」→ 核验到追踪号并沉淀站点经验库！
+      entryButtonText = '发起采购申请';
+      db.updateSettings({ visualRescueEnabled: true });
+      const procPage = await sess.openSystem('procurement');
+      await procPage.page!.reload({ waitUntil: 'domcontentloaded' });
+
+      const okRes = await orch.advanceCase(c.id);
+      expect(okRes.result.outcome).toBe('submitted_awaiting_approval');
+      expect(searchBoxTyped).toBe('');
+      expect(decoySubmitClicks).toBeGreaterThanOrEqual(1); // 证明常规脚本曾命中诱饵按钮，但被结果核验识破！
+      expect(vlCalls).toBeGreaterThanOrEqual(1); // 证明「结果未达成」强制唤醒了视觉读屏自愈！
+      const finalRec = submittedRecord as { name: string; trackingNo: string } | null;
+      expect(finalRec?.name).toBe('信息工程学院实训室安全与秩序管理设施采购');
+      expect(db.getCase(c.id)?.stageStatus.procurement).toBe('awaiting_approval');
+      expect(db.getCase(c.id)?.procurementTrackingNo).toBe('202612290009');
+      expect(db.getCase(c.id)?.stageVerification?.procurement?.verified).toBe(true);
+      // 验证正确提交动作已被沉淀进「站点经验库」！
+      expect(db.listLearnedUiActions('procurement', 'procurement.submit').length).toBe(1);
+    } finally {
+      await sess.close();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
 });
