@@ -190,24 +190,6 @@ export class WorkflowOrchestrator {
     this.onEvent?.(evt);
   }
 
-  /**
-   * 比较外部并发修改（P0-03）：若在异步浏览器操作期间数据库发生外部变更（如新版追踪号/状态/标题/人工编辑），
-   * 仅豁免 archiveDirPath 首次由内部 ensureCaseArchiveDir 初始化所带来的单次增版，其余任何字段或版本偏离均视为冲突并丢弃过期回写！
-   */
-  private hasExternalCaseDivergence(base: CaseData, latest: CaseData): boolean {
-    const baseVer = base.version ?? 1;
-    const latestVer = latest.version ?? 1;
-    if (latestVer === baseVer) return false;
-    if (base.archiveDirPath) return true;
-    const stripBenign = (c: CaseData) => ({
-      ...c,
-      version: 0,
-      updatedAt: '',
-      archiveDirPath: '',
-    });
-    return JSON.stringify(stripBenign(base)) !== JSON.stringify(stripBenign(latest));
-  }
-
   private clearPendingSubmitField(
     existing: CaseData['pendingSubmit'] | undefined,
     stage: WorkflowStageId
@@ -1137,6 +1119,12 @@ export class WorkflowOrchestrator {
       return await this.withBrowserLock(async () => {
         const freshBefore = this.db.getCase(caseId);
         if (!freshBefore) throw new Error(`未找到事项：${caseId}`);
+        if (freshBefore.version !== current.version) {
+          return {
+            caseData: freshBefore,
+            result: { outcome: 'error', message: '排队期间事项已更新，已取消旧计划，请按最新状态重新推进。' },
+          };
+        }
         const prevStageStatus = freshBefore.stageStatus[nextStage];
 
         const runningCase = this.db.patchCase(caseId, (latest) => {
@@ -1154,7 +1142,7 @@ export class WorkflowOrchestrator {
               updatedAt: new Date().toISOString(),
             },
           };
-        });
+        }, { expectedVersion: freshBefore.version });
         this.emit({ type: 'case_updated', caseId });
 
         const settings = this.db.getSettings();
@@ -1227,8 +1215,7 @@ export class WorkflowOrchestrator {
             }
           } else if (
             nextStage === 'procurement' &&
-            runningCase.pendingSubmit?.procurement &&
-            !options?.confirmRecreateAfterVerify
+            runningCase.pendingSubmit?.procurement
           ) {
             // 【保护 1.5（P0-03）：前次采购提交已发 POST（如 HTTP 202/超时未回执）处于待确认态，普通推进严禁再次 POST，必须转只读查证！】
             const pend = runningCase.pendingSubmit.procurement;
@@ -1250,7 +1237,7 @@ export class WorkflowOrchestrator {
               // 来源系统尚未确认生成记录（或查单不可达）：保持 pendingSubmit 锁定，绝不发出第 2 次 POST！
               res = {
                 outcome: 'error',
-                message: `采购前次提交请求（尝试号 ${pend.attemptId}${pend.httpStatus ? `，HTTP ${pend.httpStatus}` : ''}）尚在待确认态，只读查证未明确确认回执（${verifyRes.message}）；已禁止再次提交防重，如核实来源系统确未建单请点击「确认未发后补发」。`,
+                message: `采购前次提交请求（尝试号 ${pend.attemptId}${pend.httpStatus ? `，HTTP ${pend.httpStatus}` : ''}）尚在待确认态，只读查证未明确确认回执（${verifyRes.message}）；已禁止再次提交防重，请等待来源系统明确回执后再核验。`,
                 updatedCase: {
                   ...patch,
                   pendingSubmit: runningCase.pendingSubmit,
@@ -1266,8 +1253,7 @@ export class WorkflowOrchestrator {
             }
           } else if (
             nextStage === 'oa' &&
-            runningCase.pendingSubmit?.oa &&
-            !options?.confirmRecreateAfterVerify
+            runningCase.pendingSubmit?.oa
           ) {
             const pend = runningCase.pendingSubmit.oa;
             const verifyRes = await verifyOaStatusReadOnly(ctx);
@@ -1283,7 +1269,7 @@ export class WorkflowOrchestrator {
             } else {
               res = {
                 outcome: 'error',
-                message: `致远 OA 前次发送请求（尝试号 ${pend.attemptId}）尚在待确认态，只读查证未明确确认回执（${verifyRes.message}）；已禁止重复发送，如确认未发出请点击「确认未发后补发」。`,
+                message: `致远 OA 前次发送请求（尝试号 ${pend.attemptId}）尚在待确认态，只读查证未明确确认回执（${verifyRes.message}）；已禁止重复发送，请等待来源系统明确回执后再核验。`,
                 updatedCase: {
                   ...patch,
                   pendingSubmit: runningCase.pendingSubmit,
@@ -1292,7 +1278,7 @@ export class WorkflowOrchestrator {
             }
           } else if (
             nextStage === 'oa' &&
-            ((prevStageStatus === 'awaiting_approval' && !forceSubmit) || options?.confirmRecreateAfterVerify)
+            (prevStageStatus === 'awaiting_approval' || options?.confirmRecreateAfterVerify)
           ) {
             // 【保护 2：分离只读核验、断点中继与确认补发，查单失败或状态不明时严禁落入补发流程！（P0-01）】
             if (options?.targetStage && !options?.confirmRecreateAfterVerify) {
@@ -1334,6 +1320,7 @@ export class WorkflowOrchestrator {
                 verifyRes.rejected ||
                 verifyRes.withdrawn
               ) {
+                this.db.requireCurrentCase(runningCase);
                 res = await runOaPlaybook(ctx, forceSubmit);
               } else {
                 res = {
@@ -1369,7 +1356,7 @@ export class WorkflowOrchestrator {
             }
           } else if (
             nextStage === 'procurement' &&
-            ((prevStageStatus === 'awaiting_approval' && !forceSubmit) || options?.confirmRecreateAfterVerify)
+            (prevStageStatus === 'awaiting_approval' || options?.confirmRecreateAfterVerify)
           ) {
             if (options?.targetStage && !options?.confirmRecreateAfterVerify) {
               const verifyRes = await verifyProcurementStatusReadOnly(ctx);
@@ -1424,6 +1411,7 @@ export class WorkflowOrchestrator {
                 verifyRes.procurementStatus === 'draft' ||
                 verifyRes.procurementStatus === 'preparing'
               ) {
+                this.db.requireCurrentCase(runningCase);
                 res = await runProcurementPlaybook(ctx, forceSubmit);
               } else {
                 res = {
@@ -1479,6 +1467,14 @@ export class WorkflowOrchestrator {
           };
         }
 
+        const latestResult = this.db.getCase(caseId);
+        if (!latestResult) throw new Error('办理期间事项已删除');
+        if (this.db.hasExternalCaseDivergence(ctx.caseData, latestResult)) {
+          return {
+            caseData: latestResult,
+            result: { outcome: 'error', message: '办理期间事项已更新，已丢弃过期结果，请先只读核验。' },
+          };
+        }
         const saved = this.db.patchCase(caseId, (latest) => {
           const patch: Partial<CaseData> = { ...(res.updatedCase || {}) };
           const nextStageStatus = { ...latest.stageStatus, ...(patch.stageStatus || {}) };
@@ -1534,7 +1530,7 @@ export class WorkflowOrchestrator {
 
           patch.stageStatus = nextStageStatus;
           return patch;
-        });
+        }, { expectedVersion: latestResult.version });
 
         if (res.outcome === 'error') {
           this.db.appendLog({
@@ -1608,7 +1604,7 @@ export class WorkflowOrchestrator {
             if (waitingStage === 'oa') {
               const res = await pollOaApprovalAndExport(ctx);
               const latestNow = this.db.getCase(fresh.id);
-              if (!latestNow || this.hasExternalCaseDivergence(baseCase, latestNow)) {
+              if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow)) {
                 const msg = `巡检期间事项已更新（v${baseCase.version ?? 1} → v${latestNow?.version ?? '?'}），已丢弃过期巡检结果防止覆盖新版数据`;
                 summaries.push(`${fresh.shortName || fresh.projectName}：${msg}`);
                 this.db.appendLog({ caseId: fresh.id, stage: 'oa', level: 'warn', track: 'script', message: msg });
@@ -1692,7 +1688,7 @@ export class WorkflowOrchestrator {
             } else if (waitingStage === 'procurement') {
               const res = await pollProcurementApprovalAndExport(ctx);
               const latestNow = this.db.getCase(fresh.id);
-              if (!latestNow || this.hasExternalCaseDivergence(baseCase, latestNow)) {
+              if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow)) {
                 const msg = `巡检期间事项已更新（v${baseCase.version ?? 1} → v${latestNow?.version ?? '?'}），已丢弃过期巡检结果防止覆盖新版数据`;
                 summaries.push(`${fresh.shortName || fresh.projectName}：${msg}`);
                 this.db.appendLog({ caseId: fresh.id, stage: 'procurement', level: 'warn', track: 'script', message: msg });
@@ -1837,7 +1833,7 @@ export class WorkflowOrchestrator {
         if (stage === 'oa') {
           const res = await verifyOaStatusReadOnly(ctx);
           const latestNow = this.db.getCase(caseId);
-          if (!latestNow || this.hasExternalCaseDivergence(baseCase, latestNow) || (latestNow.version ?? 1) !== baseVersion) {
+          if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow) || (latestNow.version ?? 1) !== baseVersion) {
             const conflictMsg = `只读查单期间事项已更新（v${baseVersion} → v${latestNow?.version ?? '?'}），已丢弃过期查询结果防止覆盖新版业务字段，请重新核验`;
             this.db.appendLog({ caseId, stage: 'oa', level: 'warn', track: 'script', message: conflictMsg });
             return {
@@ -1852,6 +1848,10 @@ export class WorkflowOrchestrator {
             caseId,
             (latest) => {
               const patch = this.buildOaPollCasePatch(latest, res, 'readonly_verify', attemptId);
+              if (latest.pendingSubmit?.oa && res.foundInSent && !res.rejected && !res.withdrawn) {
+                patch.stageStatus = { ...latest.stageStatus, oa: 'awaiting_approval' };
+                patch.pendingInteraction = null;
+              }
               if (res.rejected || res.withdrawn) {
                 patch.stageStatus = { ...latest.stageStatus, oa: 'error' };
               }
@@ -1886,7 +1886,7 @@ export class WorkflowOrchestrator {
         } else {
           const res = await verifyProcurementStatusReadOnly(ctx);
           const latestNow = this.db.getCase(caseId);
-          if (!latestNow || this.hasExternalCaseDivergence(baseCase, latestNow) || (latestNow.version ?? 1) !== baseVersion) {
+          if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow) || (latestNow.version ?? 1) !== baseVersion) {
             const conflictMsg = `只读查单期间事项已更新（v${baseVersion} → v${latestNow?.version ?? '?'}），已丢弃过期查询结果防止覆盖新版追踪号或状态，请重新核验`;
             this.db.appendLog({ caseId, stage: 'procurement', level: 'warn', track: 'script', message: conflictMsg });
             return {
@@ -1901,7 +1901,12 @@ export class WorkflowOrchestrator {
             caseId,
             (latest) => {
               const patch = this.buildProcurementPollCasePatch(latest, res, 'readonly_verify', attemptId);
-              if (
+              if (res.procurementStatus === 'in_review' || res.procurementStatus === 'approved') {
+                if (latest.stageStatus.procurement !== 'done' && latest.stageStatus.procurement !== 'skipped') {
+                  patch.stageStatus = { ...latest.stageStatus, procurement: 'awaiting_approval' };
+                  if (latest.pendingInteraction?.stage === 'procurement') patch.pendingInteraction = null;
+                }
+              } else if (
                 res.rejected ||
                 res.withdrawn ||
                 res.procurementStatus === 'draft' ||
@@ -1989,7 +1994,7 @@ export class WorkflowOrchestrator {
         if (stage === 'oa') {
           const res = await reexportOaPdfReadOnly(ctx);
           const latestNow = this.db.getCase(caseId);
-          if (!latestNow || this.hasExternalCaseDivergence(baseCase, latestNow)) {
+          if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow)) {
             const msg = `重抓期间事项已变更（v${baseCase.version ?? 1} → v${latestNow?.version ?? '?'}），已丢弃过期回写防止覆盖新版数据`;
             this.db.appendLog({ caseId, stage: 'oa', level: 'warn', track: 'script', message: msg });
             return { ok: false, message: msg };
@@ -2035,7 +2040,7 @@ export class WorkflowOrchestrator {
         } else {
           const res = await reexportProcurementPdfReadOnly(ctx);
           const latestNow = this.db.getCase(caseId);
-          if (!latestNow || this.hasExternalCaseDivergence(baseCase, latestNow)) {
+          if (!latestNow || this.db.hasExternalCaseDivergence(baseCase, latestNow)) {
             const msg = `重抓期间事项已变更（v${baseCase.version ?? 1} → v${latestNow?.version ?? '?'}），已丢弃过期回写防止覆盖新版数据`;
             this.db.appendLog({ caseId, stage: 'procurement', level: 'warn', track: 'script', message: msg });
             return { ok: false, message: msg };

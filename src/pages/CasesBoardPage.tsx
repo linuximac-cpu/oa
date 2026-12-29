@@ -461,7 +461,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                         Boolean(onReexportPdf) &&
                         (stageId === 'oa' || stageId === 'procurement') &&
                         (st === 'done' || oaArchiveFailed || procArchiveFailed);
-                      const recreateKey = `${detail.caseData.id}:${stageId}`;
+                      const recreateKey = `${detail.caseData.id}:${stageId}:${detail.caseData.version}`;
 
                       const isClickable =
                         st === 'error' ||

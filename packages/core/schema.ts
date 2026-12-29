@@ -540,6 +540,7 @@ export interface AssetCompletedItemRecord {
 }
 
 export interface PendingSubmitRecord {
+  caseVersion?: number;
   attemptId: string;
   submittedAt: string;
   businessKey?: string;

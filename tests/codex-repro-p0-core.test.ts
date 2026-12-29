@@ -430,10 +430,11 @@ describe('Codex v2 二轮复审核心红线回归（Batch 1：P0-01 / P0-02 / P0
         stageStatus: { oa: 'skipped', procurement: 'done', asset: 'done', acceptance: 'done', finance: 'pending' },
       });
       await page.setContent(
-        '<h1>日常报销 YB202612290001</h1><div>发票号码<input placeholder="发票号码"><input placeholder="开票日期"></div><button type="button" onclick="location.hash=\'help\'">正式提交</button>'
+        '<h1>日常报销 YB202612290001</h1><p>26352000000112233445 查验通过 已绑定</p><div>发票号码<input placeholder="发票号码"><input placeholder="开票日期"></div><button type="button" onclick="location.hash=\'help\'">正式提交</button>'
       );
       const finRes = await env.orch.advanceCase(finCase.id, { forceSubmitCurrentStage: true });
       expect(posts).toEqual([]);
+      expect(page.url()).toContain('#help');
       expect(finRes.result.outcome).toBe('error');
       expect(finRes.caseData.stageStatus.finance).toBe('error');
       expect(finRes.caseData.stageVerification?.finance?.verified).not.toBe(true);
@@ -539,7 +540,7 @@ describe('Codex v2 二轮复审核心红线回归（Batch 1：P0-01 / P0-02 / P0
       // 第 3 次（恢复真实 PDF 导出，页面呈现单号 DD2026122901 凭证）：仅补抓 PDF 完成归档，POST 仍为 1！
       env.session.exportVerifiedPdf = origExport;
       await page.setContent(
-        '<h1>低值耐用品入库单</h1><p>资产名称：实训打印硒鼓</p><p>入库单号：DD2026122901</p><p>金额：600元</p>'
+        '<h1>低值耐用品入库单</h1><p>资产名称：实训打印硒鼓</p><p>入库单号：DD2026122901</p><p>数量：2</p><p>金额：600元</p>'
       );
       const ar3 = await env.orch.advanceCase(assetSplitCase.id, { forceSubmitCurrentStage: true });
       expect(posts.filter((p) => p === '/api/asset-entry')).toHaveLength(1);
@@ -556,4 +557,245 @@ describe('Codex v2 二轮复审核心红线回归（Batch 1：P0-01 / P0-02 / P0
       await env.cleanup();
     }
   }, 60000);
+});
+
+describe('Batch 1 扩大边界复现', () => {
+  const waiting: CaseData['stageStatus'] = {
+    oa: 'skipped', procurement: 'awaiting_approval', asset: 'pending', acceptance: 'pending', finance: 'pending',
+  };
+
+  it('P0-03 其他实例追加日志、排队中修改、手动推进迟到回写均保留新版本', async () => {
+    const env = createReproEnv('oa-race-');
+    const { db, make, orch, session } = env;
+    try {
+      const first = make();
+      const second = new LocalDb(env.tmp);
+      const saved = db.patchCase(first.id, {
+        oaCurrentApprover: '新节点',
+        pendingSubmit: { procurement: { attemptId: 'A', reason: '202', submittedAt: new Date().toISOString() } },
+      });
+      second.appendLog({ caseId: first.id, stage: 'procurement', level: 'info', track: 'script', message: '追加日志' });
+      expect(new LocalDb(env.tmp).getCase(first.id)).toEqual(saved);
+
+      const page = await (await session.ensureBrowser()).newPage();
+      await page.setContent('<table><tr><td>教学仪器采购甲项目</td><td>202609000001</td><td>已驳回</td></tr></table>');
+      const active = make({ procurementTrackingNo: '202609000001', stageStatus: waiting });
+      const queued = make();
+      let enter!: () => void, release!: () => void, opens = 0;
+      const started = new Promise<void>((r) => { enter = r; });
+      const gate = new Promise<void>((r) => { release = r; });
+      session.openSystem = async () => {
+        opens++;
+        enter();
+        await gate;
+        return { ok: true, message: 'ok', page };
+      };
+      const run = orch.advanceCase(active.id, { targetStage: 'procurement' });
+      await started;
+      const next = orch.advanceCase(queued.id);
+      const done = db.patchCase(queued.id, {
+        stageStatus: { ...waiting, procurement: 'done', asset: 'done', acceptance: 'done', finance: 'done' },
+      });
+      const edited = db.patchCase(active.id, { procurementTrackingNo: '202609000003', procurementStatus: 'in_review' });
+      release();
+      await Promise.all([run, next]);
+      expect(db.getCase(active.id)).toEqual(edited);
+      expect(db.getCase(queued.id)).toEqual(done);
+      expect(opens).toBe(1);
+    } finally { await env.cleanup(); }
+  }, 60000);
+
+  it('P0-01/02 只读不点击表单提交钮，手动办理不接管只在备注引用甲单的异号待办', async () => {
+    const env = createReproEnv('oa-entry-');
+    const { make, session, orch, db } = env;
+    try {
+      const browser = await session.ensureBrowser();
+      const home = await browser.newPage();
+      const posts: string[] = [];
+      let clicks = 0;
+      await browser.exposeFunction('clicked', () => { clicks++; });
+      await browser.route('**/*', async (route) => {
+        if (route.request().method() === 'POST') posts.push(route.request().url());
+        await route.fulfill({ contentType: 'text/html;charset=utf-8', body: 'ok' });
+      });
+      await home.goto('http://audit.local/seeyon/main.do');
+      await home.setContent('<h2>我的工作</h2><form method="post" action="/send-oa"><button type="submit" onclick="clicked()">已发事项</button></form>');
+      const oa = make({
+        isOwnDeptFunding: false, oaTitle: '关于教学仪器采购甲项目的请示', oaSummaryId: '111111',
+        oaAffairId: '111100', oaAddSignDone: true, oaSentConfirmed: true,
+        stageStatus: { ...waiting, oa: 'error', procurement: 'pending' },
+      });
+      expect((await orch.verifyCaseStageReadOnly(oa.id, 'oa')).state).toBe('unknown');
+      const todo = await browser.newPage();
+      await todo.goto('http://audit.local/collaboration.do?method=summary&affairId=222200');
+      await todo.setContent('<h1>关于教学仪器采购乙项目的请示</h1><p>备注：参考教学仪器采购甲项目</p>' +
+        '<button onclick="clicked();fetch(\'/submit-b\',{method:\'POST\'})">提交</button>');
+      await orch.advanceCase(oa.id, { targetStage: 'oa' });
+      expect(clicks).toBe(0);
+      expect(posts).toEqual([]);
+      expect(db.getCase(oa.id)).toMatchObject({ oaSummaryId: '111111', oaAffairId: '111100' });
+    } finally { await env.cleanup(); }
+  }, 60000);
+
+  it('P0-01/02/03 关联单号不抢主键，重复行拒绝，组合按钮零点击，旧表和迟到 PDF 零归档', async () => {
+    const env = createReproEnv('oa-print-');
+    const { make, db, session, orch } = env;
+    try {
+      const browser = await session.ensureBrowser(), page = await browser.newPage();
+      const c = make({ procurementTrackingNo: '202609000001', stageStatus: waiting });
+      let clicks = 0, posts = 0, printing = 0;
+      await browser.exposeFunction('clicked', () => { clicks++; });
+      await browser.route('**/*', async (route) => {
+        if (route.request().method() === 'POST') posts++;
+        if (route.request().url().endsWith('/print') && ++printing === 2) {
+          db.patchCase(c.id, { procurementTrackingNo: '202609000003', procurementStatus: 'in_review' });
+        }
+        await route.fulfill({ contentType: 'text/html;charset=utf-8',
+          body: '<h1>采购申请表</h1><p>教学仪器采购甲项目</p>' + (printing === 2 ? '追踪号 202609000001' : '2022年旧表单') });
+      });
+      await page.goto('http://audit.local/procurement');
+      session.openSystem = async () => ({ ok: true, message: 'ok', page });
+      for (const html of ['<h2>加载失败，请刷新</h2>', '<table><tr><td>欢迎</td></tr></table>']) {
+        await page.setContent(html);
+        expect((await pb.verifyProcurementStatusReadOnly(env.ctx(make()))).procurementStatus).toBe('unknown');
+      }
+      const header = '<table><thead><tr><th>关联单号</th><th>追踪号</th><th>项目</th><th>状态</th></tr></thead>';
+      const row = '<tr><td>202609000003</td><td>202609000001</td><td>甲项目</td><td>已驳回</td></tr>';
+      await page.setContent(header + '<tr><td>202609000001</td><td>202609000002</td><td>乙项目</td><td>已通过</td></tr>' + row + '</table>');
+      expect((await pb.verifyProcurementStatusReadOnly(env.ctx(c))).rejected).toBe(true);
+      await page.setContent(header + row.replace('已驳回', '已通过') + row + '</table>');
+      expect((await pb.verifyProcurementStatusReadOnly(env.ctx(c))).ambiguous).toBe(true);
+      for (const label of ['提交并打印', '打印', '打印']) {
+        const action = label === '打印' ? "window.open('/print')" : "fetch('/submit-print',{method:'POST'})";
+        await page.setContent(header + '<tr><td></td><td>202609000001</td><td>教学仪器采购甲项目</td><td>已通过</td>' +
+          '<td><button onclick="clicked();' + action + '">' + label + '</button></td></tr></table>');
+        expect((await orch.reexportStagePdf(c.id, 'procurement')).ok).toBe(false);
+        expect(posts).toBe(0);
+        expect(clicks).toBe(printing);
+        expect(db.listAttachments(c.id)).toEqual([]);
+      }
+      expect(printing).toBe(2);
+      expect(db.getCase(c.id)?.procurementTrackingNo).toBe('202609000003');
+      expect(fs.readdirSync(path.join(env.tmp, 'archive'), { recursive: true }).some((f) => String(f).endsWith('.pdf'))).toBe(false);
+    } finally { await env.cleanup(); }
+  }, 90000);
+
+  it('P0-01/03 HTTP 202、确认补发遇到错误页、查实在审后再推进均至多写一次', async () => {
+    const env = createReproEnv('oa-202-');
+    const { make, orch, db, session } = env;
+    try {
+      const browser = await session.ensureBrowser();
+      const form = await browser.newPage(), lookup = await browser.newPage();
+      let posts = 0, clicks = 0;
+      await browser.exposeFunction('clicked', () => { clicks++; });
+      await browser.route('**/*', async (route) => {
+        if (route.request().method() === 'POST') {
+          posts++;
+          return route.fulfill({ status: 202, body: posts === 1 ? '{"code":202,"message":"accepted"}' : 'accepted' });
+        }
+        await route.fulfill({ contentType: 'text/html;charset=utf-8', body:
+          '<h1>采购申请</h1><form><input placeholder="项目名称"><input placeholder="经费来源"><input placeholder="申购理由">' +
+          '<input placeholder="供应商"><input placeholder="项目用途"><input type="file" name="导入Excel">' +
+          '<button type="button" onclick="clicked();fetch(\'/submit\',{method:\'POST\'})">提交申请</button></form>' });
+      });
+      await form.goto('http://audit.local/procurement');
+      session.openSystem = async () => ({ ok: true, message: 'ok', page: lookup });
+      await lookup.setContent('<h2>加载失败，请刷新</h2>');
+      const a = make();
+      const first = await orch.advanceCase(a.id);
+      expect(first.caseData.pendingSubmit?.procurement?.httpStatus).toBe(202);
+      await orch.advanceCase(a.id);
+      expect([clicks, posts]).toEqual([1, 1]);
+      const b = make();
+      await orch.advanceCase(b.id);
+      await orch.advanceCase(b.id, { targetStage: 'procurement', confirmRecreateAfterVerify: true });
+      expect(db.getCase(b.id)?.pendingSubmit?.procurement).toBeTruthy();
+      expect([clicks, posts]).toEqual([2, 2]);
+      await lookup.setContent('<h2>我的采购项目</h2><table><tr><td>教学仪器采购甲项目</td><td>202609000001</td><td>审核中</td></tr></table>');
+      const read = await orch.verifyCaseStageReadOnly(b.id, 'procurement');
+      expect(read.state).toBe('in_review');
+      expect(read.caseData?.pendingSubmit?.procurement).toBeUndefined();
+      expect(read.caseData?.stageStatus.procurement).toBe('awaiting_approval');
+      await orch.advanceCase(b.id);
+      expect([clicks, posts]).toEqual([2, 2]);
+    } finally { await env.cleanup(); }
+  }, 90000);
+
+  it('P0-03 写请求发出后视觉重试只能查证', async () => {
+    const env = createReproEnv('oa-visual-');
+    try {
+      const browser = await env.session.ensureBrowser();
+      const page = await browser.newPage();
+      let posts = 0;
+      await browser.route('**/*', async (route) => {
+        if (route.request().method() === 'POST') posts++;
+        await route.fulfill({ contentType: 'text/html', body: 'ok' });
+      });
+      await page.goto('http://audit.local/oa');
+      await page.setContent('<button onclick="fetch(\'/write\',{method:\'POST\'})">提交</button>');
+      env.db.updateSettings({ visualRescueEnabled: true });
+      env.qwen.isConfigured = () => true;
+      env.qwen.planNextVisualUiAction = async ({ elements }) => ({
+        usedLlm: true, status: 'act', observation: '尝试提交', reasoning: '验证重复写入',
+        actions: [{ action: 'click', markId: elements[0].markId, purpose: '提交' }],
+      });
+      const result = await env.agent.rescueOrReplayUi({
+        page, system: 'oa', intentKey: 'oa.todo_submit', intentLabel: '提交', goalDescription: '提交',
+        failureContext: '未收到回执', maxTurns: 2, verifySuccess: async () => false,
+      });
+      expect(result.ok).toBe(false);
+      expect(posts).toBe(1);
+    } finally { await env.cleanup(); }
+  }, 60000);
+
+  it('P0-07 财务仅保存草稿、旧验收通知、其他资产编号和历史占位断点不能完成', async () => {
+    const env = createReproEnv('oa-receipts-');
+    const { db, make, orch, session } = env;
+    try {
+      const browser = await session.ensureBrowser(), page = await browser.newPage();
+      const posts: string[] = [];
+      await browser.route('**/*', async (route) => {
+        const url = new URL(route.request().url());
+        if (route.request().method() === 'POST') posts.push(url.pathname);
+        await route.fulfill({ status: 200, contentType: 'text/html;charset=utf-8', body: url.pathname === '/notice'
+          ? '<h2>采购办结通知书</h2><p>教学仪器采购甲项目 2022年 历史办结材料</p>' : 'ok' });
+      });
+      const data = {
+        invoices: [{ id: 'inv', invoiceNumber: '26352000000112233445', issueDate: '2026-12-28', totalAmount: 600, sellerName: '甲公司' }],
+        items: [{ id: 'it_1', name: '实训打印硒鼓', itemKind: 'goods' as const, goodsSubType: 'general' as const,
+          unitPrice: 300, quantity: 2, unit: '个', brand: '惠普', spec: 'A', techParams: '', acceptanceResult: '合格' as const }],
+      };
+      const stageStatus: CaseData['stageStatus'] = { ...waiting, procurement: 'done', asset: 'done', acceptance: 'done' };
+      const run = async (c: CaseData, stage: 'asset' | 'acceptance' | 'finance') => {
+        const res = await orch.advanceCase(c.id, { forceSubmitCurrentStage: true });
+        expect(res.result.outcome).toBe('error');
+        expect(res.caseData.stageStatus[stage]).toBe('error');
+        expect(res.caseData.stageVerification?.[stage]?.verified).not.toBe(true);
+        expect(db.listAttachments(c.id)).toEqual([]);
+      };
+      await page.goto('http://audit.local/finance');
+      await page.setContent('<h1>日常报销 YB202612290001</h1><p>26352000000112233445 查验通过 已绑定</p>' +
+        '<div>发票号码<input placeholder="发票号码"><input placeholder="开票日期"></div>' +
+        '<button onclick="fetch(\'/api/save-draft\',{method:\'POST\'})">正式提交</button>');
+      await run(make({ ...data, stageStatus }), 'finance');
+      expect(posts).toEqual(['/api/save-draft']);
+      posts.length = 0;
+      await page.goto('http://audit.local/accept');
+      await page.setContent('<h2>采购验收入库</h2><label for="d">验收时间</label><input id="d">' +
+        '<button onclick="const a=document.createElement(\'a\');a.href=\'/notice\';a.target=\'_blank\';a.textContent=\'打印办结通知书\';document.body.append(a)">提交验收</button>');
+      await run(make({ ...data, procurementTrackingNo: '202609000001', stageStatus: { ...stageStatus, acceptance: 'pending' } }), 'acceptance');
+      await page.goto('http://audit.local/asset');
+      const form = '<h1>低值耐用品登记</h1><table>' + ['台件','资产名称','单价','金额','发票号']
+        .map((t) => '<tr><td>' + t + '</td><td><input></td></tr>').join('') + '</table>';
+      await page.setContent(form + '<button onclick="document.body.innerHTML=\'历史资产入库单 乙单 桌椅 金额999元 DD2026130001\'">提交入库</button>');
+      const asset = { ...data, stageStatus: { ...stageStatus, asset: 'pending' as const } };
+      const c = make(asset);
+      await run(c, 'asset');
+      expect(db.getCase(c.id)?.assetEntryNos).toEqual([]);
+      await page.setContent(form);
+      await run(make({ ...asset, assetCompletedItems: [{ itemKey: 'it_1', itemName: '实训打印硒鼓', bucket: 'low_value',
+        entryNo: 'ITEM_1', amount: 600, verifiedAt: new Date().toISOString() }] }), 'asset');
+      expect(posts).toEqual([]);
+    } finally { await env.cleanup(); }
+  }, 90000);
 });

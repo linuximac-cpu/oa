@@ -460,12 +460,12 @@ export class PageAgent {
   async clickByTexts(
     page: Page,
     texts: string[],
-    options?: { exactOnly?: boolean; interactiveOnly?: boolean }
+    options?: { exactOnly?: boolean; interactiveOnly?: boolean; readOnly?: boolean }
   ): Promise<boolean> {
     for (const frame of this.getActiveFrames(page)) {
       const clicked = await frame
         .evaluate(
-          ({ candidates, exactOnly, interactiveOnly }) => {
+          ({ candidates, exactOnly, interactiveOnly, readOnly }) => {
             const isVis = (el: HTMLElement) => {
               const r = el.getBoundingClientRect();
               const st = getComputedStyle(el);
@@ -483,6 +483,13 @@ export class PageAgent {
             };
             const nonActionNounSuffix = /(时间|日期|状态|数量|记录|列表|历史|条件|总额|金额|编码|编号|名称|人|部门)$/;
 
+            const safeNavigation = (el: HTMLElement) => {
+              const control = el.closest<HTMLElement>('button, input, a, [role="button"]') || el;
+              if ((control instanceof HTMLButtonElement || control instanceof HTMLInputElement) &&
+                  control.type === 'submit' && control.form) return false;
+              const label = (control.innerText || (control as HTMLInputElement).value || '').replace(/\s+/g, '');
+              return candidates.some((t) => label === t.replace(/\s+/g, ''));
+            };
             const els = Array.from(
               document.querySelectorAll<HTMLElement>(
                 'button, input[type="button"], input[type="submit"], a, [role="button"], .el-button, .ant-btn, span, li, div[onclick]'
@@ -492,6 +499,7 @@ export class PageAgent {
                 isVis(el) &&
                 !(el as HTMLButtonElement).disabled &&
                 !isInTableHeader(el) &&
+                (!readOnly || safeNavigation(el)) &&
                 (!interactiveOnly || isStrongInteractive(el))
             );
 
@@ -538,6 +546,7 @@ export class PageAgent {
             candidates: texts,
             exactOnly: Boolean(options?.exactOnly),
             interactiveOnly: Boolean(options?.interactiveOnly),
+            readOnly: Boolean(options?.readOnly),
           }
         )
         .catch(() => false);

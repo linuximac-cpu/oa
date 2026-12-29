@@ -130,6 +130,7 @@ export class ArchiveManager {
       status?: AttachmentMeta['status'];
       note?: string;
       replaceExistingOfKind?: boolean;
+      guardCaseVersion?: boolean;
     }
   ): Promise<AttachmentMeta> {
     const nodeBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
@@ -141,6 +142,7 @@ export class ArchiveManager {
       throw new Error(secCheck.reason || '安全拦截：禁止归档包含敏感密钥或 API Key 的文件');
     }
 
+    if (extra?.guardCaseVersion) this.db.requireCurrentCase(caseData);
     const dir = this.ensureCaseArchiveDir(caseData);
     const { fileName } = getStandardAttachmentName(kind, caseData.shortName || caseData.projectName, extra);
     const targetPath = path.join(dir, fileName);
@@ -159,6 +161,7 @@ export class ArchiveManager {
         throw new Error(`临时文件写入不完整（预期 ${nodeBuf.byteLength} 字节，实际 ${stat.size} 字节）`);
       }
       pageCount = isPdf ? await countPdfPages(Uint8Array.from(nodeBuf).buffer) : 0;
+      if (extra?.guardCaseVersion) this.db.requireCurrentCase(caseData);
       fs.renameSync(tmpPath, targetPath);
     } catch (err) {
       try {

@@ -263,6 +263,7 @@ export class LocalDb {
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
+    this.syncFromDiskIfChanged();
     this.state.settings = {
       ...this.state.settings,
       ...patch,
@@ -282,6 +283,7 @@ export class LocalDb {
   }
 
   updateMemoryProfile(patch: Partial<UserMemoryProfile>): UserMemoryProfile {
+    this.syncFromDiskIfChanged();
     this.state.memoryProfile = {
       ...this.state.memoryProfile,
       ...patch,
@@ -300,6 +302,7 @@ export class LocalDb {
    * 沉淀 OA 各岗位历史常用审批人员及常用经费/供应商（供各环节点击蓝色历史标签直接选填）
    */
   recordOaFlowHistory(flow?: Partial<OaApprovalFlowConfig>, extra?: { fundingSource?: string; supplierName?: string }): UserMemoryProfile {
+    this.syncFromDiskIfChanged();
     const m = this.state.memoryProfile;
     const hist: OaPersonHistory = { ...createDefaultOaHistory(), ...(m.oaHistory || {}) };
     const pushUnique = (arr: string[], vals: string[]) => {
@@ -344,6 +347,7 @@ export class LocalDb {
     bucket: keyof OaPersonHistory | 'fundingSources' | 'supplierNames' | 'reviewers',
     value: string
   ): UserMemoryProfile {
+    this.syncFromDiskIfChanged();
     const m = this.state.memoryProfile;
     const hist: OaPersonHistory = { ...createDefaultOaHistory(), ...(m.oaHistory || {}) };
     if (bucket === 'fundingSources') {
@@ -372,6 +376,7 @@ export class LocalDb {
     supplier?: { name: string; contact?: string; phone?: string; address?: string; bankName?: string; bankAccount?: string };
     fundingCard?: { accountNo: string; fundName: string; department: string; owner: string; isOwnDept?: boolean };
   }): UserMemoryProfile {
+    this.syncFromDiskIfChanged();
     const m = this.state.memoryProfile;
     let dirty = false;
 
@@ -443,6 +448,32 @@ export class LocalDb {
   }
 
   // ---- Cases ----
+  /**
+   * 比较外部并发修改（P0-03）：若在异步浏览器操作期间数据库发生外部变更（如新版追踪号/状态/标题/人工编辑），
+   * 仅豁免 archiveDirPath 首次由内部 ensureCaseArchiveDir 初始化所带来的单次增版，其余任何字段或版本偏离均视为冲突并丢弃过期回写！
+   */
+  hasExternalCaseDivergence(base: CaseData, latest: CaseData): boolean {
+    const baseVer = base.version ?? 1;
+    const latestVer = latest.version ?? 1;
+    if (latestVer === baseVer) return false;
+    if (base.archiveDirPath || !latest.archiveDirPath || latestVer !== baseVer + 1) return true;
+    const stripBenign = (c: CaseData) => ({
+      ...c,
+      version: 0,
+      updatedAt: '',
+      archiveDirPath: '',
+    });
+    return JSON.stringify(stripBenign(base)) !== JSON.stringify(stripBenign(latest));
+  }
+
+  requireCurrentCase(base: CaseData): CaseData {
+    const latest = this.getCase(base.id);
+    if (!latest || this.hasExternalCaseDivergence(base, latest)) {
+      throw new Error('STALE_CASE_VERSION: 办理期间事项已更新，已中止过期操作，请重新核验');
+    }
+    return latest;
+  }
+
   listCases(): CaseData[] {
     this.syncFromDiskIfChanged();
     return structuredClone(
@@ -567,6 +598,7 @@ export class LocalDb {
   }
 
   upsertLearnedRule(rule: LearnedBusinessRule): LearnedBusinessRule {
+    this.syncFromDiskIfChanged();
     const next = { ...structuredClone(rule), updatedAt: new Date().toISOString() };
     const idx = this.state.learnedRules.findIndex((r) => r.id === next.id);
     if (idx >= 0) {
@@ -579,6 +611,7 @@ export class LocalDb {
   }
 
   deleteLearnedRule(ruleId: string): void {
+    this.syncFromDiskIfChanged();
     this.state.learnedRules = this.state.learnedRules.filter((r) => r.id !== ruleId);
     this.persist();
   }
@@ -592,6 +625,7 @@ export class LocalDb {
   }
 
   recordLearnedMapping(mapping: Omit<LearnedFieldMapping, 'id' | 'hitCount' | 'updatedAt'>): LearnedFieldMapping {
+    this.syncFromDiskIfChanged();
     const now = new Date().toISOString();
     const existing = this.state.learnedMappings.find(
       (m) =>
@@ -622,6 +656,7 @@ export class LocalDb {
   }
 
   deleteLearnedMapping(mappingId: string): void {
+    this.syncFromDiskIfChanged();
     this.state.learnedMappings = this.state.learnedMappings.filter((m) => m.id !== mappingId);
     this.persist();
   }
@@ -642,6 +677,7 @@ export class LocalDb {
   recordLearnedUiAction(
     input: Omit<LearnedUiAction, 'id' | 'hitCount' | 'failCount' | 'enabled' | 'updatedAt'>
   ): LearnedUiAction {
+    this.syncFromDiskIfChanged();
     const now = new Date().toISOString();
     const verificationState =
       input.verificationState ?? (input.source === 'user_teach' ? 'candidate' : 'verified');
@@ -684,6 +720,7 @@ export class LocalDb {
    * 候选经验首次失败或正式经验连续失败 ≥2 次自动降级停用，下次直接唤醒通义千问视觉自愈重新修正！
    */
   markUiActionOutcome(actionId: string, success: boolean): void {
+    this.syncFromDiskIfChanged();
     const item = this.state.learnedUiActions.find((a) => a.id === actionId);
     if (!item) return;
     if (success) {
@@ -702,6 +739,7 @@ export class LocalDb {
   }
 
   toggleLearnedUiAction(actionId: string, enabled: boolean): void {
+    this.syncFromDiskIfChanged();
     const item = this.state.learnedUiActions.find((a) => a.id === actionId);
     if (!item) return;
     item.enabled = enabled;
@@ -711,6 +749,7 @@ export class LocalDb {
   }
 
   deleteLearnedUiAction(actionId: string): void {
+    this.syncFromDiskIfChanged();
     this.state.learnedUiActions = this.state.learnedUiActions.filter((a) => a.id !== actionId);
     this.persist();
   }
@@ -730,6 +769,7 @@ export class LocalDb {
   importRuleBook(
     bundle: RuleBookExportBundle
   ): { addedRules: number; addedMappings: number; addedUiActions: number } {
+    this.syncFromDiskIfChanged();
     let addedRules = 0;
     let addedMappings = 0;
     let addedUiActions = 0;
@@ -777,6 +817,7 @@ export class LocalDb {
 
   // ---- Execution Logs ----
   appendLog(entry: Omit<ExecutionLogEntry, 'id' | 'timestamp'>): ExecutionLogEntry {
+    this.syncFromDiskIfChanged();
     const full: ExecutionLogEntry = {
       ...entry,
       id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,

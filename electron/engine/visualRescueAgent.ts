@@ -713,6 +713,7 @@ export class VisualRescueAgent {
     expectCloseOnSuccess?: boolean;
     requireValidator?: boolean;
     readOnly?: boolean;
+    writeSent?: () => boolean;
     verifySuccess?: (page: Page) => Promise<boolean>;
   }): Promise<{ replayed: boolean; action?: LearnedUiAction; failReason?: string }> {
     if (params.readOnly) {
@@ -750,6 +751,7 @@ export class VisualRescueAgent {
       let failDetail = '';
 
       for (let sIdx = 0; sIdx < recipe.steps.length; sIdx++) {
+        if (params.writeSent?.()) break;
         const step = recipe.steps[sIdx];
         if (params.page.isClosed()) {
           if (params.verifySuccess) {
@@ -897,6 +899,23 @@ export class VisualRescueAgent {
    * 3. 仅当业务验证器（或非写入类意图中新增满足的客观 verifyHint）真实通过后，才允许返回成功并沉淀至站点经验库！
    */
   async rescueOrReplay(req: VisualRescueRequest): Promise<VisualRescueResult> {
+    if (req.readOnly || !(req.requireValidator || isWriteLikeIntent(req.intentKey))) {
+      return this.runRescue(req, () => false);
+    }
+    // 写动作一旦发出，只允许执行原有核验器，禁止后续步骤或下一轮再次点击。
+    let sent = false;
+    const observe = (r: import('playwright-core').Request) => {
+      if (/^(POST|PUT|PATCH|DELETE)$/.test(r.method())) sent = true;
+    };
+    req.page.on('request', observe);
+    try {
+      return await this.runRescue(req, () => sent);
+    } finally {
+      req.page.off('request', observe);
+    }
+  }
+
+  private async runRescue(req: VisualRescueRequest, writeSent: () => boolean): Promise<VisualRescueResult> {
     if (req.readOnly) {
       return {
         ok: false,
@@ -957,6 +976,7 @@ export class VisualRescueAgent {
         expectCloseOnSuccess: req.expectCloseOnSuccess,
         requireValidator: mustHaveValidator,
         readOnly: req.readOnly,
+        writeSent,
         verifySuccess: req.verifySuccess,
       });
       if (replay.replayed) {
@@ -972,6 +992,9 @@ export class VisualRescueAgent {
           stepsExecuted: replay.action?.steps.length || 0,
           observation: '已通过历史沉淀的站点交互经验自动完成并验证',
         };
+      }
+      if (writeSent()) {
+        return { ok: false, via: 'none', usedLlm: false, stepsExecuted: 1, reason: '写请求已发出，请先只读核验' };
       }
       if (replay.failReason) {
         effectiveFailureContext = `${effectiveFailureContext}；历史站点经验回放失效（${replay.failReason}），需重新读屏纠偏`;
@@ -1068,7 +1091,7 @@ export class VisualRescueAgent {
       return { ok: true };
     };
 
-    for (let turn = 0; turn < maxTurns; turn++) {
+    for (let turn = 0; turn < maxTurns && !writeSent(); turn++) {
       if (req.page.isClosed()) {
         const closedCheck = await verifyOutcome({ expectPageClosed: true });
         if (closedCheck.ok && recordedSteps.length > 0) {
@@ -1206,7 +1229,7 @@ export class VisualRescueAgent {
       let anyActOk = false;
 
       for (const cmd of cmds) {
-        if (req.page.isClosed()) break;
+        if (writeSent() || req.page.isClosed()) break;
         if (cmd.action === 'wait') {
           await new Promise((r) => setTimeout(r, 700));
           stepHistory.push(`等待加载（${cmd.purpose}）`);

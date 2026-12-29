@@ -148,7 +148,9 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
             <tr><td>*验收时间</td><td><input id="acc_date" /></td></tr>
             <tr><td>*验收报告</td><td><input id="acc_file" type="file" /></td></tr>
           </table>
-          <button onclick="document.getElementById('acc_done').innerHTML = '<a href=/acc-notice target=_blank>打印办结通知书</a>'">提交验收</button>
+          <button onclick="fetch('/api/accept', {method:'POST'}).then(r=>r.text()).then(receipt=>{
+            document.getElementById('acc_done').innerHTML = receipt + '<a href=/acc-notice target=_blank>打印办结通知书</a>';
+          })">提交验收</button>
           <div id="acc_done"></div>
         </body></html>`);
         return;
@@ -167,9 +169,14 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
         return;
       }
 
+      if (url === '/api/accept' && req.method === 'POST') {
+        res.end('验收成功 202609180001');
+        return;
+      }
+
       if (url === '/proc-print' || url === '/acc-notice') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><html><body><h2>${url === '/proc-print' ? '采购申请表' : '采购办结通知书'}</h2><p>项目：${procSubmittedProject}</p></body></html>`);
+        res.end(`<!doctype html><html><body><h2>${url === '/proc-print' ? '采购申请表' : '采购办结通知书'}</h2><p>项目：${procSubmittedProject}</p><p>追踪号 202609180001</p></body></html>`);
         return;
       }
 
@@ -191,7 +198,8 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
           </table>
           <button onclick="
             fetch('/api/asset-submit', {method:'POST', body: JSON.stringify({name: document.getElementById('a_name').value, contract: document.getElementById('a_contract').value})});
-            document.getElementById('a_no').textContent = '入库单号：DD2026091801';
+            document.getElementById('a_no').textContent = '入库单号：DD2026091801 物资：' + document.getElementById('a_name').value
+              + ' 数量：' + document.getElementById('a_qty').value + ' 金额：' + document.getElementById('a_total').value;
           ">提交入库</button>
           <div id="a_no"></div>
         </body></html>`);
@@ -231,7 +239,14 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
             <div id="dyn_slot"></div>
             <div><label for="f_budget_code">*经费项目预算编码</label><input id="f_budget_code" required /></div>
             <div><label>税票原件</label><input id="f_inv_up" type="file" /></div>
-            <div><label>报销佐证附件</label><input id="f_att_up" type="file" multiple onchange="window._step4Count = this.files.length" /></div>
+            <button onclick="fetch('/api/invoice-bind', {method:'POST',body:document.getElementById('f_invno').value})
+              .then(r=>r.text()).then(t=>document.getElementById('bound').textContent=t)">查验并绑定</button>
+            <div id="bound"></div>
+            <div><label>报销佐证附件</label><input id="f_att_up" type="file" multiple onchange="
+              window._step4Count = this.files.length;
+              fetch('/api/attachments', {method:'POST',body:JSON.stringify(Array.from(this.files,f=>f.name))})
+                .then(r=>r.json()).then(names=>document.getElementById('uploaded').innerText=names.map(n=>'已上传 '+n).join('\\n'))" /></div>
+            <div id="uploaded"></div>
           </div>
           <button onclick="
             fetch('/api/finance-submit', {
@@ -248,6 +263,13 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
         return;
       }
 
+      if (url === '/api/invoice-bind' || url === '/api/attachments') {
+        let body = '';
+        req.on('data', (chunk) => (body += chunk));
+        req.on('end', () => res.end(url === '/api/invoice-bind' ? body + ' 查验通过 已绑定' : body));
+        return;
+      }
+
       if (url === '/api/finance-submit') {
         let body = '';
         req.on('data', (c) => (body += c));
@@ -259,7 +281,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
           financeUnknownFieldValue = parsed.budgetCode || '';
           financeSubmitted = true;
           res.writeHead(200);
-          res.end('ok');
+          res.end('YB2026091800088 报销单已提交');
         });
         return;
       }

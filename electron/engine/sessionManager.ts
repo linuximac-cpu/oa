@@ -1069,19 +1069,21 @@ export class SessionManager {
       allowGlobalReuse?: boolean;
       rowScopeKeys?: string[];
       rowScopeIdHint?: string;
+      readOnly?: boolean;
+      trackingNo?: string;
     }
   ): Promise<Page | null> {
     if (sourcePage.isClosed()) return null;
     const context = sourcePage.context();
     const prePages = new Set(context.pages());
     const preSourceUrl = sourcePage.url();
-    const popupPromise = context.waitForEvent('page', { timeout: timeoutMs }).catch(() => null);
+    const popupPromise = sourcePage.waitForEvent('popup', { timeout: timeoutMs }).catch(() => null);
 
     let clicked = false;
     for (const frame of sourcePage.frames().filter((f) => !f.isDetached())) {
       clicked = await frame
         .evaluate(
-          ({ texts, rowKeys, rowIdHint }) => {
+          ({ texts, rowKeys, rowIdHint, readOnly, trackingNo }) => {
             const isVis = (el: HTMLElement) => {
               const r = el.getBoundingClientRect();
               const st = getComputedStyle(el);
@@ -1123,7 +1125,19 @@ export class SessionManager {
               };
 
               let targetRow: HTMLElement | undefined;
-              if (rowIdHint) {
+              if (trackingNo) {
+                const matches = allRows.filter((r) => {
+                  const cells = Array.from(r.querySelectorAll<HTMLElement>('td, .cell')).filter((c) => !c.querySelector('td, .cell'));
+                  const headers = Array.from(r.closest('table')?.querySelectorAll('thead th, thead td, tr:first-child th') || [],
+                    (h) => (h.textContent || '').normalize('NFKC').replace(/\s+/g, ''));
+                  const idCol = headers.includes('追踪号') ? headers.indexOf('追踪号')
+                    : headers.findIndex((h) => /^(?:申请编号|采购申请编号|项目编号|业务编号|流水号|单号|编号)$/.test(h));
+                  const idCells = headers.length ? [cells[idCol]] : cells;
+                  return idCells.some((c) => c?.innerText.normalize('NFKC').replace(/\s+/g, '').replace(/^(追踪号|申请编号|项目编号|编号|单号):?/, '') === trackingNo);
+                });
+                if (matches.length !== 1) return false;
+                targetRow = matches[0];
+              } else if (rowIdHint) {
                 // 第一优先：按结构化 ID 属性（outerHTML）或独立编号单元格精确命中（严禁被备注列子串抢占！）
                 targetRow = allRows.find((r) => extractRowExplicitIds(r).includes(rowIdHint));
                 if (!targetRow) {
@@ -1178,6 +1192,12 @@ export class SessionManager {
                     (txt.includes(clean) && txt.length <= 160 && rawInner.split('\n').length <= 3) ||
                     (titleAttr.includes(clean) && titleAttr.length <= 160);
                   if (!exactHit && !partialHit) return null;
+                  if (readOnly) {
+                    const control = el.closest<HTMLElement>('button, a, input, [role="button"]') || el;
+                    if ((control instanceof HTMLButtonElement || control instanceof HTMLInputElement) &&
+                        control.type === 'submit' && control.form) return null;
+                    if (!exactHit || /提交|发送|加签|同意|保存|删除|作废/.test(control.innerText.replace(/\s+/g, ''))) return null;
+                  }
                   const isInteractive =
                     /^(A|BUTTON)$/.test(el.tagName) ||
                     el.hasAttribute('onclick') ||
@@ -1206,6 +1226,8 @@ export class SessionManager {
             texts: clickTexts,
             rowKeys: options?.rowScopeKeys || [],
             rowIdHint: options?.rowScopeIdHint || '',
+            readOnly: options?.readOnly,
+            trackingNo: options?.trackingNo,
           }
         )
         .catch(() => false);
@@ -1218,7 +1240,7 @@ export class SessionManager {
     const candidateNewPages: Page[] = [];
     if (newPage && !newPage.isClosed()) candidateNewPages.push(newPage);
     for (const p of context.pages()) {
-      if (!p.isClosed() && !prePages.has(p) && !candidateNewPages.includes(p)) {
+      if (!p.isClosed() && !prePages.has(p) && !candidateNewPages.includes(p) && (await p.opener()) === sourcePage) {
         candidateNewPages.push(p);
       }
     }
