@@ -339,6 +339,9 @@ export class WorkflowOrchestrator {
     if (res.trackingNo) patch.procurementTrackingNo = res.trackingNo;
     if (res.procurementStatus) patch.procurementStatus = res.procurementStatus;
     if (res.procurementArchiveState) patch.procurementArchiveState = res.procurementArchiveState;
+    if (res.confirmedEmpty && latest.stageStatus.procurement === 'awaiting_approval') {
+      patch.stageStatus = { ...latest.stageStatus, procurement: 'pending' };
+    }
 
     if (res.lookupFailed) {
       patch.procurementStatus = 'unknown';
@@ -390,6 +393,7 @@ export class WorkflowOrchestrator {
         evidenceSource: 'procurement_pdf_export_gate',
       });
     } else if (
+      res.confirmedEmpty ||
       res.rejected ||
       res.withdrawn ||
       res.procurementStatus === 'draft' ||
@@ -1362,7 +1366,9 @@ export class WorkflowOrchestrator {
             if (options?.targetStage && !options?.confirmRecreateAfterVerify) {
               const verifyRes = await verifyProcurementStatusReadOnly(ctx);
               const patch = this.buildProcurementPollCasePatch(runningCase, verifyRes, 'readonly_verify', attemptId);
-              if (
+              if (verifyRes.confirmedEmpty) {
+                res = { outcome: 'not_submitted', message: verifyRes.message, updatedCase: patch };
+              } else if (
                 verifyRes.lookupFailed ||
                 verifyRes.rejected ||
                 verifyRes.withdrawn ||
@@ -1424,7 +1430,9 @@ export class WorkflowOrchestrator {
             } else {
               const pollRes = await pollProcurementApprovalAndExport(ctx);
               const patch = this.buildProcurementPollCasePatch(runningCase, pollRes, 'poll', attemptId);
-              if (pollRes.approved) {
+              if (pollRes.confirmedEmpty) {
+                res = { outcome: 'not_submitted', message: pollRes.message, updatedCase: patch };
+              } else if (pollRes.approved) {
                 res = { outcome: 'completed', message: pollRes.message, updatedCase: patch };
               } else if (pollRes.pdfExportFailed) {
                 res = {
@@ -1483,6 +1491,8 @@ export class WorkflowOrchestrator {
           if (res.outcome === 'completed') {
             nextStageStatus[nextStage] = 'done';
             patch.pendingInteraction = null;
+          } else if (res.outcome === 'not_submitted') {
+            nextStageStatus[nextStage] = 'pending';
           } else if (res.outcome === 'submitted_awaiting_approval') {
             nextStageStatus[nextStage] = 'awaiting_approval';
             patch.pendingInteraction = null;
@@ -1701,7 +1711,7 @@ export class WorkflowOrchestrator {
                 fresh.id,
                 (latest) => {
                   const patch = this.buildProcurementPollCasePatch(latest, res, 'poll', attemptId);
-                  const nextStatus = { ...latest.stageStatus };
+                  const nextStatus = { ...latest.stageStatus, ...patch.stageStatus };
                   if (res.approved) {
                     nextStatus.procurement = 'done';
                     patch.pendingInteraction = null;

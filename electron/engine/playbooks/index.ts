@@ -26,6 +26,7 @@ import { ArchiveManager } from '../../store/archiveManager';
 import { LocalDb } from '../../store/localDb';
 import { FieldFillLog, PageAgent } from '../pageAgent';
 import { SessionManager } from '../sessionManager';
+import { queryMyProjects } from './procurementLookup';
 
 export interface PlaybookContext {
   db: LocalDb;
@@ -45,6 +46,7 @@ export interface PlaybookContext {
 export interface PlaybookStageResult {
   outcome:
     | 'submitted_awaiting_approval'
+    | 'not_submitted'
     | 'completed'
     | 'needs_submit_confirm'
     | 'needs_input'
@@ -809,8 +811,8 @@ async function inspectOaSentList(
               const hitKeys = matchKeys.filter((k) => compactTxt.includes(k));
               const rawHtml = `${r.outerHTML || ''} ${r.innerHTML || ''}`;
               const affairMatch =
-                rawHtml.match(/affairId=([-\d]+)/i) ||
-                rawHtml.match(/data-affair-id=["']([-\d]+)["']/i);
+                rawHtml.match(/affairId=(-?\d+)/i) ||
+                rawHtml.match(/data-affair-id=["'](-?\d+)["']/i);
               const summaryMatch =
                 rawHtml.match(/summaryId=([-\d]+)/i) ||
                 rawHtml.match(/data-summary-id=["']([-\d]+)["']/i);
@@ -2164,9 +2166,9 @@ function buildOaBodySnippets(caseData: CaseData): string[] {
 }
 
 /**
- * 在致远 OA「已发事项」已确认「已结束」后，严格按本单身份安全打开完结单并执行两次打印与 PDF 内容核验：
+ * 在致远 OA「已发事项」已确认「已结束」后，严格按本单身份安全打开完结单并执行打印与 PDF 内容核验：
  * 1. 强身份绑定：绝不盲目复用无关已开打印窗口（D1 拦截）；只在「已发事项」命中本单行内点击打开详情/打印页；
- * 2. 无论新开、同页跳转还是复用，均强制检测并执行致远打印设置弹窗或 `printForm.jsp` 工具栏 3 项精确勾选（正文、原协同意见、处理人意见区）+ 清除额外勾选 + 回读核验 + 第二次「打印」触发校验（D2/D3）；
+ * 2. 无论新开、同页跳转还是复用，均强制检测并执行致远打印设置弹窗或 `printForm.jsp` 工具栏 3 项精确勾选（正文、原协同意见、处理人意见区）+ 清除额外勾选 + 回读核验 + 第二次「打印」触发校验或同源新窗 CDP 直出（D2/D3）；
  * 3. 经 `exportVerifiedPdf`（全页 + Unicode NFKC + 标题/正文/两类意见区核验 + 禁列表页/遮罩）通过后原子替换归档，失败时旧文件 SHA-256 100% 保持原样！
  */
 export async function exportOaFinishedPdf(
@@ -2195,7 +2197,15 @@ export async function exportOaFinishedPdf(
   if (affairId || ctx.caseData.oaAffairId) rejectConflicts.affairId = affairId || ctx.caseData.oaAffairId!;
   const conflictParamArg = Object.keys(rejectConflicts).length > 0 ? rejectConflicts : undefined;
 
+  const title = ctx.caseData.oaTitle || ctx.caseData.projectName;
   const targetRowIdHint = summaryId || affairId || ctx.caseData.oaSummaryId || ctx.caseData.oaAffairId || '';
+  // 只有本次从已发详情触发的同源新窗，才可在 URL 没有单号时直接使用 CDP。
+  const isUnnumberedForm = (page: Page) => {
+    const url = new URL(page.url());
+    return /\/seeyon\/common\/print\/printForm\.jsp$/i.test(url.pathname) &&
+      !/[?&#](?:affairId|summaryId)=/i.test(url.href);
+  };
+  let freshForm: { parent: Page; parentUrl: string; popup: Page; url: string } | undefined;
 
   let detailPage: Page | null = null;
   let printPage: Page | null = null;
@@ -2213,7 +2223,7 @@ export async function exportOaFinishedPdf(
     excludeContentPatterns: [/我的采购项目.*发起采购申请/, /已发事项.*当前待办人.*发起时间/],
     contentKeywords: ['校内请示报告文件传阅单', '请示', ...titleRequiredGroup],
   });
-  if (existingPrintPage && !existingPrintPage.isClosed()) {
+  if (existingPrintPage && !existingPrintPage.isClosed() && !isUnnumberedForm(existingPrintPage)) {
     printPage = existingPrintPage;
   }
 
@@ -2235,6 +2245,7 @@ export async function exportOaFinishedPdf(
         allowGlobalReuse: false,
         readOnly: true,
         rowScopeIdHint: targetRowIdHint || undefined,
+        rowScopeAffairId: rejectConflicts.affairId,
         rowScopeKeys: titleRequiredGroup,
       }
     );
@@ -2258,11 +2269,14 @@ export async function exportOaFinishedPdf(
     });
     if (!detailReady.ready && detailReady.hasLoadingMask) {
       ctx.log('warn', 'script', `致远 OA 详情页加载较慢（${detailReady.reason}），继续等待遮罩消散后再触发打印...`);
-      await safeSleep(2000);
+      const retry = await ctx.session.waitForPageReadyForPdf(detailPage, {
+        expectedKeywords: titleRequiredGroup, minTextLength: 8, timeoutMs: 2000,
+      });
+      if (retry.hasLoadingMask) return { ok: false, reason: '详情页仍在加载，已停止打印' };
     }
 
     // 复核详情页无主键冲突（且后续在打印页与 PDF 文本层继续强制要求命中本单高区分度标题！）
-    if (conflictParamArg && detailPage !== oaMain) {
+    if (conflictParamArg) {
       const detailIdCheck = await ctx.session.matchesWindowCriteria(detailPage, {
         urlPatterns: ['collaboration.do', 'method=detail', 'method=summary', 'seeyon'],
         rejectConflictingUrlParams: conflictParamArg,
@@ -2278,11 +2292,11 @@ export async function exportOaFinishedPdf(
       }
     }
 
-    if (detailPage !== oaMain && !/print/i.test(detailPage.url())) {
+    if (!/print/i.test(detailPage.url())) {
+      const parentUrl = detailPage.url();
+      const beforeClick = new Set(detailPage.context().pages());
       const popupPromise = detailPage.waitForEvent('popup', { timeout: 4500 }).catch(() => null);
-      const clickedPrint = await ctx.agent
-        .clickByTexts(detailPage, ['打印表单', '打印'], { interactiveOnly: true, readOnly: true })
-        .catch(() => false);
+      const clickedPrint = await ctx.agent.clickOaDetailPrint(detailPage);
 
       if (clickedPrint) {
         await safeSleep(800);
@@ -2315,7 +2329,23 @@ export async function exportOaFinishedPdf(
 
         if (!printPage) {
           const pop = await popupPromise;
-          if (pop && !pop.isClosed()) printPage = pop;
+          if (pop && !pop.isClosed()) {
+            await pop.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+            printPage = pop;
+            const parent = new URL(parentUrl);
+            const id = parent.searchParams.get('affairId') || '';
+            if (isUnnumberedForm(pop) && !beforeClick.has(pop) && (await pop.opener()) === detailPage &&
+                parent.origin === new URL(pop.url()).origin && /^https?:$/.test(parent.protocol) &&
+                /\/collaboration\/collaboration\.do$/i.test(parent.pathname) &&
+                parent.searchParams.get('method') === 'summary' && parent.searchParams.get('openFrom') === 'listSent' &&
+                /^-?\d+$/.test(id) && parent.searchParams.getAll('affairId').length === 1 &&
+                (id === rejectConflicts.affairId ||
+                  (!rejectConflicts.affairId && (await ctx.session.matchesWindowCriteria(detailPage, {
+                    mustMatchAnyContentKeywords: [title], rejectConflictingUrlParams: conflictParamArg,
+                  })).matched))) {
+              freshForm = { parent: detailPage, parentUrl, popup: pop, url: pop.url() };
+            }
+          }
         }
       }
 
@@ -2393,7 +2423,10 @@ export async function exportOaFinishedPdf(
 
   await printPage.bringToFront().catch(() => {});
 
-  // 4. 统一在打印预览页等待页面稳定，并始终检测 `printForm.jsp` 工具栏（无论新开、同页跳转还是复用，均绝不跳过 3 项精确勾选与第二次「打印」！）
+  // 4. 等待预览稳定。无编号的现场打印页禁止由旧窗口、其他页或视觉回放接管。
+  if (isUnnumberedForm(printPage) && !freshForm) {
+    return { ok: false, reason: '无编号打印页未由本单已发详情同源打开，已停止归档' };
+  }
   const preReady = await ctx.session.waitForPageReadyForPdf(printPage, {
     expectedKeywords: titleRequiredGroup,
     minTextLength: 8,
@@ -2424,7 +2457,14 @@ export async function exportOaFinishedPdf(
   }
 
   // 无论之前是否经过详情页弹窗，都在打印页检查一次是否有现场截图的 `printForm.jsp` 9项工具栏（支持延迟出现的工具栏！）
-  if (!usedToolbar9Mode) {
+  if (freshForm) {
+    const exact = await ctx.agent.handleSeeyonPrintSettingsDialog(printPage, {
+      verifyNineOnly: true, waitForToolbarMs: 2400,
+    });
+    if (!exact.verifiedExactSet) return { ok: false, reason: exact.reason || '未能确认九项打印工具栏' };
+    checkedPrintLabels = exact.checkedLabels;
+    usedToolbar9Mode = true;
+  } else if (!usedToolbar9Mode) {
     const toolbarWaitMs = /printForm/i.test(printPage.url()) ? 2400 : 800;
     const toolbarRes = await ctx.agent.handleSeeyonPrintSettingsDialog(printPage, {
       expectedTitleKeys: titleRequiredGroup,
@@ -2456,10 +2496,12 @@ export async function exportOaFinishedPdf(
   }
 
   // 5. 核心 PDF 质量门禁：全页提取 + Unicode NFKC 规范化 + 标题/正文/意见区强分组校验 + 禁列表页/遮罩
+  if (!freshForm && isUnnumberedForm(printPage)) {
+    return { ok: false, reason: '最终无编号打印窗口来源不明，已拦截归档' };
+  }
   if (!usedToolbar9Mode && !confirmedLegacyModal) {
     return { ok: false, reason: '未识别或未确认打印工具栏及打印设置，已暂停归档' };
   }
-  const title = ctx.caseData.oaTitle || ctx.caseData.projectName;
   const finalIdentity = await ctx.session.matchesWindowCriteria(printPage, {
     mustMatchAnyContentKeywords: [title],
     rejectConflictingUrlParams: conflictParamArg,
@@ -2479,7 +2521,24 @@ export async function exportOaFinishedPdf(
     requiredKeywordGroups.push(['领导批示', '处理意见', '审批意见', '会签意见']);
   }
 
+  const verifyFreshForm = async () => {
+    if (!freshForm) return false;
+    const { parent, popup, parentUrl, url } = freshForm;
+    if (parent.isClosed() || parent.url() !== parentUrl || popup.url() !== url ||
+        (await popup.opener()) !== parent || !(await ctx.session.matchesWindowCriteria(popup, {
+          mustMatchAnyContentKeywords: [title], rejectConflictingUrlParams: conflictParamArg,
+        })).matched) return false;
+    // 不使用浏览器标题、隐藏字段或其他窗口拼接身份。PDF 还必须再次通过全文质检。
+    const visible = (await Promise.all(popup.frames().map(async frame =>
+      await ctx.agent.isFrameVisuallyHidden(frame) ? '' : frame.evaluate(() => document.body.innerText).catch(() => '')
+    ))).map(normalizePdfMatchText);
+    if (!title.trim() || !visible.some((text) => text.includes(normalizePdfMatchText(title))) ||
+        (bodySnippets.length && !bodySnippets.some((key) => visible.some((text) => text.includes(normalizePdfMatchText(key)))))) return false;
+    const check = await ctx.agent.handleSeeyonPrintSettingsDialog(popup, { verifyNineOnly: true });
+    return !!check.verifiedExactSet && popup.url() === url && parent.url() === parentUrl;
+  };
   const exportRes = await ctx.session.exportVerifiedPdf(printPage, {
+    beforePrint: freshForm ? verifyFreshForm : undefined,
     expectedKeywords,
     requiredKeywordGroups,
     forbiddenPatterns: [/已发事项.*当前待办人.*发起时间/, /我的采购项目.*发起采购申请/],
@@ -4213,6 +4272,8 @@ async function fillAndSubmitProcurement(
 
 export interface ProcurementPollResult {
   approved: boolean;
+  /** 仅本轮主动查询主列表及草稿箱均明确为空时置位。 */
+  confirmedEmpty?: boolean;
   pdfExportFailed?: boolean;
   /** 查单入口失败或未能读取采购列表（P0-01：查单失败时必须中止，严禁落入补发流程！） */
   lookupFailed?: boolean;
@@ -4226,6 +4287,46 @@ export interface ProcurementPollResult {
   screenshotPath?: string;
   attachment?: AttachmentMeta;
   message: string;
+}
+
+/** 真实门户与旧版独立列表共用查询结果，核验和巡检不能各自从别的标签取行。 */
+async function lookupProcurement(ctx: PlaybookContext, page: Page): Promise<{
+  scan: Awaited<ReturnType<typeof scanProcurementListRows>>; frame?: Frame;
+} | { result: ProcurementPollResult }> {
+  const c = ctx.caseData;
+  const track = c.procurementTrackingNo?.trim();
+  const name = c.projectName.normalize('NFKC').replace(/\s+/g, '');
+  const failed = (message: string): { result: ProcurementPollResult } => ({
+    result: { approved: false, lookupFailed: true, procurementStatus: 'unknown', message },
+  });
+  try {
+    const list = await queryMyProjects(page, ctx.agent, track || c.projectName.trim());
+    if (!list) return { scan: await scanProcurementListRows(page, c.projectName, c.shortName, track) };
+    if (list.empty) {
+      if (track || c.pendingSubmit?.procurement || c.procurementStatus === 'approved' ||
+          c.procurementArchiveState === 'archived' || ['done', 'skipped'].includes(c.stageStatus.procurement)) {
+        return failed('查询为空，但本单有追踪号、未决提交或既有完成记录，请人工复核，禁止补发。');
+      }
+      return { result: {
+        approved: false, procurementStatus: 'not_submitted', confirmedEmpty: true,
+        message: '只读核验已确认全部项目和草稿箱均无本单，采购未发起，已转待执行。',
+      } };
+    }
+    const matches = list.rows.filter(row => track ? row.trackingNo === track :
+      name && row.name.normalize('NFKC').replace(/\s+/g, '') === name);
+    if (matches.length !== 1) return failed('项目查询结果不为空，但无法唯一匹配本单，禁止补发。');
+    const row = matches[0];
+    if (row.trackingNo && !/^20\d{10}$/.test(row.trackingNo)) return failed('采购行追踪号格式异常');
+    const state = classifyProcurementRowStatus(list.draft ? '草稿' : row.status);
+    const matchedRow: ProcurementListScanRow = {
+      rowTxt: row.name, compactTxt: row.name.normalize('NFKC').replace(/\s+/g, ''),
+      status: state.status, rawStatusLabel: state.label, trackingNo: row.trackingNo,
+      exactFullNameHit: row.name.normalize('NFKC').replace(/\s+/g, '') === name,
+    };
+    return { scan: { matchedRow, allRows: [matchedRow] }, frame: list.frame };
+  } catch (error) {
+    return failed(`只读核验未完成：${error instanceof Error ? error.message : String(error)}。禁止据此补发。`);
+  }
 }
 
 /**
@@ -4244,12 +4345,9 @@ export async function verifyProcurementStatusReadOnly(ctx: PlaybookContext): Pro
   const page = openRes.page;
   await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {});
 
-  const scan = await scanProcurementListRows(
-    page,
-    ctx.caseData.projectName,
-    ctx.caseData.shortName,
-    ctx.caseData.procurementTrackingNo
-  );
+  const lookup = await lookupProcurement(ctx, page);
+  if ('result' in lookup) return lookup.result;
+  const { scan } = lookup;
   if (scan.conflictingTrackingNoRejected) {
     return {
       approved: false,
@@ -4364,7 +4462,9 @@ export async function pollProcurementApprovalAndExport(
   const fullProjName = (ctx.caseData.projectName || '').normalize('NFKC').trim();
   const trackHint = (ctx.caseData.procurementTrackingNo || '').trim();
 
-  const scan = await scanProcurementListRows(page, ctx.caseData.projectName, ctx.caseData.shortName, trackHint);
+  const lookup = await lookupProcurement(ctx, page);
+  if ('result' in lookup) return lookup.result;
+  const { scan } = lookup;
 
   if (scan.conflictingTrackingNoRejected) {
     return {
@@ -4450,6 +4550,7 @@ export async function pollProcurementApprovalAndExport(
       allowFallbackToSource: false,
       allowGlobalReuse: false,
       readOnly: true,
+      sourceFrame: lookup.frame,
       trackingNo: resolvedTrack,
       rowScopeIdHint: resolvedTrack,
       rowScopeKeys,
