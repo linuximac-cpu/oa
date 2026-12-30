@@ -18,12 +18,16 @@ import { createEmptyCase } from '../packages/core';
  * 中途强制制造“无操作超时掉线”验证自动重登自愈 → 静默 CDP printToPDF 归档 →
  * 动态 *价税合计防写校验码护栏 → Track 2 AI 自感知填报未知字段并沉淀经验库 → L3 报销确认提交。
  */
+const oaPrintToolbar = '<div class="print-toolbar"><button onclick="window.print()">打印</button>' +
+  ['标题', '发起人', '发起时间', '正文', '附言', '原协同意见', '处理人意见区', '转发意见', '流程日志']
+    .map((label) => '<label><input type="checkbox">' + label + '</label>').join('') + '</div>';
+
 describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2E 测试', () => {
   let server: http.Server;
   let baseUrl = '';
   let sessionValid = false;
   let loginCount = 0;
-  let oaSubmittedTitle = '';
+  let oaSubmittedTitle = '', oaSubmittedBody = '';
   let procSubmittedProject = '';
   let procUploadedExcelName = '';
   let assetSubmittedName = '';
@@ -95,7 +99,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
             <tr><td>正文</td><td><textarea id="oa_body"></textarea></td></tr>
           </table>
           <button id="oa_submit" onclick="
-            fetch('/api/oa-submit', {method:'POST', body: JSON.stringify({title: document.getElementById('oa_title').value})});
+            fetch('/api/oa-submit', {method:'POST', body: JSON.stringify({title: document.getElementById('oa_title').value, body: document.getElementById('oa_body').value})});
             document.getElementById('oa_list').innerHTML = '<tr><td>' + document.getElementById('oa_title').value + '</td><td>已办结</td><td><a href=/oa-print target=_blank>打印表单</a></td></tr>';
           ">发送</button>
           <table id="oa_list"></table>
@@ -108,6 +112,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
         req.on('data', (c) => (body += c));
         req.on('end', () => {
           oaSubmittedTitle = JSON.parse(body || '{}').title || '';
+          oaSubmittedBody = JSON.parse(body || '{}').body || '';
           res.writeHead(200);
           res.end('ok');
         });
@@ -118,7 +123,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(`<!doctype html><html><head><title>printForm.jsp</title></head><body>
           <h2>校内请示报告文件传阅单（审批完结）</h2>
-          <p>标题：${oaSubmittedTitle}</p><p>领导批示：同意。</p>
+          <p>标题：${oaSubmittedTitle}</p>${oaPrintToolbar}<p>${oaSubmittedBody}</p><p>原协同意见：发起人提交</p><p>处理人意见区：领导批示同意。</p>
         </body></html>`);
         return;
       }
@@ -431,7 +436,10 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
 
     // 模拟经办人拖入电子发票并写入解析结果
     const fakePdfPath = path.join(tmpDir, 'demo_invoice.pdf');
-    fs.writeFileSync(fakePdfPath, '%PDF-1.4\n1 0 obj << /Type /Pages /Count 1 >> endobj\n%%EOF');
+    const invoicePage = await (await sessionManager.ensureBrowser()).newPage();
+    await invoicePage.setContent('<p>电子发票 24352000000987654321</p>');
+    fs.writeFileSync(fakePdfPath, await invoicePage.pdf());
+    await invoicePage.close();
     const cNow = db.getCase(caseId)!;
     cNow.invoices.push({
       id: 'inv_e2e_1',
@@ -653,7 +661,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
         res.end(`<!doctype html><html><head><title>printForm.jsp</title></head><body>
           <h2>校内请示报告文件传阅单（已结束）</h2>
           <p>标题：${sentPayload?.title || ''}</p>
-          <p>审批人：${sentPayload?.approver || ''} 同意</p>
+          ${oaPrintToolbar}<p>${sentPayload?.body}</p><p>原协同意见：发起人提交</p><p>处理人意见区：${sentPayload?.approver || ''} 同意</p>
         </body></html>`);
         return;
       }
@@ -1003,7 +1011,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
 
   it('v1.0.4 致远 OA 发送后弹窗立即 window.close() 绝不误报受阻 + 实时回读已发事项待办人 + 误关 OA 窗口自动重开聚焦 + 检测「我的工作→待办工作」回流并自动并列推送会签岗 + 关键信息并列多选写回 oaFlow', async () => {
     let phase: 'draft' | 'at_deputy' | 'returned_to_me' | 'at_countersign' | 'finished' = 'draft';
-    let sentTitle = '';
+    let sentTitle = '', sentBody = '';
     let sentDeputy: string[] = [];
     let routedCountersigners: string[] = [];
 
@@ -1108,6 +1116,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
               fetch('/api/send-and-close', {
                 method:'POST',
                 body: JSON.stringify({
+                  body: document.getElementById('b').value,
                   title: document.getElementById('t').value,
                   executors: window._chosen || []
                 })
@@ -1192,6 +1201,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
         req.on('end', () => {
           const d = JSON.parse(body || '{}');
           sentTitle = d.title || '';
+          sentBody = d.body || '';
           sentDeputy = d.executors || [];
           phase = 'at_deputy';
           res.writeHead(200);
@@ -1218,7 +1228,7 @@ describe('4. Playwright 真实 Chrome 全链路五系统仿真与掉线自愈 E2
       }
       if (reqUrl === '/seeyon/printForm.jsp') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><html><body><h2>校内请示报告文件传阅单（已结束）</h2><p>${sentTitle}</p></body></html>`);
+        res.end(`<!doctype html><html><body><h2>校内请示报告文件传阅单（已结束）</h2><p>${sentTitle}</p>${oaPrintToolbar}<p>${sentBody}</p><p>原协同意见：发起人提交</p><p>处理人意见区：同意。</p></body></html>`);
         return;
       }
       res.writeHead(404);

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Frame, Page } from 'playwright-core';
+import { ElementHandle, Frame, Page } from 'playwright-core';
 import {
   CaseData,
   detectSensitiveCredentialFile,
@@ -44,7 +44,8 @@ export class PageAgent {
 
   constructor(
     private readonly db: LocalDb,
-    private readonly qwen: QwenClient
+    private readonly qwen: QwenClient,
+    private readonly scope?: { frame: Frame; root: ElementHandle<HTMLElement> }
   ) {
     this.visualRescue = new VisualRescueAgent(db, qwen);
   }
@@ -53,10 +54,20 @@ export class PageAgent {
    * 当确定性交互脚本受阻时，统一调度「站点交互经验 0 Token 回放 → 通义千问 qwen-vl-max 标号读屏自愈 → 覆写沉淀经验库」
    */
   async rescueOrReplayUi(req: VisualRescueRequest): Promise<VisualRescueResult> {
+    // 通用视觉动作覆盖整页，不能越过同屏申请表或子框架边界。
+    if (this.scope && (this.scope.frame !== req.page.mainFrame() ||
+        !await this.scope.root.evaluate((root) => root === document.body).catch(() => false))) {
+      return { ok: false, usedLlm: false, via: 'none', stepsExecuted: 0, reason: '独立表单内禁止跨区域视觉回放' };
+    }
     return this.visualRescue.rescueOrReplay(req);
   }
 
+  withinForm(frame: Frame, root: ElementHandle<HTMLElement>): PageAgent {
+    return new PageAgent(this.db, this.qwen, { frame, root });
+  }
+
   private getActiveFrames(page: Page): Frame[] {
+    if (this.scope) return page.frames().filter((f) => f === this.scope?.frame && !f.isDetached());
     return page.frames().filter((f) => !f.isDetached());
   }
 
@@ -74,7 +85,7 @@ export class PageAgent {
     for (const frame of this.getActiveFrames(page)) {
       const result = await frame
         .evaluate(
-          ({ labels, val, exclude, onlyIfEmpty }) => {
+          ({ labels, val, exclude, onlyIfEmpty, root }) => {
             const norm = (s: string) => s.replace(/[：:*＊\s()（）]+/g, '').toLowerCase();
             const isVis = (el: HTMLElement) => {
               const r = el.getBoundingClientRect();
@@ -87,6 +98,7 @@ export class PageAgent {
               const rawMeta = `${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''} ${inp.name || ''} ${inp.id || ''} ${typeof inp.className === 'string' ? inp.className : ''}`;
               const hasExplicitSearchWord = /搜索|查询|关键字|关键词|检索|筛选|\bsearch\b|\bfilter\b|\bkeyword\b|\bquery\b/i.test(rawMeta);
 
+              if (root && hasExplicitSearchWord) return true;
               // 检查祖先容器是否属于「列表查询/筛选区」（即使带 label 或 td，只要身处查询工具条/筛选表单也绝不当作业务填报表单！）
               let parent: HTMLElement | null = ctrl.parentElement;
               for (let depth = 0; depth < 5 && parent && parent !== document.body; depth++) {
@@ -132,7 +144,7 @@ export class PageAgent {
               const parts: string[] = [];
               const id = ctrl.getAttribute('id');
               if (id) {
-                const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+                const lbl = (root ?? document).querySelector(`label[for="${CSS.escape(id)}"]`);
                 if (lbl?.textContent) parts.push(lbl.textContent);
               }
               const aria = ctrl.getAttribute('aria-label') || ctrl.getAttribute('placeholder') || '';
@@ -164,7 +176,7 @@ export class PageAgent {
             };
 
             const controls = Array.from(
-              document.querySelectorAll<HTMLElement>(
+              (root ?? document).querySelectorAll<HTMLElement>(
                 'input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"]), textarea, select, [contenteditable="true"]'
               )
             ).filter((el) => isVis(el) && !(el as HTMLInputElement).disabled && !(el as HTMLInputElement).readOnly);
@@ -224,7 +236,7 @@ export class PageAgent {
               el.dispatchEvent(new Event('input', { bubbles: true }));
               el.dispatchEvent(new Event('change', { bubbles: true }));
               el.dispatchEvent(new Event('blur', { bubbles: true }));
-              return { found: true, ok: true };
+              return { found: true, ok: !root || (el.isConnected && el.value === val) };
             }
 
             if (el.getAttribute('contenteditable') === 'true') {
@@ -235,12 +247,13 @@ export class PageAgent {
               el.innerText = val;
               el.dispatchEvent(new Event('input', { bubbles: true }));
               el.dispatchEvent(new Event('blur', { bubbles: true }));
-              return { found: true, ok: true };
+              return { found: true, ok: !root || (el.isConnected && el.innerText === val) };
             }
 
             return { found: true, ok: false, reason: '不支持的控件类型' };
           },
           {
+            root: this.scope?.root,
             labels: candidates,
             val: value,
             exclude: options.excludeKeywords || [],
@@ -292,14 +305,14 @@ export class PageAgent {
     for (const frame of this.getActiveFrames(page)) {
       const val = await frame
         .evaluate(
-          ({ labels, exclude }) => {
+          ({ labels, exclude, root }) => {
             const norm = (s: string) => s.replace(/[：:*＊\s()（）]+/g, '').toLowerCase();
             const normTargets = labels.map(norm);
             const normExclude = (exclude || []).map(norm);
 
             // 1. 尝试读取控件值
             const controls = Array.from(
-              document.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+              (root ?? document).querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
                 'input:not([type="hidden"]):not([type="file"]), textarea, select'
               )
             );
@@ -308,7 +321,8 @@ export class PageAgent {
               const prevTxt = td?.previousElementSibling?.textContent || '';
               const formLbl =
                 ctrl.closest('.el-form-item, .form-group, tr, div')?.querySelector('label, th')?.textContent || '';
-              const nLbl = norm(`${prevTxt} ${formLbl} ${ctrl.getAttribute('aria-label') || ''}`);
+              const explicitLabel = ctrl.labels?.[0]?.textContent || '';
+              const nLbl = norm([prevTxt, formLbl, explicitLabel, ctrl.getAttribute('aria-label'), ctrl.getAttribute('placeholder')].join(' '));
               if (!nLbl || normExclude.some((ex) => ex && nLbl.includes(ex))) continue;
               if (normTargets.some((t) => t && nLbl.includes(t))) {
                 if (ctrl instanceof HTMLSelectElement) {
@@ -320,7 +334,7 @@ export class PageAgent {
             }
 
             // 2. 兼容只读审批表格 <td>标签</td><td>值</td>
-            const tds = Array.from(document.querySelectorAll<HTMLElement>('td, th'));
+            const tds = Array.from((root ?? document).querySelectorAll<HTMLElement>('td, th'));
             for (const td of tds) {
               if (td.querySelector('table')) continue;
               const nTxt = norm(td.textContent || '');
@@ -334,7 +348,7 @@ export class PageAgent {
             }
             return '';
           },
-          { labels: candidates, exclude: options.excludeKeywords || [] }
+          { root: this.scope?.root, labels: candidates, exclude: options.excludeKeywords || [] }
         )
         .catch(() => '');
       if (val) return val;
@@ -366,6 +380,22 @@ export class PageAgent {
       if (sec.blocked) {
         return { ok: false, blockedBySecurity: true, reason: sec.reason };
       }
+    }
+
+    if (this.scope) {
+      const inputs = await this.scope.root.$$('input[type="file"]');
+      const matches = [];
+      for (const input of inputs) {
+        const isDetail = await input.evaluate((el) => {
+          const field = el as HTMLInputElement;
+          const label = el.closest('tr, .el-form-item, .form-group, label')?.textContent || '';
+          return /导入|明细|excel|xlsx/i.test([field.name, field.id, field.accept, label].join(' '));
+        });
+        if (isDetail === (labelHint === '导入')) matches.push(input);
+      }
+      if (matches.length !== 1) return { ok: false, reason: '申请表内未找到唯一匹配的上传控件' };
+      await matches[0].setInputFiles(filePaths);
+      return { ok: true };
     }
 
     const tryInjectDirect = async (targetPage: Page): Promise<boolean> => {
@@ -465,7 +495,7 @@ export class PageAgent {
     for (const frame of this.getActiveFrames(page)) {
       const clicked = await frame
         .evaluate(
-          ({ candidates, exactOnly, interactiveOnly, readOnly }) => {
+          ({ candidates, exactOnly, interactiveOnly, readOnly, root }) => {
             const isVis = (el: HTMLElement) => {
               const r = el.getBoundingClientRect();
               const st = getComputedStyle(el);
@@ -491,7 +521,7 @@ export class PageAgent {
               return candidates.some((t) => label === t.replace(/\s+/g, ''));
             };
             const els = Array.from(
-              document.querySelectorAll<HTMLElement>(
+              (root ?? document).querySelectorAll<HTMLElement>(
                 'button, input[type="button"], input[type="submit"], a, [role="button"], .el-button, .ant-btn, span, li, div[onclick]'
               )
             ).filter(
@@ -543,6 +573,7 @@ export class PageAgent {
             return false;
           },
           {
+            root: this.scope?.root,
             candidates: texts,
             exactOnly: Boolean(options?.exactOnly),
             interactiveOnly: Boolean(options?.interactiveOnly),
@@ -1808,6 +1839,8 @@ export class PageAgent {
     const deadline = Date.now() + Math.max(0, waitMs);
 
     type ProbeRes = {
+      clicked?: boolean;
+      invoked?: boolean;
       found: boolean;
       mode?: 'toolbar_9' | 'settings_modal';
       verifiedExactSet: boolean;
@@ -1828,11 +1861,12 @@ export class PageAgent {
       ambiguousCount: 0,
     };
 
-    const runProbeOnce = async (): Promise<{ frame: Frame | null; res: ProbeRes }> => {
+    const runProbeOnce = async (confirmMode?: ProbeRes['mode']): Promise<{ frame: Frame | null; res: ProbeRes }> => {
       for (const frame of this.getActiveFrames(page)) {
+        if (confirmMode && frame !== dialogFrame) continue;
         if (await this.isFrameVisuallyHidden(frame)) continue;
         const hit = await frame
-          .evaluate(() => {
+          .evaluate(async (confirm) => {
             const isVis = (el: HTMLElement) => {
               const r = el.getBoundingClientRect();
               const st = getComputedStyle(el);
@@ -1925,7 +1959,7 @@ export class PageAgent {
 
             const scope: HTMLElement | Document = printModal || printToolbar || document;
             const checkboxes = Array.from(scope.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).filter(
-              (el) => isVis(el) && !el.disabled
+              (el) => isVis(el)
             );
             if (checkboxes.length < 2) {
               return {
@@ -2013,21 +2047,11 @@ export class PageAgent {
               wantedCbs.add(hits[0].cb);
             }
 
-            // 1. 强制取消所有非目标项（处理「已全选」或默认勾选附言/附件/流程日志等情况）
-            // 2. 强制勾选全部 3 个目标项
-            const setCheckbox = (cb: HTMLInputElement, wantChecked: boolean) => {
-              if (cb.checked !== wantChecked) {
-                cb.click();
+            // 第二遍只读当前 DOM，禁止把被页面撤销的选项重新勾回。
+            if (!confirm) {
+              for (const { cb } of entries) {
+                if (!cb.disabled && cb.checked !== wantedCbs.has(cb)) cb.click();
               }
-              if (cb.checked !== wantChecked) {
-                cb.checked = wantChecked;
-                cb.dispatchEvent(new Event('change', { bubbles: true }));
-                cb.dispatchEvent(new Event('input', { bubbles: true }));
-              }
-            };
-
-            for (const e of entries) {
-              setCheckbox(e.cb, wantedCbs.has(e.cb));
             }
 
             // 严格回读最终勾选全集！
@@ -2039,9 +2063,33 @@ export class PageAgent {
             const extraAfter = finalChecked.filter((e) => !wantedCbs.has(e.cb)).map((e) => e.label);
 
             const verifiedExactSet = missingAfter.length === 0 && extraAfter.length === 0 && checkedLabels.length === requiredSpecs.length;
+            let clicked = false;
+            let invoked = false;
+            if (confirm === mode && verifiedExactSet) {
+              const action = mode === 'toolbar_9' ? /^(打印|开始打印|打印表单|确认打印)$/ : /^(确定|开始打印|确认打印|打印)$/;
+              const buttons = Array.from(scope.querySelectorAll<HTMLElement>(
+                'button, a, input[type="button"], [role="button"], span[onclick], div[onclick]'
+              )).filter((el) => isVis(el) && !el.matches(':disabled,[aria-disabled="true"]') &&
+                !(el instanceof HTMLButtonElement && el.type === 'submit' && el.form) &&
+                action.test((el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '')));
+              if (buttons.length === 1) {
+                const originalPrint = window.print;
+                try {
+                  if (mode === 'toolbar_9') window.print = () => { invoked = true; };
+                  // 同一浏览器任务内完成精确回读和点击，不跨 frame 另找同名按钮。
+                  buttons[0].click();
+                  clicked = true;
+                  if (mode === 'toolbar_9' && !invoked) await new Promise((resolve) => setTimeout(resolve, 450));
+                } finally {
+                  if (mode === 'toolbar_9') window.print = originalPrint;
+                }
+              }
+            }
             return {
               found: true,
               mode,
+              clicked,
+              invoked,
               verifiedExactSet,
               checkedLabels,
               missingLabels: missingAfter,
@@ -2051,7 +2099,7 @@ export class PageAgent {
                 ? undefined
                 : `打印选项回读校验未通过（缺少：${missingAfter.join('、') || '无'}；多余：${extraAfter.join('、') || '无'}）`,
             };
-          })
+          }, confirmMode)
           .catch(
             (): ProbeRes => ({
               found: false,
@@ -2113,189 +2161,22 @@ export class PageAgent {
     // 勾选完成后等待意见区/表单区域动态刷新渲染
     await new Promise((r) => setTimeout(r, 450));
 
-    if (probeResult.mode === 'toolbar_9') {
-      // 在所有活动 frame 挂上无侵入 window.print 观察钩子，防止弹出阻塞系统打印框并可客观验证第二次「打印」是否真实生效
-      for (const f of this.getActiveFrames(page)) {
-        await f
-          .evaluate(() => {
-            const w = window as unknown as {
-              __oaPrintHooked?: boolean;
-              __oaPrintCallCount?: number;
-            };
-            if (!w.__oaPrintHooked) {
-              w.__oaPrintHooked = true;
-              w.__oaPrintCallCount = 0;
-              window.print = () => {
-                w.__oaPrintCallCount = (w.__oaPrintCallCount || 0) + 1;
-              };
-            }
-          })
-          .catch(() => {});
-      }
-
-      const readPrintState = async () => {
-        let calls = 0;
-        let iframeCount = 0;
-        let bodyLen = 0;
-        for (const f of this.getActiveFrames(page)) {
-          const st = await f
-            .evaluate(() => {
-              const w = window as unknown as { __oaPrintCallCount?: number };
-              return {
-                calls: w.__oaPrintCallCount || 0,
-                iframes: document.querySelectorAll('iframe').length,
-                bodyLen: (document.body?.innerText || '').length,
-              };
-            })
-            .catch(() => ({ calls: 0, iframes: 0, bodyLen: 0 }));
-          calls += st.calls;
-          iframeCount += st.iframes;
-          bodyLen += st.bodyLen;
-        }
-        return { calls, iframeCount, bodyLen, url: page.url() };
-      };
-
-      const beforeState = await readPrintState();
-      const prePages = new Set(page.context().pages());
-      const popupPromise = page.context().waitForEvent('page', { timeout: 3000 }).catch(() => null);
-
-      const clickedSecondPrint = await dialogFrame
-        .evaluate(() => {
-          const isVis = (el: HTMLElement) => {
-            const r = el.getBoundingClientRect();
-            const st = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-          };
-          const btns = Array.from(
-            document.querySelectorAll<HTMLElement>(
-              'button, a, input[type="button"], input[type="submit"], [role="button"], span[onclick], div[onclick]'
-            )
-          ).filter((el) => {
-            if (!isVis(el)) return false;
-            if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return false;
-            const txt = (el.innerText || (el as HTMLInputElement).value || '').replace(/\s+/g, '');
-            return /^(打印|开始打印|打印表单|确认打印)$/.test(txt);
-          });
-          if (btns.length === 0) return false;
-          btns[0].scrollIntoView({ block: 'center' });
-          btns[0].click();
-          return true;
-        })
-        .catch(() => false);
-
-      if (!clickedSecondPrint) {
-        return {
-          found: true,
-          mode: 'toolbar_9',
-          confirmed: false,
-          verifiedExactSet: true,
-          checkedLabels: probeResult.checkedLabels,
-          reason: '打印工具栏未找到可用（非禁用）的第二次「打印」按钮',
-        };
-      }
-
-      const newWin = await popupPromise;
-      if (newWin && !newWin.isClosed()) {
-        await newWin.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
-        await newWin.bringToFront().catch(() => {});
-        return {
-          found: true,
-          mode: 'toolbar_9',
-          confirmed: true,
-          verifiedExactSet: true,
-          checkedLabels: probeResult.checkedLabels,
-          printPage: newWin,
-        };
-      }
-      const otherNew = page
-        .context()
-        .pages()
-        .find((w) => !w.isClosed() && !prePages.has(w));
-      if (otherNew) {
-        await otherNew.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
-        return {
-          found: true,
-          mode: 'toolbar_9',
-          confirmed: true,
-          verifiedExactSet: true,
-          checkedLabels: probeResult.checkedLabels,
-          printPage: otherNew,
-        };
-      }
-
-      await new Promise((r) => setTimeout(r, 450));
-      const afterState = await readPrintState();
-      const triggered =
-        afterState.calls > beforeState.calls ||
-        afterState.url !== beforeState.url ||
-        afterState.iframeCount > beforeState.iframeCount ||
-        Math.abs(afterState.bodyLen - beforeState.bodyLen) >= 12;
-
-      if (!triggered) {
-        return {
-          found: true,
-          mode: 'toolbar_9',
-          confirmed: false,
-          verifiedExactSet: true,
-          checkedLabels: probeResult.checkedLabels,
-          invokedWindowPrint: false,
-          reason: '点击第二次「打印」按钮无效（未触发 window.print、新窗口、跳转或打印视图变化）',
-        };
-      }
-
+    const popupPromise = page.waitForEvent('popup', { timeout: 3500 }).catch(() => null);
+    const { res } = await runProbeOnce(probeResult.mode);
+    if (!res.verifiedExactSet || res.mode !== probeResult.mode || !res.clicked) {
       return {
-        found: true,
-        mode: 'toolbar_9',
-        confirmed: true,
-        verifiedExactSet: true,
-        checkedLabels: probeResult.checkedLabels,
-        invokedWindowPrint: afterState.calls > beforeState.calls,
-        printPage: page,
+        ...res, found: true, confirmed: false,
+        verifiedExactSet: res.mode === probeResult.mode && res.verifiedExactSet,
+        reason: res.reason || '打印选项已变化或未找到唯一可用的打印按钮',
       };
     }
-
-    // 形态 B：详情页「打印设置」小窗口 → 点顶层「确定」
-    const popupPromise = page.context().waitForEvent('page', { timeout: 6500 }).catch(() => null);
-    let confirmed = await this.clickTopmostModalConfirm(page, dialogFrame).catch(() => false);
-    if (!confirmed && !page.isClosed()) {
-      confirmed = await this.clickByTexts(page, ['确定', '确 定', '开始打印', '确认打印', '打印'], {
-        interactiveOnly: true,
-      }).catch(() => false);
+    const popup = res.invoked ? null : await popupPromise;
+    if (popup && !popup.isClosed()) {
+      await popup.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
+      return { ...res, confirmed: true, printPage: popup };
     }
-
-    if (!confirmed) {
-      return {
-        found: true,
-        mode: 'settings_modal',
-        confirmed: false,
-        verifiedExactSet: true,
-        checkedLabels: probeResult.checkedLabels,
-        reason: '未能点击「打印设置」弹窗的确定按钮',
-      };
-    }
-
-    const newWin = await popupPromise;
-    if (newWin && !newWin.isClosed()) {
-      await newWin.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
-      await newWin.bringToFront().catch(() => {});
-      return {
-        found: true,
-        mode: 'settings_modal',
-        confirmed: true,
-        verifiedExactSet: true,
-        printPage: newWin,
-        checkedLabels: probeResult.checkedLabels,
-      };
-    }
-
-    await new Promise((r) => setTimeout(r, 700));
-    return {
-      found: true,
-      mode: 'settings_modal',
-      confirmed: true,
-      verifiedExactSet: true,
-      checkedLabels: probeResult.checkedLabels,
-    };
+    if (res.invoked) return { ...res, confirmed: true, invokedWindowPrint: true, printPage: page };
+    return { ...res, confirmed: false, invokedWindowPrint: false, reason: '未触发打印或打开本页的打印预览窗口' };
   }
 
   /**
@@ -2988,7 +2869,7 @@ export class PageAgent {
 
     for (const frame of this.getActiveFrames(page)) {
       const part = await frame
-        .evaluate((frameUrl: string) => {
+        .evaluate(({ frameUrl, root }) => {
           const isVis = (el: HTMLElement) => {
             const r = el.getBoundingClientRect();
             const st = getComputedStyle(el);
@@ -3003,7 +2884,7 @@ export class PageAgent {
           const getLabel = (ctrl: HTMLElement): string => {
             const id = ctrl.getAttribute('id');
             if (id) {
-              const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+              const lbl = (root ?? document).querySelector(`label[for="${CSS.escape(id)}"]`);
               if (lbl?.textContent?.trim()) return lbl.textContent.trim();
             }
             const td = ctrl.closest('td');
@@ -3019,7 +2900,7 @@ export class PageAgent {
 
           const fields: ScrapedFormField[] = [];
           const controls = Array.from(
-            document.querySelectorAll<HTMLElement>(
+            (root ?? document).querySelectorAll<HTMLElement>(
               'input:not([type="hidden"]):not([type="file"]):not([type="button"]):not([type="submit"]), textarea, select, [contenteditable="true"]'
             )
           ).filter((el) => isVis(el) && !(el as HTMLInputElement).disabled);
@@ -3066,7 +2947,7 @@ export class PageAgent {
           });
 
           const buttons = Array.from(
-            document.querySelectorAll<HTMLElement>('button, input[type="submit"], input[type="button"], a.btn')
+            (root ?? document).querySelectorAll<HTMLElement>('button, input[type="submit"], input[type="button"], a.btn')
           )
             .filter((el) => isVis(el))
             .map((el, i) => ({
@@ -3076,7 +2957,7 @@ export class PageAgent {
             .filter((b) => b.text.length > 0 && b.text.length <= 24)
             .slice(0, 30);
 
-          const fileInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]')).map(
+          const fileInputs = Array.from((root ?? document).querySelectorAll<HTMLInputElement>('input[type="file"]')).map(
             (el, i) => ({
               label: (el.closest('td,div,tr')?.textContent || el.name || `文件上传${i + 1}`)
                 .replace(/\s+/g, ' ')
@@ -3087,14 +2968,14 @@ export class PageAgent {
             })
           );
 
-          const errEl = document.querySelector<HTMLElement>(
+          const errEl = (root ?? document).querySelector<HTMLElement>(
             '.error, .alert-danger, .el-message--error, .ant-message-error, [role="alert"]'
           );
           const errText = errEl && isVis(errEl) ? (errEl.innerText || '').trim() : '';
-          const textSnippet = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 800);
+          const textSnippet = ((root ?? document.body)?.innerText || '').replace(/\s+/g, ' ').slice(0, 800);
 
           return { fields, buttons, fileInputs, errText, textSnippet };
-        }, frame.url())
+        }, { frameUrl: frame.url(), root: this.scope?.root })
         .catch(() => null);
 
       if (!part) continue;
@@ -3281,11 +3162,14 @@ export class PageAgent {
     const shouldCaptureVisual =
       params.includeScreenshot ??
       (this.qwen.isConfigured() && this.db.getSettings().visualRescueEnabled !== false);
-    if (shouldCaptureVisual && !params.page.isClosed()) {
+    if (!this.scope && shouldCaptureVisual && !params.page.isClosed()) {
       const buf = await params.page.screenshot({ type: 'png' }).catch(() => null);
       if (buf) screenshotBase64 = buf.toString('base64');
     }
 
+    if (await this.visualRescue.isSensitiveAuthPage(params.page)) {
+      return { logs, questionsForUser: [] };
+    }
     const aiPlan = await this.qwen.planPageFormFill({
       stage: params.stage,
       snapshot: refreshed,

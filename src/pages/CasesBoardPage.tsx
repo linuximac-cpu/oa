@@ -268,7 +268,7 @@ export const CasesBoardPage: React.FC<CasesBoardPageProps> = ({
                         <span className="badge badge-danger">
                           采购{caseData.procurementStatus === 'rejected' ? '已驳回' : '已撤回'}
                         </span>
-                      ) : caseData.stageStatus.oa === 'awaiting_approval' && caseData.oaCurrentApprover ? (
+                      ) : caseData.stageStatus.oa === 'awaiting_approval' && caseData.oaApprovalState !== 'pending_sync' && caseData.oaCurrentApprover ? (
                         <span className="badge badge-blue" title={caseData.lastPollSummary || undefined}>
                           ⏳ 待办人：{caseData.oaCurrentApprover}
                         </span>

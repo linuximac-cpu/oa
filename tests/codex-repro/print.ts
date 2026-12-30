@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import {db,session,qwen,agent,archive,orch,make,ctx,out,sleep,tmp} from './base'
 import * as pb from '/workspace/oa/electron/engine/playbooks/index'
 import {buildUiPageSignature} from '/workspace/oa/electron/engine/visualRescueAgent'
@@ -28,6 +29,8 @@ const pdf=await page.pdf()
 for(const n of [undefined,51]){const r=await validateExportedPdf(pdf,{forbiddenPatterns:[/FORBIDDEN/],maxPages:n});out('page51',[n,r.pageCount,r.ok])}
 const old=await archive.saveBufferToArchive(caseA,'oa_approval_pdf',pdf,{replaceExistingOfKind:true})
 const buf=Buffer.from('synthetic nonPDF data')
-const later=await archive.saveBufferToArchive(caseA,'oa_approval_pdf',buf,{replaceExistingOfKind:true})
-out('nonPDF overwrite',{samePath:old.localPath===later.localPath,old:old.pageCount,current:later.pageCount,field:later.status,realBytes:fs.statSync(old.localPath).size})
+await assert.rejects(archive.saveBufferToArchive(caseA,'oa_approval_pdf',buf,{replaceExistingOfKind:true}), /PDF/)
+assert.deepEqual(fs.readFileSync(old.localPath),pdf)
+assert.deepEqual(db.listAttachments(caseA.id),[old])
+out('nonPDF overwrite',{rejected:true,unchanged:true,old:old.pageCount,realBytes:fs.statSync(old.localPath).size})
 }finally{await session.close()}

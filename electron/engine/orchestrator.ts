@@ -230,6 +230,7 @@ export class WorkflowOrchestrator {
     if (res.stageNote !== undefined) patch.oaFlowStageNote = res.stageNote;
 
     if (res.lookupFailed) {
+      patch.oaCurrentApprover = '';
       patch.oaApprovalState = 'unknown';
       patch.stageVerification = invalidateVerificationPatch(latest.stageVerification, 'oa', res.message, {
         businessKey: bizKey,

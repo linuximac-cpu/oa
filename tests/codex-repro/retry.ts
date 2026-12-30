@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import {db,session,qwen,agent,archive,orch,make,ctx,out,sleep,tmp} from './base'
 import * as pb from '/workspace/oa/electron/engine/playbooks/index'
 import {buildUiPageSignature} from '/workspace/oa/electron/engine/visualRescueAgent'
@@ -20,14 +21,19 @@ await page.setContent('<h1>updated content</h1>')
 const newer=await page.pdf()
 const persist=db.upsertAttachment.bind(db)
 db.upsertAttachment=()=>{throw Error('metadata unavailable')}
-try{await archive.saveBufferToArchive(c,'oa_approval_pdf',newer,{replaceExistingOfKind:true})}catch(e){
-const disk=sha(fs.readFileSync(old.localPath))
-out('metadata fail',{message:e.message,dbIsOld:db.listAttachments(c.id).find(x=>x.kind==='oa_approval_pdf').sha256===old.sha256,fileIsOld:disk===old.sha256,fileIsNew:disk===sha(newer)})}
-db.upsertAttachment=persist
+try {
+  await assert.rejects(archive.saveBufferToArchive(c,'oa_approval_pdf',newer,{replaceExistingOfKind:true}),/metadata unavailable/)
+  const disk=sha(fs.readFileSync(old.localPath))
+  assert.equal(disk, old.sha256)
+  assert.equal(db.listAttachments(c.id).find(x=>x.id===old.id)?.sha256,old.sha256)
+  out('metadata fail',{dbIsOld:true,fileIsOld:disk===old.sha256,fileIsNew:disk===sha(newer)})
+} finally {db.upsertAttachment=persist}
 const file=tmp+'/新请示.pdf'
 fs.writeFileSync(file,Buffer.from('synthetic nonPDF data'))
-const imp=await archive.importExternalFile(c,file)
-out('bad import',{pathSame:imp.attachment.localPath===old.localPath,size:imp.attachment.size,status:imp.attachment.status,pages:imp.attachment.pageCount})
+await assert.rejects(archive.importExternalFile(c,file), /PDF/)
+assert.equal(sha(fs.readFileSync(old.localPath)),old.sha256)
+assert.deepEqual(new LocalDb(tmp,tmp+'/archive').listAttachments(c.id).find(x=>x.id===old.id),JSON.parse(JSON.stringify(old)))
+out('bad import',{rejected:true,unchanged:true,size:fs.statSync(file).size})
 const second=new LocalDb(tmp,tmp+'/archive')
 const v1=db.patchCase(c.id,{oaCurrentApprover:'new'})
 const v2=second.patchCase(c.id,{supplierName:'changed'})

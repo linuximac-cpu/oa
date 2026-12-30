@@ -66,6 +66,12 @@ export class LocalDb {
     return this.dataDir;
   }
 
+  private restoreUiActions(actions: LearnedUiAction[]): LearnedUiAction[] {
+    return actions.map((a) => a.verificationState === 'verified'
+      ? a
+      : { ...a, verificationState: 'candidate', enabled: false });
+  }
+
   private createInitialState(archiveRoot: string): DatabaseSnapshot {
     return {
       version: 1,
@@ -100,7 +106,7 @@ export class LocalDb {
         ...(Array.isArray(parsed.attachments) ? { attachments: parsed.attachments } : {}),
         ...(Array.isArray(parsed.learnedRules) ? { learnedRules: parsed.learnedRules } : {}),
         ...(Array.isArray(parsed.learnedMappings) ? { learnedMappings: parsed.learnedMappings } : {}),
-        ...(Array.isArray(parsed.learnedUiActions) ? { learnedUiActions: parsed.learnedUiActions } : {}),
+        ...(Array.isArray(parsed.learnedUiActions) ? { learnedUiActions: this.restoreUiActions(parsed.learnedUiActions) } : {}),
         ...(Array.isArray(parsed.logs) ? { logs: parsed.logs } : {}),
       };
       this.lastDiskJson = raw;
@@ -220,7 +226,7 @@ export class LocalDb {
           attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
           learnedRules: Array.isArray(parsed.learnedRules) ? parsed.learnedRules : [],
           learnedMappings: Array.isArray(parsed.learnedMappings) ? parsed.learnedMappings : [],
-          learnedUiActions: Array.isArray(parsed.learnedUiActions) ? parsed.learnedUiActions : [],
+          learnedUiActions: Array.isArray(parsed.learnedUiActions) ? this.restoreUiActions(parsed.learnedUiActions) : [],
           logs: Array.isArray(parsed.logs) ? parsed.logs : [],
         };
         if (needPersistMigration) {
@@ -573,14 +579,18 @@ export class LocalDb {
 
   upsertAttachment(att: AttachmentMeta): AttachmentMeta {
     this.syncFromDiskIfChanged();
-    const idx = this.state.attachments.findIndex((a) => a.id === att.id);
+    const previous = this.state.attachments;
+    const idx = previous.findIndex((a) => a.id === att.id);
     const cloned = structuredClone(att);
-    if (idx >= 0) {
-      this.state.attachments[idx] = cloned;
-    } else {
-      this.state.attachments.push(cloned);
+    this.state.attachments = previous.slice();
+    if (idx >= 0) this.state.attachments[idx] = cloned;
+    else this.state.attachments.push(cloned);
+    try {
+      this.persist();
+    } catch (err) {
+      this.state.attachments = previous;
+      throw err;
     }
-    this.persist();
     return structuredClone(cloned);
   }
 
@@ -685,7 +695,8 @@ export class LocalDb {
       (a) =>
         a.system === input.system &&
         a.intentKey === input.intentKey &&
-        a.pageSignature === input.pageSignature
+        a.pageSignature === input.pageSignature &&
+        a.verificationState === verificationState
     );
     if (existing) {
       existing.intentLabel = input.intentLabel || existing.intentLabel;
@@ -696,7 +707,7 @@ export class LocalDb {
       existing.lastCorrectionNote = input.lastCorrectionNote || existing.lastCorrectionNote;
       existing.hitCount += 1;
       existing.failCount = 0;
-      existing.enabled = true;
+      existing.enabled = verificationState === 'verified';
       existing.updatedAt = now;
       this.persist();
       return structuredClone(existing);
@@ -707,7 +718,7 @@ export class LocalDb {
       id: `uiact_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       hitCount: 1,
       failCount: 0,
-      enabled: true,
+      enabled: verificationState === 'verified',
       updatedAt: now,
     };
     this.state.learnedUiActions.push(created);
@@ -742,7 +753,7 @@ export class LocalDb {
     this.syncFromDiskIfChanged();
     const item = this.state.learnedUiActions.find((a) => a.id === actionId);
     if (!item) return;
-    item.enabled = enabled;
+    item.enabled = enabled && item.verificationState === 'verified';
     if (enabled) item.failCount = 0;
     item.updatedAt = new Date().toISOString();
     this.persist();
@@ -804,7 +815,8 @@ export class LocalDb {
         this.state.learnedUiActions.push({
           ...structuredClone(act),
           source: 'imported',
-          enabled: true,
+          verificationState: 'candidate',
+          enabled: false,
           failCount: 0,
           updatedAt: new Date().toISOString(),
         });
