@@ -482,6 +482,41 @@ export class PageAgent {
     return { ok: false, reason: `已点击上传按钮但未找到文件选择输入框${labelHint ? `（${labelHint}）` : ''}` };
   }
 
+  /** 详情工具栏常用委托事件，图标本身没有文本、role 或 onclick。只允许纯打印动作。 */
+  async clickOaDetailPrint(page: Page): Promise<boolean> {
+    for (const frame of this.getActiveFrames(page)) {
+      if (await this.isFrameVisuallyHidden(frame)) continue;
+      const clicked = await frame.evaluate(() => {
+        const selectors = [
+          'span.sy-print[title="打印"]', 'span.syIcon.sy-print', '[title="打印"]',
+          'button, input[type="button"], a, [role="button"], span[onclick], div[onclick], .el-button, .ant-btn',
+        ];
+        for (const selector of selectors) {
+          for (const el of Array.from(document.querySelectorAll<HTMLElement>(selector))) {
+            if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible' ||
+                el.closest('thead, th, :disabled, [aria-disabled="true"], [hidden]')) continue;
+            const control = el.closest<HTMLElement>('button, input, a, [role="button"], .el-button, .ant-btn') || el;
+            if ((control instanceof HTMLButtonElement || control instanceof HTMLInputElement) &&
+                control.form && control.type === 'submit') continue;
+            const labels = [el, control].flatMap((e) => [e.innerText, e.title, e.getAttribute('aria-label'),
+              e instanceof HTMLInputElement ? e.value : '']).map((s) => (s || '').normalize('NFKC').replace(/\s+/g, ''));
+            if (!el.matches('span.syIcon.sy-print') && !labels.some((s) => /^(打印|打印表单)$/.test(s))) continue;
+            if (el.matches('span.syIcon.sy-print') && labels.some(s => s && !/^(打印|打印表单)$/.test(s))) continue;
+            const wrapper = el.parentElement?.closest<HTMLElement>('[onclick]');
+            if (/提交|发送|加签|同意|保存|删除|作废|退回|驳回/.test(
+              [...labels, wrapper?.innerText, wrapper?.title, wrapper?.getAttribute('aria-label')].join(' ').replace(/\s+/g, '')
+            )) continue;
+            el.click();
+            return true;
+          }
+        }
+        return false;
+      }).catch(() => false);
+      if (clicked) return true;
+    }
+    return false;
+  }
+
   /**
    * 跨 Frame 点击文本匹配的按钮/链接/菜单项（兼容 span / div / li 菜单与图标按钮）：
    * - 严禁误点表格表头（thead / th / 排序列标题，如「提交时间」误命中「提交」）；
@@ -1481,7 +1516,7 @@ export class PageAgent {
   /**
    * 检测子 iframe（或其祖先 iframe 容器）是否已被父页面隐藏或移除
    */
-  private async isFrameVisuallyHidden(frame: Frame): Promise<boolean> {
+  async isFrameVisuallyHidden(frame: Frame): Promise<boolean> {
     if (frame.isDetached()) return true;
     let cur: Frame = frame;
     while (cur.parentFrame()) {
@@ -1820,7 +1855,7 @@ export class PageAgent {
    */
   async handleSeeyonPrintSettingsDialog(
     page: Page,
-    options?: { expectedTitleKeys?: string[]; waitForToolbarMs?: number }
+    options?: { expectedTitleKeys?: string[]; waitForToolbarMs?: number; verifyNineOnly?: boolean }
   ): Promise<{
     found: boolean;
     mode?: 'toolbar_9' | 'settings_modal';
@@ -1866,7 +1901,7 @@ export class PageAgent {
         if (confirmMode && frame !== dialogFrame) continue;
         if (await this.isFrameVisuallyHidden(frame)) continue;
         const hit = await frame
-          .evaluate(async (confirm) => {
+          .evaluate(async ({ confirm, verifyNineOnly }) => {
             const isVis = (el: HTMLElement) => {
               const r = el.getBoundingClientRect();
               const st = getComputedStyle(el);
@@ -2048,7 +2083,7 @@ export class PageAgent {
             }
 
             // 第二遍只读当前 DOM，禁止把被页面撤销的选项重新勾回。
-            if (!confirm) {
+            if (!confirm && !verifyNineOnly) {
               for (const { cb } of entries) {
                 if (!cb.disabled && cb.checked !== wantedCbs.has(cb)) cb.click();
               }
@@ -2065,7 +2100,12 @@ export class PageAgent {
             const verifiedExactSet = missingAfter.length === 0 && extraAfter.length === 0 && checkedLabels.length === requiredSpecs.length;
             let clicked = false;
             let invoked = false;
-            if (confirm === mode && verifiedExactSet) {
+            if (verifyNineOnly && (mode !== 'toolbar_9' || entries.length !== 9 ||
+                scope.querySelectorAll('input[type="checkbox"]:checked').length !== requiredSpecs.length)) {
+              return { found: true, mode, verifiedExactSet: false, checkedLabels, missingLabels: missingAfter,
+                extraLabels: extraAfter, ambiguousCount, reason: '未能核对完整的九项打印工具栏' };
+            }
+            if (!verifyNineOnly && confirm === mode && verifiedExactSet) {
               const action = mode === 'toolbar_9' ? /^(打印|开始打印|打印表单|确认打印)$/ : /^(确定|开始打印|确认打印|打印)$/;
               const buttons = Array.from(scope.querySelectorAll<HTMLElement>(
                 'button, a, input[type="button"], [role="button"], span[onclick], div[onclick]'
@@ -2099,7 +2139,7 @@ export class PageAgent {
                 ? undefined
                 : `打印选项回读校验未通过（缺少：${missingAfter.join('、') || '无'}；多余：${extraAfter.join('、') || '无'}）`,
             };
-          }, confirmMode)
+          }, { confirm: confirmMode, verifyNineOnly: options?.verifyNineOnly })
           .catch(
             (): ProbeRes => ({
               found: false,
@@ -2161,6 +2201,11 @@ export class PageAgent {
     // 勾选完成后等待意见区/表单区域动态刷新渲染
     await new Promise((r) => setTimeout(r, 450));
 
+    // 直出路径仅核对选项，真正的打印由 CDP 执行，禁止唤起原生打印对话框。
+    if (options?.verifyNineOnly) {
+      const { res } = await runProbeOnce(probeResult.mode);
+      return { ...res, confirmed: false };
+    }
     const popupPromise = page.waitForEvent('popup', { timeout: 3500 }).catch(() => null);
     const { res } = await runProbeOnce(probeResult.mode);
     if (!res.verifiedExactSet || res.mode !== probeResult.mode || !res.clicked) {

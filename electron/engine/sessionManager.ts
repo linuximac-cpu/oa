@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Browser, BrowserContext, chromium, Page } from 'playwright-core';
+import { Browser, BrowserContext, chromium, Frame, Page } from 'playwright-core';
 import {
   AppSettings,
   PdfQualityValidationResult,
@@ -1068,7 +1068,9 @@ export class SessionManager {
       /** 未弹出新窗口且源页未跳转时，是否允许回退扫描全局已开旧窗口（涉及业务单据行点击时建议设为 false 防串单） */
       allowGlobalReuse?: boolean;
       rowScopeKeys?: string[];
+      sourceFrame?: Frame;
       rowScopeIdHint?: string;
+      rowScopeAffairId?: string;
       readOnly?: boolean;
       trackingNo?: string;
     }
@@ -1080,10 +1082,10 @@ export class SessionManager {
     const popupPromise = sourcePage.waitForEvent('popup', { timeout: timeoutMs }).catch(() => null);
 
     let clicked = false;
-    for (const frame of sourcePage.frames().filter((f) => !f.isDetached())) {
+    for (const frame of sourcePage.frames().filter((f) => !f.isDetached() && (!options?.sourceFrame || options.sourceFrame === f))) {
       clicked = await frame
         .evaluate(
-          ({ texts, rowKeys, rowIdHint, readOnly, trackingNo }) => {
+          ({ texts, rowKeys, rowIdHint, affairId, readOnly, trackingNo }) => {
             const isVis = (el: HTMLElement) => {
               const r = el.getBoundingClientRect();
               const st = getComputedStyle(el);
@@ -1140,6 +1142,15 @@ export class SessionManager {
               } else if (rowIdHint) {
                 // 第一优先：按结构化 ID 属性（outerHTML）或独立编号单元格精确命中（严禁被备注列子串抢占！）
                 targetRow = allRows.find((r) => extractRowExplicitIds(r).includes(rowIdHint));
+                // 已发事项链接可能仅有 affairId。已知流程号时仅允许无流程号且事项号唯一精确匹配的行。
+                if (!targetRow && affairId && affairId !== rowIdHint) {
+                  const byAffair = allRows.filter((r) =>
+                    !/summaryId=|data-summary-id=/i.test(r.outerHTML) &&
+                    Array.from(r.outerHTML.matchAll(/(?:affairId=|data-affair-id=["'])(-?\d+)/gi))
+                      .some((match) => match[1] === affairId));
+                  if (byAffair.length !== 1) return false;
+                  targetRow = byAffair[0];
+                }
                 if (!targetRow) {
                   // 仅当不存在任何带其他显式 ID 的干扰行时，才检查行自身无冲突的文本命中
                   targetRow = allRows.find((r) => {
@@ -1226,6 +1237,7 @@ export class SessionManager {
             texts: clickTexts,
             rowKeys: options?.rowScopeKeys || [],
             rowIdHint: options?.rowScopeIdHint || '',
+            affairId: options?.rowScopeAffairId,
             readOnly: options?.readOnly,
             trackingNo: options?.trackingNo,
           }
@@ -1493,6 +1505,7 @@ export class SessionManager {
       minTextLength?: number;
       docLabel?: string;
       waitTimeoutMs?: number;
+      beforePrint?: () => Promise<boolean>;
     }
   ): Promise<{
     ok: boolean;
@@ -1538,7 +1551,8 @@ export class SessionManager {
       }
 
       // 无论首次还是重试，页面仍有加载遮罩或根本未就绪时均强制拦截，绝不放行打印！
-      if (!readiness.ready && readiness.hasLoadingMask) {
+      const guardFailed = options?.beforePrint && (!readiness.ready || !(await options.beforePrint()));
+      if (guardFailed || (!readiness.ready && readiness.hasLoadingMask)) {
         return {
           ok: false,
           pageReadiness: readiness,
@@ -1549,7 +1563,7 @@ export class SessionManager {
             textLength: 0,
             matchedKeywords: [],
             textPreview: '',
-            reason: `${docLabel}导出前拦截：${readiness.reason}`,
+            reason: guardFailed ? '打印窗口归属或选项已变化，已中止导出' : `${docLabel}导出前拦截：${readiness.reason}`,
           },
         };
       }
